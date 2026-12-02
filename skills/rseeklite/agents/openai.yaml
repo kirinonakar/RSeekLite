@@ -1,0 +1,4 @@
+interface:
+  display_name: "RSeekLite"
+  short_description: "Search indexed Windows files and on-demand file contents"
+  default_prompt: "Use $rseeklite to find matching files on this Windows computer."

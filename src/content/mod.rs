@@ -1,33 +1,94 @@
 mod encoding;
 mod office;
-use anyhow::{Result,ensure};
-use regex::bytes::{Regex,RegexBuilder};
-use std::{fs::File,path::Path,sync::atomic::AtomicBool};
-pub const TEXT:&str="txt md markdown log json jsonl toml yaml yml csv tsv xml html htm css ini cfg conf env rs py js jsx ts tsx c cpp h hpp cs java kt kts go rb php sh bat ps1 sql tex srt";
-pub const OFFICE:&str="doc docx docm ppt pptx pptm xls xlsx xlsm hwp hwpx odt ods odp";
-#[derive(Clone,Default)]
-pub struct Request{pub text:String,pub types:String,pub extensions:String}
-pub struct Filter{matcher:Regex,context:usize,pub exts:Vec<String>}
-impl Filter{
-    pub fn new(q:&Request,sensitive:bool,word:bool)->Result<Self>{
-        ensure!(!q.text.trim().is_empty() && q.text.len()<=16384,"Enter content search text");
-        let list=match q.types.as_str(){""|"text"=>TEXT.to_owned(),"office"=>OFFICE.to_owned(),"all"=>format!("{TEXT} {OFFICE}"),"custom"=>q.extensions.clone(),_=>anyhow::bail!("Unknown file type preset")};
-        let exts=list.split(|c:char|c.is_whitespace()||c==','||c==';').filter(|s|!s.is_empty()).map(|x|x.trim_start_matches("*.").trim_start_matches('.').to_lowercase()).collect::<Vec<_>>();
-        ensure!(!exts.is_empty() && exts.len()<=256 && exts.iter().all(|s|!s.is_empty() && s.len()<=64 && !s.contains(['*','?','/','\\'])),"Enter extensions separated by semicolons");
-        let pattern=regex::escape(&q.text);let pattern=if word{format!(r"\b{pattern}\b")}else{pattern};
-        Ok(Self{matcher:RegexBuilder::new(&pattern).case_insensitive(!sensitive).build()?,context:q.text.len()*4+12,exts})
+use anyhow::{Result, ensure};
+use regex::bytes::{Regex, RegexBuilder};
+use std::{fs::File, path::Path, sync::atomic::AtomicBool};
+pub const TEXT: &str = "txt md markdown log json jsonl toml yaml yml csv tsv xml html htm css ini cfg conf env rs py js jsx ts tsx c cpp h hpp cs java kt kts go rb php sh bat ps1 sql tex srt";
+pub const OFFICE: &str = "doc docx docm ppt pptx pptm xls xlsx xlsm hwp hwpx odt ods odp";
+#[derive(Clone, Default)]
+pub struct Request {
+    pub text: String,
+    pub types: String,
+    pub extensions: String,
+}
+pub struct Filter {
+    matcher: Regex,
+    context: usize,
+    pub exts: Vec<String>,
+}
+impl Filter {
+    pub fn new(q: &Request, sensitive: bool, word: bool) -> Result<Self> {
+        ensure!(
+            !q.text.trim().is_empty() && q.text.len() <= 16384,
+            "Enter content search text"
+        );
+        let list = match q.types.as_str() {
+            "" | "text" => TEXT.to_owned(),
+            "office" => OFFICE.to_owned(),
+            "all" => format!("{TEXT} {OFFICE}"),
+            "custom" => q.extensions.clone(),
+            _ => anyhow::bail!("Unknown file type preset"),
+        };
+        let exts = list
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .filter(|s| !s.is_empty())
+            .map(|x| {
+                x.trim_start_matches("*.")
+                    .trim_start_matches('.')
+                    .to_lowercase()
+            })
+            .collect::<Vec<_>>();
+        ensure!(
+            !exts.is_empty()
+                && exts.len() <= 256
+                && exts
+                    .iter()
+                    .all(|s| !s.is_empty() && s.len() <= 64 && !s.contains(['*', '?', '/', '\\'])),
+            "Enter extensions separated by semicolons"
+        );
+        let pattern = regex::escape(&q.text);
+        let pattern = if word {
+            format!(r"\b{pattern}\b")
+        } else {
+            pattern
+        };
+        Ok(Self {
+            matcher: RegexBuilder::new(&pattern)
+                .case_insensitive(!sensitive)
+                .build()?,
+            context: q.text.len() * 4 + 12,
+            exts,
+        })
     }
-    pub fn matches(&self,p:&Path,cancel:&AtomicBool)->Result<bool>{
-        let m=std::fs::symlink_metadata(p)?;ensure!(m.is_file() && std::os::windows::fs::MetadataExt::file_attributes(&m)&0x400==0,"Unavailable file");
-        let file=File::open(p)?;let ext=p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        if OFFICE.split_whitespace().any(|e|e==ext){return office::matches(file,&ext,cancel,|s|self.matcher.is_match(s.as_bytes()))}
-        let mut tail=Vec::new();encoding::scan(file,cancel,|bytes,eof|{
+    pub fn matches(&self, p: &Path, cancel: &AtomicBool) -> Result<bool> {
+        let m = std::fs::symlink_metadata(p)?;
+        ensure!(
+            m.is_file() && std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 == 0,
+            "Unavailable file"
+        );
+        let file = File::open(p)?;
+        let ext = p
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        if OFFICE.split_whitespace().any(|e| e == ext) {
+            return office::matches(file, &ext, cancel, |s| self.matcher.is_match(s.as_bytes()));
+        }
+        let mut tail = Vec::new();
+        encoding::scan(file, cancel, |bytes, eof| {
             tail.extend_from_slice(bytes);
             // At least one complete following scalar disambiguates a word boundary at a read boundary.
-            let valid=self.matcher.find_iter(&tail).any(|m|eof||m.end()+4<=tail.len());
-            if !valid && tail.len()>self.context {let start=tail.len()-self.context;tail.copy_within(start..,0);tail.truncate(self.context);}
+            let valid = self
+                .matcher
+                .find_iter(&tail)
+                .any(|m| eof || m.end() + 4 <= tail.len());
+            if !valid && tail.len() > self.context {
+                let start = tail.len() - self.context;
+                tail.copy_within(start.., 0);
+                tail.truncate(self.context);
+            }
             valid
         })
     }
 }
-

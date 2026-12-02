@@ -1,5 +1,6 @@
 import { LineEdit, Button, CheckBox, ComboBox, ListView, Palette, ScrollView } from "std-widgets.slint";
 export struct FileRow { name:string, path:string, size:string, date:string, icon:image, selected:bool }
+export struct DriveChoice {path:string,excluded:bool}
 export struct Column { label:string, width:length, shown:bool }
 component Heading inherits Rectangle {
     in property <string> label; callback sort(); callback resize(length);
@@ -15,8 +16,14 @@ export component MainWindow inherits Window {
     in property <bool> system-ko;
     out property <bool> ko: language==1 || (language==0 && system-ko);
     out property <color> canvas-color:Palette.background;
+    out property <length> settings-inset:first-setting.absolute-position.y - pane.absolute-position.y;
     callback native-theme(int);
     in-out property <string> query <=> input.text;
+    in-out property <bool> body-enabled;
+    in-out property <string> body-query;
+    in-out property <int> body-preset;
+    in-out property <string> body-extensions:"txt;md;log";
+    in-out property <bool> all-drives; in-out property <[DriveChoice]> drive-choices;
     in-out property <bool> sensitive; in-out property <bool> whole; in-out property <bool> regex-mode; in-out property <bool> full-path;
     in-out property <int> kind:0;
     in property <[FileRow]> rows;
@@ -67,16 +74,26 @@ export component MainWindow inherits Window {
         Menu { title:root.ko?"도구":"Tools";
             MenuItem { title:root.ko?"설정…":"Settings…"; activated=>{root.settings=true;} }
             MenuItem { title:root.ko?"인덱스 재구축":"Rebuild index"; activated=>{root.action("rebuild");} }
+            MenuItem { title:root.ko?"NTFS 서비스 설치…":"Install NTFS service…"; activated=>{root.action("install-service");} }
+            MenuItem { title:root.ko?"NTFS 서비스 제거…":"Remove NTFS service…"; activated=>{root.action("uninstall-service");} }
             MenuItem { title:root.ko?"NTFS 고속 인덱싱 (관리자)…":"Index NTFS volumes (administrator)…"; activated=>{root.action("elevate");} }
         }
     }
     VerticalLayout {
-        HorizontalLayout { visible:!root.settings; padding:6px; spacing:6px;
+        pane := Rectangle { vertical-stretch:1;
+        VerticalLayout { visible:!root.settings; width:pane.width;height:pane.height;
+        HorizontalLayout { padding:6px; spacing:6px;
             input := LineEdit { placeholder-text:root.ko?"파일 검색":"Search files"; horizontal-stretch:1;
                 edited=>{root.search();} accepted=>{root.record-query();root.action("open");}
                 key-pressed(e)=>{if e.text==Key.DownArrow{root.move-row(1);keys.focus();return accept;} if e.text==Key.Escape{root.action("escape");return accept;}return reject;}
             }
+            CheckBox { text:root.ko?"본문 검색":"File contents";checked<=>root.body-enabled;toggled=>{root.search();} }
             ComboBox { model:root.ko?["모두","파일","폴더"]:["All","Files","Folders"]; current-index<=>root.kind;selected(v)=>{root.search();} }
+        }
+        if root.body-enabled: HorizontalLayout {padding-left:6px;padding-right:6px;spacing:6px;
+            LineEdit {text<=>root.body-query;placeholder-text:root.ko?"파일 내용에서 찾을 텍스트":"Text to find inside files";horizontal-stretch:1;edited=>{root.search();}}
+            ComboBox {model:root.ko?["텍스트","오피스","텍스트 + 오피스","직접 지정"]:["Text","Office","Text + Office","Custom"];current-index<=>root.body-preset;selected(v)=>{root.search();}}
+            if root.body-preset==3: LineEdit{text<=>root.body-extensions;placeholder-text:"txt;md;log";edited=>{root.search();}}
         }
         if !root.settings: HorizontalLayout { padding-left:8px; padding-right:6px; spacing:12px; height:32px; alignment:start;
             CheckBox { text:root.ko?"대소문자":"Match case";checked<=>root.sensitive;toggled=>{root.search();} }
@@ -106,7 +123,7 @@ export component MainWindow inherits Window {
                     pointer-event(e)=>{if e.kind==PointerEventKind.down {if e.button==PointerEventButton.left {root.current=i;root.select-row(i,e.modifiers.control,e.modifiers.shift);keys.focus();}
                         if e.button==PointerEventButton.right {root.context(i);} }}
                     moved=>{if self.pressed && abs(self.mouse-x - self.pressed-x)+abs(self.mouse-y - self.pressed-y)>8px {root.drag(i);} }
-                    double-clicked=>{root.action("open");}
+                    double-clicked=>{if root.columns[1].shown && self.mouse-x>=root.columns[0].width && self.mouse-x<root.columns[0].width+root.columns[1].width {root.action("parent");}else{root.action("open");}}
                 }
             }}
             keys := FocusScope { key-pressed(e)=>{
@@ -116,8 +133,12 @@ export component MainWindow inherits Window {
                 if e.modifiers.control && e.text=="c"{root.action("copy");return accept;}return reject;
             }}
         }
-        if root.settings: ScrollView { VerticalLayout { padding:14px;spacing:6px;alignment:start;
-            HorizontalLayout {Text {text:root.ko?"검색 대상 (경로는 | 로 구분)":"Folders or drives (separate with |)";vertical-alignment:center;} LineEdit{text<=>root.roots;horizontal-stretch:1;} }
+        }
+        settings-view := ScrollView { visible:root.settings; x:0px;y:0px;width:pane.width;height:pane.height;VerticalLayout { padding:10px;spacing:6px;alignment:start;
+            first-setting := CheckBox {text:root.ko?"연결된 드라이브 전체 색인":"Index connected drives";checked<=>root.all-drives;}
+            Text {text:root.ko?"색인에서 제외할 드라이브":"Drives to exclude from indexing";color:Palette.foreground;}
+            HorizontalLayout { alignment:start;spacing:8px;for d[i] in root.drive-choices: CheckBox{text:d.path;checked:d.excluded;toggled=>{root.drive-choices[i].excluded=self.checked;}} }
+            HorizontalLayout {Text {text:root.ko?"추가 폴더 ( | 로 구분)":"Additional folders (separate with |)";vertical-alignment:center;} LineEdit{text<=>root.roots;horizontal-stretch:1;} }
             HorizontalLayout {Text {text:root.ko?"제외 경로":"Excluded paths";vertical-alignment:center;}LineEdit{text<=>root.excludes;horizontal-stretch:1;} }
             HorizontalLayout {Text {text:root.ko?"인덱스 저장 폴더":"Index folder";vertical-alignment:center;}LineEdit{text<=>root.store-path;horizontal-stretch:1;} }
             HorizontalLayout {Text{text:root.ko?"언어 / 테마":"Language / Theme";vertical-alignment:center;}ComboBox{model:root.ko?["Windows 표시 언어","한국어","English"]:["Windows language","한국어","English"];current-index<=>root.language;}
@@ -133,6 +154,7 @@ export component MainWindow inherits Window {
             HorizontalLayout {for col[i] in root.columns: CheckBox{text:col.label;checked:col.shown;enabled:i!=0;toggled=>{root.action("column-"+i);}}}
             HorizontalLayout { alignment:end;Button{text:root.ko?"돌아가기":"Back";clicked=>{root.action("cancel-settings");}}Button{text:root.ko?"설정 저장":"Save settings";clicked=>{root.save-config();}} }
         } }
+        }
         Rectangle {height:25px;background:Palette.alternate-background;
             HorizontalLayout {padding-left:8px;padding-right:8px;Text{text:root.status;vertical-alignment:center;overflow:elide;horizontal-stretch:1;}
                 Text{text:root.engine-status;vertical-alignment:center;} }

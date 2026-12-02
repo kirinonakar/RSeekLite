@@ -1,0 +1,150 @@
+# RSeekLite
+
+**Fast file search. Minimal memory. Powered by Rust.**
+
+A lightweight, high-speed Windows file search utility written in Rust and Slint, designed to minimize idle memory usage.
+
+## Getting started
+
+Download **RSeekLite.exe** for portable use or **RSeekLite-Setup-x64.exe** for a per-user installation on Windows 11 x64. Start the application as your normal Windows user. The first run indexes accessible files and folders on connected drives. In **Tools → Settings**, check drives to exclude and save. Additional folders, UNC shares, and excluded paths can be entered separately.
+
+The window opens with an empty result table. Type a filename or turn on **File contents** and enter a phrase. Double-click a name to open the item. Double-click the **Path** column to open its containing folder. **Open location** selects the item in Explorer. Right-click a result for its Windows Shell menu.
+
+Double-click the tray icon or press **Ctrl+Alt+Space** to open search. Closing the window or pressing Esc returns to the tray by default. **Start in tray at sign-in** registers the executable under the current user's Windows startup settings. The language follows the user's preferred Windows display language, selecting Korean on Korean Windows and English otherwise. Settings include explicit English and Korean choices, system/light/dark themes, and a themed application menu and title bar.
+
+## Searching
+
+| Expression | Matches |
+|---|---|
+| `report` | A filename containing the term |
+| `*.pdf` or `ext:pdf` | PDF files |
+| `ext:jpg;png;webp` | Any listed extension |
+| `folder: project` | Folders containing project |
+| `file: report !draft` | Files containing report and excluding draft |
+| `invoice OR receipt` | Either term |
+| `path:"My Documents" drive:D` | Paths on the selected drive |
+| `size:>100MB dm:today` | Files over 100 MiB modified today |
+| `dc:>=2026-01-01 hidden:false` | Visible entries created on or after the local date |
+
+Space-separated terms use AND. Use double quotes for spaces, `!` or `NOT` for negation, and `|` or `OR` for alternatives. Date filters accept local calendar dates, today, and yesterday. Size suffixes use powers of 1024. Regex mode treats the filename input as a single regular expression. The file/folder selector and the content input remain separate filters.
+
+Click a column header to sort and drag its edge to resize. Columns, sort order and window geometry are saved. Use Ctrl-click or Shift-click for multiple selection, Ctrl+A in the results for all matches, and **Edit** to copy names or paths. Export writes the ordered results to UTF-8 TSV.
+
+### Searching inside files
+
+Enable **File contents** and choose **Text**, **Office**, **Text + Office**, or **Custom**. Enter custom extensions such as `txt;md;log;toml`. The filename input can narrow candidates before files are opened. Content matching uses literal text with the current case and whole-word settings.
+
+- Text presets include plain text, Markdown, logs, JSON, TOML, YAML, tabular data, markup, and common source files. Text is decoded in chunks with overlap for matches spanning a buffer boundary.
+- Detection checks byte-order marks, UTF-16 byte patterns, declared HTML/XML encodings, JIS escape sequences, UTF-8 validity, and legacy decoding candidates. It supports UTF-8, UTF-16, UTF-32 with a BOM, Windows-949, Shift-JIS, ISO-2022-JP, Johab, GB18030, Big5, and a Western single-byte fallback. Short unmarked byte sequences can be ambiguous.
+- Built-in readers extract text from DOCX/DOCM, XLSX/XLSM, PPTX/PPTM, Word 97–2003 DOC files, BIFF8 XLS files, binary PPT files, HWP 5, HWPX, ODT, ODS, and ODP. Text in adjacent formatting runs is joined. Spreadsheet readers resolve referenced shared strings. Numbers are searched using stored or cached values.
+- The application opens documents with the current user's permissions. Office, external converters and preview handlers are unnecessary. Encrypted documents, HWP 3, scanned images and PDF are outside the Office reader. Limits are 512 MiB per Office container, 48 MiB per decoded part and 128 MiB of decoded parts per document. Unreadable or unsupported candidates are counted as skipped.
+- File contents are read on demand. The persistent index stores filenames and metadata. The program performs no telemetry or advertising requests. Selecting a network drive can generate normal file-sharing traffic.
+
+## Command line
+
+```powershell
+.\RSeekLite.exe --search 'report.pdf' --json
+.\RSeekLite.exe --search '*.hwp' --limit 100 --json
+.\RSeekLite.exe --search 'ext:rs' --sort date --desc --json
+.\RSeekLite.exe --content 'quarterly revenue' --types office --limit 30 --json
+.\RSeekLite.exe --search 'path:Projects' --content 'timeout' --ext 'toml;json' --json
+.\RSeekLite.exe --status
+.\RSeekLite.exe --reindex
+.\RSeekLite.exe --tray
+.\RSeekLite.exe --ui
+.\RSeekLite.exe --hide
+.\RSeekLite.exe --quit
+```
+
+CLI search reads a transactionally consistent snapshot of the active database directly. JSON results are UTF-8 arrays. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. When calling the GUI-subsystem executable from an interactive PowerShell session, piping to `Out-Host` makes the shell wait for textual output.
+
+Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Supply `--data-dir D:\Portable\RSeekData` or set `RSEEKLITE_HOME` for a portable profile. Apply the same profile to tray, CLI and MCP processes. A setting can move the index to another directory. Use a user-private location for the database and search history. `--reindex --root D:\Projects` saves an explicit folder scope and builds it synchronously.
+
+## NTFS indexing and the optional Windows service
+
+| Mode | Startup | Changes |
+|---|---|---|
+| Standard user | Enumerate accessible directories | Windows directory notifications, startup reconciliation and a timed fallback for unavailable watches |
+| Service | Discover NTFS directories from the MFT and stream directory entries with file references, metadata and hard-link names | Directory notifications wake journal replay from a committed USN cursor |
+| One-shot elevated indexer | Open NTFS volumes after UAC, then impersonate the linked standard token for index access | Replay changes made during construction before publishing the generation |
+
+```powershell
+.\RSeekLite.exe --install-service
+.\RSeekLite.exe --indexer
+.\RSeekLite.exe --uninstall-service
+```
+
+Service installation is optional. It copies the binary to **Program Files\RSeekLite Service**, registers **RSeekLiteNTFS** with the Windows Service Control Manager, and starts it. Installation and removal require UAC. The tray and search window run as the interactive user. Remove the optional service separately when removing the portable or installed application.
+
+The service uses a local-only named pipe. Clients verify the server PID against the SCM. The service opens fixed-format volume device paths and impersonates the requesting client before resolving directories or listing their entries. It accepts a drive letter and journal cursor. The tray owns the on-disk index. The service never starts Slint.
+
+Raw indexing operates on selected NTFS drive roots with an active journal. An unavailable volume handle, unsupported volume or missing journal falls back to directory enumeration. Directory notifications also support folder-only scopes and network shares. Journal continuity is checked against the volume GUID, serial number, journal ID and valid USN range. Live enumeration and journal operations use the documented Windows volume controls. [Microsoft change journal documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-operations)
+
+## Storage and memory
+
+A Win32 tray host owns the hotkey, notification icon, watchers and writer. The Slint search window runs in another process and exits on return to the tray by default. A configurable retention period permits faster reopening. **Release mappings on hide** releases result workers and database mappings during retention.
+
+The application uses an application-specific SQLite schema with a statically linked engine, memory-mapped database pages, WAL transactions, parent IDs, original UTF-16 names and separate normalized search keys. Name and extension B-trees and an optional FTS5 trigram index accelerate eligible queries. Searches with short terms, arbitrary regular expressions or full-path conditions can require scans. [SQLite FTS5](https://www.sqlite.org/fts5.html)
+
+Rebuilds create a new database and atomically replace the generation pointer after committing it. Live writes update individual entries and index terms in a transaction. Search results are spooled as 64-bit IDs. A custom Slint model requests visible pages and bounded type-icon caches. Selecting all uses a compact selection representation.
+
+## MCP and agent skill
+
+Start **RSeekLite.exe --mcp** as a local stdio server. It implements the MCP initialize handshake through protocol revision 2025-11-25. The server exposes three read-only tools. It does not start the tray or rebuild the database. [MCP lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+
+```json
+{
+  "mcpServers": {
+    "rseeklite": {
+      "command": "C:\\Tools\\RSeekLite\\RSeekLite.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+| Tool | Example arguments |
+|---|---|
+| `search_files` | `{"query":"file: ext:pdf path:Documents","limit":25}` |
+| `search_content` | `{"text":"quarterly revenue","types":"office","query":"ext:xlsx;docx","limit":25}` |
+| `index_status` | `{}` |
+
+Search responses include results, elapsed time, the number of skipped candidates, and the next offset if available. The default page size is 50 and the maximum is 200. Separate pages observe the current index. Connect only clients intended to access the current user's local search results. The repository includes an English [agent skill](skills/rseeklite/SKILL.md).
+
+## Measurements
+
+These measurements are from one Windows 11 Pro x64 machine with an Intel Core i5-13600K and approximately 64 GiB of RAM. The scale benchmark generated synthetic entries and used the production schema and search planner. The query was `report`, sorted by name. Timings below measure the first matching ID and completion of ID iteration. They exclude path formatting and display.
+
+| Files | Cold first / complete (ms) | Warm first / complete (ms) |
+|---:|---:|---:|
+| 100,000 | 15.13 / 15.16 | 0.49 / 0.52 |
+| 1,000,000 | 126.25 / 126.44 | 1.55 / 1.69 |
+| 5,000,000 | 645.64 / 646.25 | 20.17 / 20.76 |
+| 10,000,000 | 1,370.87 / 1,372.21 | 57.65 / 58.84 |
+| 30,000,000 | 5,768.18 / 5,775.80 | 453.14 / 459.66 |
+
+The cold trial used a fresh copy populated with Windows unbuffered I/O. Storage-controller caching and background OS activity were uncontrolled. The warm trial immediately repeated the query. Raw results include build time, index size, process memory, I/O counters, one- and two-character searches, regular expressions, paths, and large result sorts. [Benchmark records](benchmarks) · [Windows unbuffered copy](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfileexa)
+
+A separate test used a real folder tree with 1,024 files. Four tray activations displayed the empty window in 69–131 ms. A file creation became searchable in 229 ms, including the observation CLI invocation. At 120 seconds after closing the UI, the tray process used 2.60 MiB of private working set, 3.38 MiB of private bytes and 15.78 MiB of total working set. The service was absent. These numbers describe that folder scope. Service memory, an all-drive workload and extended soak behavior require separate measurements. Total working sets across processes can double-count shared pages.
+
+For the same small fixture, the hidden software-rendered UI retained about 16.8 MiB of private bytes. The hidden OpenGL UI retained about 118.3 MiB. Twenty requested redraws took approximately 311–323 ms across these trials, including event-loop and refresh pacing. The default is software rendering with UI-process exit on hide. The logs also include object destruction and recreation. [Windows lifecycle measurements](benchmarks/windows.jsonl)
+
+An isolated Everything 1.4.1.1027 instance and RSeekLite each indexed the same 1,024 files with sizes, creation dates, modification dates and attributes enabled. Both CLIs returned 176 paths for `report-5`. Median end-to-end CLI time was approximately 38 ms for Everything/ES and 79 ms for RSeekLite across five runs. These include launching the CLI and formatting output. [Comparison data](benchmarks/everything.jsonl)
+
+## Build, test and distribute
+
+```powershell
+cargo test --release --locked
+cargo build --release --locked
+python scripts/check-content.py
+python scripts/check-client.py
+python scripts/measure-windows.py
+.\scripts\package.ps1
+```
+
+Use stable Rust with the x64 MSVC toolchain and Windows SDK. Packaging uses Inno Setup 6. The Cargo target statically links the MSVC runtime. The release executable is **target/x86_64-pc-windows-msvc/release/RSeekLite.exe**. The packaging script creates the portable EXE, the per-user installer and SHA-256 checksums under **dist**.
+
+The tests cover live file changes, index generations and corruption recovery, query semantics, Unicode preservation, cancellation, raw journal bounds, hard-link directory records, content extraction, language selection, caption state, settings layout, and the MCP handshake and tool calls. Elevated service installation, full-volume MFT/USN operation, manual Explorer interactions and long-running production use need additional Windows verification.
+
+RSeekLite is distributed under **GPL-3.0-only**, including Slint's GPL option. Preserve the license, source availability and applicable third-party notices when redistributing. The release embeds notices from the locked Windows dependency graph and the MIT notice for code adapted from rdocs2md. Extract them with `RSeekLite.exe --licenses notices.zip`. [License](LICENSE) · [Slint licensing](https://slint.dev/get-started)
+

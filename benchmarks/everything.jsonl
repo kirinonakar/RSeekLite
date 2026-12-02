@@ -1,0 +1,10 @@
+{"tool": "Everything", "run": 0, "cli_wall_ms": 37.819799999851966, "returned_paths": 176, "files": 1024}
+{"tool": "Everything", "run": 1, "cli_wall_ms": 37.03349999705097, "returned_paths": 176, "files": 1024}
+{"tool": "Everything", "run": 2, "cli_wall_ms": 37.970100001984974, "returned_paths": 176, "files": 1024}
+{"tool": "Everything", "run": 3, "cli_wall_ms": 38.16240000014659, "returned_paths": 176, "files": 1024}
+{"tool": "Everything", "run": 4, "cli_wall_ms": 42.01170000305865, "returned_paths": 176, "files": 1024}
+{"tool": "RSeekLite", "run": 0, "cli_wall_ms": 73.290199998155, "returned_paths": 176, "files": 1024}
+{"tool": "RSeekLite", "run": 1, "cli_wall_ms": 79.9936000003072, "returned_paths": 176, "files": 1024}
+{"tool": "RSeekLite", "run": 2, "cli_wall_ms": 78.06400000117719, "returned_paths": 176, "files": 1024}
+{"tool": "RSeekLite", "run": 3, "cli_wall_ms": 78.85289999831002, "returned_paths": 176, "files": 1024}
+{"tool": "RSeekLite", "run": 4, "cli_wall_ms": 78.6593000011635, "returned_paths": 176, "files": 1024}
