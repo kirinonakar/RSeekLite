@@ -1,0 +1,48 @@
+use crate::tray::wide; use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use anyhow::{Result,ensure};
+use std::{ffi::{OsStr,OsString},io,mem::size_of,os::windows::ffi::OsStringExt,path::{Path,PathBuf},ptr};
+use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,UI::{Shell::*,WindowsAndMessaging::*,Controls::Dialogs::*}};
+use windows::{core::{PCWSTR,PCSTR},Win32::{System::{Com::{IDataObject,CoTaskMemFree},Ole::*},UI::Shell::{self as sh,IShellItem,IContextMenu,CMINVOKECOMMANDINFO}}};
+
+pub fn exec(verb:&str,p:&OsStr,args:Option<&OsStr>)->Result<()>{
+    let arg=args.map(wide);
+    let code=unsafe{ShellExecuteW(GetActiveWindow(),wide(verb).as_ptr(),wide(p).as_ptr(),arg.as_ref().map_or(ptr::null(),|a|a.as_ptr()),ptr::null(),SW_SHOWNORMAL)} as usize;
+    ensure!(code>32,"Shell error {code}");Ok(())
+}
+pub fn location(p:&Path)->Result<()>{unsafe{
+    let mut id=ptr::null_mut();sh::SHParseDisplayName(PCWSTR(wide(p).as_ptr()),None,&mut id,0,None)?;
+    let res=sh::SHOpenFolderAndSelectItems(id,None,0);CoTaskMemFree(Some(id.cast()));res?;
+}Ok(())}
+pub fn context(p:&Path,drag:bool)->Result<()>{
+    ensure!(p.try_exists()?,"File no longer exists");
+    // COM interfaces and PIDLs stay on the UI STA; RAII releases interfaces after menu/drag returns.
+    unsafe{
+        let item:IShellItem=sh::SHCreateItemFromParsingName(PCWSTR(wide(p).as_ptr()),None)?;
+        let hwnd=GetActiveWindow();let owner=windows::Win32::Foundation::HWND(hwnd);
+        if drag{let data:IDataObject=item.BindToHandler(None,&sh::BHID_DataObject)?;sh::SHDoDragDrop(Some(owner),&data,None,DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK)?;return Ok(())}
+        let menu:IContextMenu=item.BindToHandler(None,&sh::BHID_SFUIObject)?;let h=CreatePopupMenu();ensure!(!h.is_null(),"CreatePopupMenu failed");
+        let result=(||->Result<()>{
+            menu.QueryContextMenu(windows::Win32::UI::WindowsAndMessaging::HMENU(h),0,1,0x7fff,sh::CMF_NORMAL).ok()?;
+            let mut pt=POINT::default();GetCursorPos(&mut pt);let id=TrackPopupMenu(h,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,ptr::null());
+            if id>0{let ci=CMINVOKECOMMANDINFO{cbSize:size_of::<CMINVOKECOMMANDINFO>() as u32,hwnd:owner,lpVerb:PCSTR((id-1) as usize as *const u8),nShow:SW_SHOWNORMAL,..Default::default()};menu.InvokeCommand(&ci)?;} Ok(())
+        })();DestroyMenu(h);result
+    }
+}
+pub fn save_path()->Result<Option<PathBuf>>{unsafe{
+    let mut name=vec![0u16;32768];let filter=wide("TSV (*.tsv)\0*.tsv\0");let ext=wide("tsv");
+    let mut dlg=OPENFILENAMEW{lStructSize:size_of::<OPENFILENAMEW>() as u32,hwndOwner:GetActiveWindow(),lpstrFilter:filter.as_ptr(),lpstrFile:name.as_mut_ptr(),nMaxFile:name.len() as u32,lpstrDefExt:ext.as_ptr(),Flags:OFN_OVERWRITEPROMPT|OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST,..Default::default()};
+    if GetSaveFileNameW(&mut dlg)==0{let e=CommDlgExtendedError();ensure!(e==0,"Save dialog error {e}");return Ok(None)}
+    Ok(Some(PathBuf::from(OsString::from_wide(&name[..name.iter().position(|x|*x==0).unwrap_or(name.len())]))))
+}}
+pub fn icon(extension:&str,folder:bool)->Option<Vec<u8>>{unsafe{
+    // Ask for a generic type icon. No file is opened and executable icon handlers are avoided.
+    let mut info:SHFILEINFOW=std::mem::zeroed();let attr=if folder{16}else{128};
+    if SHGetFileInfoW(wide(format!("file.{extension}")).as_ptr(),attr,&mut info,size_of::<SHFILEINFOW>() as u32,SHGFI_ICON|SHGFI_SMALLICON|SHGFI_USEFILEATTRIBUTES)==0{return None}
+    let dc=CreateCompatibleDC(ptr::null_mut());let mut bmi:BITMAPINFO=std::mem::zeroed();bmi.bmiHeader=BITMAPINFOHEADER{biSize:size_of::<BITMAPINFOHEADER>() as u32,biWidth:16,biHeight:-16,biPlanes:1,biBitCount:32,biCompression:BI_RGB,..Default::default()};
+    let mut bits=ptr::null_mut();let bmp=CreateDIBSection(dc,&bmi,DIB_RGB_COLORS,&mut bits,ptr::null_mut(),0);
+    let result=if !bmp.is_null() && !dc.is_null() && !bits.is_null(){let old=SelectObject(dc,bmp);let data=std::slice::from_raw_parts_mut(bits as *mut u8,1024);data.fill(0);
+        DrawIconEx(dc,0,0,info.hIcon,16,16,0,ptr::null_mut(),DI_NORMAL);GdiFlush();let mut pixels=data.to_vec();for px in pixels.chunks_exact_mut(4){px.swap(0,2);}SelectObject(dc,old);Some(pixels)}else{None};
+    if !bmp.is_null(){DeleteObject(bmp);}if !dc.is_null(){DeleteDC(dc);}DestroyIcon(info.hIcon);result
+}}
+pub fn copy(s:String)->Result<()>{clipboard_win::set_clipboard_string(&s).map_err(|e|io::Error::other(format!("Clipboard: {e}")))?;Ok(())}
+

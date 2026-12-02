@@ -1,0 +1,142 @@
+import { LineEdit, Button, CheckBox, ComboBox, ListView, Palette, ScrollView } from "std-widgets.slint";
+export struct FileRow { name:string, path:string, size:string, date:string, icon:image, selected:bool }
+export struct Column { label:string, width:length, shown:bool }
+component Heading inherits Rectangle {
+    in property <string> label; callback sort(); callback resize(length);
+    Text { x:8px; width:parent.width - 16px; text:root.label; vertical-alignment:center; font-size:13px; overflow:elide; color:Palette.foreground; }
+    TouchArea { width:parent.width - 6px; clicked=>{root.sort();} }
+    Rectangle { x:parent.width - 1px; width:1px; background:Palette.border; }
+    TouchArea { x:parent.width - 6px; width:6px; mouse-cursor:ew-resize; moved=>{if(self.pressed){root.resize(self.mouse-x - self.pressed-x);}} }
+}
+export component MainWindow inherits Window {
+    title:"RSeekLite"; icon:@image-url("../app.png"); preferred-width:980px; preferred-height:620px; min-width:600px; min-height:380px;
+    default-font-family:"Segoe UI"; default-font-size:13px; background:Palette.background;
+    in-out property <int> language:0;
+    in property <bool> system-ko;
+    out property <bool> ko: language==1 || (language==0 && system-ko);
+    out property <color> canvas-color:Palette.background;
+    callback native-theme(int);
+    in-out property <string> query <=> input.text;
+    in-out property <bool> sensitive; in-out property <bool> whole; in-out property <bool> regex-mode; in-out property <bool> full-path;
+    in-out property <int> kind:0;
+    in property <[FileRow]> rows;
+    in-out property <[Column]> columns;
+    in-out property <int> current:-1;
+    in-out property <string> status;
+    in-out property <string> engine-status;
+    in-out property <bool> settings;
+    in-out property <string> roots; in-out property <string> excludes;
+    in-out property <bool> startup; in-out property <bool> hidden-start;
+    in-out property <bool> close-tray; in-out property <bool> esc-tray;
+    in-out property <bool> top; always-on-top:top;
+    in-out property <bool> grams; in-out property <bool> sizes; in-out property <bool> dates; in-out property <bool> attrs;
+    in-out property <string> hotkey; in-out property <string> store-path;
+    in-out property <int> mode; in-out property <int> renderer; in-out property <int> theme;
+    in property <[string]> saved; in property <[string]> history;
+    changed theme => { Palette.color-scheme = theme==2 ? ColorScheme.dark : theme==1 ? ColorScheme.light : ColorScheme.unknown; root.native-theme(theme); }
+    in-out property <string> cache-mib; in-out property <string> icon-cache; in-out property <string> threads; in-out property <string> retention; in-out property <string> checkpoint; in-out property <bool> release-maps;
+    callback search(); callback action(string); callback select-row(int,bool,bool);
+    callback sorting(int); callback resizing(int,length); callback context(int); callback drag(int);
+    callback save-config(); callback record-query();
+    public function focus-query() { input.focus(); }
+    public function move-row(delta:int) {
+        if root.rows.length > 0 {
+            root.current=max(0,min(root.rows.length - 1,root.current + delta));
+            root.select-row(root.current,false,false);
+            view.content-y=min(-root.current * 26px + view.visible-height - 26px,max(-root.current * 26px,view.content-y));
+        }
+    }
+    forward-focus:input;
+    MenuBar {
+        Menu { title: root.ko?"파일":"File";
+            MenuItem { title:root.ko?"열기":"Open"; activated=>{root.action("open");} }
+            MenuItem { title:root.ko?"파일 위치 열기":"Open location"; activated=>{root.action("location");} }
+            MenuItem { title:root.ko?"검색 결과 내보내기…":"Export results…"; activated=>{root.action("export");} }
+            MenuItem { title:root.ko?"트레이로 이동":"Hide to tray"; activated=>{root.action("hide");} }
+            MenuItem { title:root.ko?"종료":"Exit"; activated=>{root.action("exit");} }
+        }
+        Menu { title:root.ko?"편집":"Edit";
+            MenuItem { title:root.ko?"전체 선택":"Select all"; activated=>{root.action("all");} }
+            MenuItem { title:root.ko?"전체 경로 복사":"Copy full path"; activated=>{root.action("copy");} }
+            MenuItem { title:root.ko?"파일명 복사":"Copy name"; activated=>{root.action("name");} }
+        }
+        Menu { title:root.ko?"검색":"Search";
+            MenuItem { title:root.ko?"현재 필터 저장":"Save current filter"; activated=>{root.action("bookmark");} }
+            MenuItem { title:root.ko?"새로 고침":"Refresh"; activated=>{root.search();} }
+        }
+        Menu { title:root.ko?"도구":"Tools";
+            MenuItem { title:root.ko?"설정…":"Settings…"; activated=>{root.settings=true;} }
+            MenuItem { title:root.ko?"인덱스 재구축":"Rebuild index"; activated=>{root.action("rebuild");} }
+            MenuItem { title:root.ko?"NTFS 고속 인덱싱 (관리자)…":"Index NTFS volumes (administrator)…"; activated=>{root.action("elevate");} }
+        }
+    }
+    VerticalLayout {
+        HorizontalLayout { visible:!root.settings; padding:6px; spacing:6px;
+            input := LineEdit { placeholder-text:root.ko?"파일 검색":"Search files"; horizontal-stretch:1;
+                edited=>{root.search();} accepted=>{root.record-query();root.action("open");}
+                key-pressed(e)=>{if e.text==Key.DownArrow{root.move-row(1);keys.focus();return accept;} if e.text==Key.Escape{root.action("escape");return accept;}return reject;}
+            }
+            ComboBox { model:root.ko?["모두","파일","폴더"]:["All","Files","Folders"]; current-index<=>root.kind;selected(v)=>{root.search();} }
+        }
+        if !root.settings: HorizontalLayout { padding-left:8px; padding-right:6px; spacing:12px; height:32px; alignment:start;
+            CheckBox { text:root.ko?"대소문자":"Match case";checked<=>root.sensitive;toggled=>{root.search();} }
+            CheckBox { text:root.ko?"단어":"Whole word";checked<=>root.whole;toggled=>{root.search();} }
+            CheckBox { text:root.ko?"정규식":"Regex";checked<=>root.regex-mode;toggled=>{root.search();} }
+            CheckBox { text:root.ko?"전체 경로":"Full path";checked<=>root.full-path;toggled=>{root.search();} }
+            ComboBox { model:root.history; current-index:0;selected(v)=>{if(self.current-index>0){root.query=v;root.search();self.current-index=0;}} }
+            ComboBox { model:root.saved;current-index:0;selected(v)=>{if(self.current-index>0){root.query=v;root.search();self.current-index=0;}} }
+        }
+        if !root.settings: Rectangle { height:28px;background:Palette.alternate-background;
+            HorizontalLayout { spacing:0px; alignment:start;
+                for col[i] in root.columns: Heading { visible:col.shown; width:col.shown?col.width:0px; label:col.label;sort=>{root.sorting(i);}resize(delta)=>{root.resizing(i,delta);} }
+            }
+        }
+        results := Rectangle { visible:!root.settings; vertical-stretch:1; clip:true;
+            view := ListView { for row[i] in root.rows: Rectangle { height:26px;
+                background:row.selected?Palette.selection-background:Palette.background;
+                accessible-role:list-item; accessible-label:row.name;
+                HorizontalLayout { spacing:0px; alignment:start;
+                    for col[j] in root.columns: Rectangle { visible:col.shown; width:col.shown?col.width:0px; clip:true;
+                        if j==0: Image { x:6px;y:5px; width:16px;height:16px;source:row.icon;image-fit:contain; }
+                        Text { x:j==0?28px:8px;width:parent.width - self.x - 6px;vertical-alignment:center;overflow:elide;
+                            color:row.selected?Palette.selection-foreground:Palette.foreground;text:j==0?row.name:j==1?row.path:j==2?row.size:row.date;}
+                    }
+                }
+                touch := TouchArea {
+                    pointer-event(e)=>{if e.kind==PointerEventKind.down {if e.button==PointerEventButton.left {root.current=i;root.select-row(i,e.modifiers.control,e.modifiers.shift);keys.focus();}
+                        if e.button==PointerEventButton.right {root.context(i);} }}
+                    moved=>{if self.pressed && abs(self.mouse-x - self.pressed-x)+abs(self.mouse-y - self.pressed-y)>8px {root.drag(i);} }
+                    double-clicked=>{root.action("open");}
+                }
+            }}
+            keys := FocusScope { key-pressed(e)=>{
+                if e.text==Key.DownArrow {root.move-row(1);return accept;} if e.text==Key.UpArrow {root.move-row(-1);return accept;}
+                if e.text==Key.Return {root.action("open");return accept;} if e.text==Key.Escape {root.action("escape");return accept;}
+                if e.modifiers.control && e.text=="a"{root.action("all");return accept;}
+                if e.modifiers.control && e.text=="c"{root.action("copy");return accept;}return reject;
+            }}
+        }
+        if root.settings: ScrollView { VerticalLayout { padding:14px;spacing:6px;alignment:start;
+            HorizontalLayout {Text {text:root.ko?"검색 대상 (경로는 | 로 구분)":"Folders or drives (separate with |)";vertical-alignment:center;} LineEdit{text<=>root.roots;horizontal-stretch:1;} }
+            HorizontalLayout {Text {text:root.ko?"제외 경로":"Excluded paths";vertical-alignment:center;}LineEdit{text<=>root.excludes;horizontal-stretch:1;} }
+            HorizontalLayout {Text {text:root.ko?"인덱스 저장 폴더":"Index folder";vertical-alignment:center;}LineEdit{text<=>root.store-path;horizontal-stretch:1;} }
+            HorizontalLayout {Text{text:root.ko?"언어 / 테마":"Language / Theme";vertical-alignment:center;}ComboBox{model:root.ko?["Windows 표시 언어","한국어","English"]:["Windows language","한국어","English"];current-index<=>root.language;}
+                ComboBox{model:root.ko?["시스템 설정 따름","라이트","다크"]:["System","Light","Dark"];current-index<=>root.theme;} ComboBox{model:root.ko?["소프트웨어","GPU (OpenGL)"]:["Software","GPU (OpenGL)"];current-index<=>root.renderer;} }
+            HorizontalLayout {Text{text:root.ko?"성능 모드":"Performance";vertical-alignment:center;}ComboBox{model:root.ko?["저메모리","균형","고성능"]:["Low Memory","Balanced","High Performance"];current-index<=>root.mode;}
+                Text{text:root.ko?"전역 단축키":"Hotkey";vertical-alignment:center;}LineEdit{text<=>root.hotkey;} }
+            HorizontalLayout {CheckBox{text:root.ko?"Windows 시작 시 트레이 실행":"Start in tray at sign-in";checked<=>root.startup;}CheckBox{text:root.ko?"시작 시 창 숨기기":"Start hidden";checked<=>root.hidden-start;} }
+            HorizontalLayout {CheckBox{text:root.ko?"닫으면 트레이로":"Close to tray";checked<=>root.close-tray;}CheckBox{text:root.ko?"Esc로 트레이 이동":"Esc to tray";checked<=>root.esc-tray;}CheckBox{text:root.ko?"항상 위에":"Always on top";checked<=>root.top;} }
+            HorizontalLayout { Text{text:root.ko?"검색 캐시 (MiB)":"Cache (MiB)";} LineEdit{text<=>root.cache-mib;} Text{text:root.ko?"아이콘 캐시 (개)":"Icon cache";}LineEdit{text<=>root.icon-cache;} Text{text:root.ko?"정렬 스레드":"Sort threads";}LineEdit{text<=>root.threads;} }
+            HorizontalLayout {Text{text:root.ko?"UI 유지 (초)":"Keep UI (seconds)";} LineEdit{text<=>root.retention;} CheckBox{text:root.ko?"숨기면 검색 매핑 해제":"Release mappings on hide";checked<=>root.release-maps;} }
+            HorizontalLayout {Text{text:root.ko?"WAL 병합 (페이지)":"WAL checkpoint (pages)";} LineEdit{text<=>root.checkpoint;} }
+            HorizontalLayout {CheckBox{text:root.ko?"트라이그램 역색인":"Trigram index";checked<=>root.grams;}CheckBox{text:root.ko?"크기":"Size";checked<=>root.sizes;}CheckBox{text:root.ko?"수정 날짜":"Modified";checked<=>root.dates;}CheckBox{text:root.ko?"속성":"Attributes";checked<=>root.attrs;} }
+            HorizontalLayout {for col[i] in root.columns: CheckBox{text:col.label;checked:col.shown;enabled:i!=0;toggled=>{root.action("column-"+i);}}}
+            HorizontalLayout { alignment:end;Button{text:root.ko?"돌아가기":"Back";clicked=>{root.action("cancel-settings");}}Button{text:root.ko?"설정 저장":"Save settings";clicked=>{root.save-config();}} }
+        } }
+        Rectangle {height:25px;background:Palette.alternate-background;
+            HorizontalLayout {padding-left:8px;padding-right:8px;Text{text:root.status;vertical-alignment:center;overflow:elide;horizontal-stretch:1;}
+                Text{text:root.engine-status;vertical-alignment:center;} }
+        }
+    }
+}
+
