@@ -16,6 +16,7 @@ export component MainWindow inherits Window {
     in property <bool> system-ko;
     out property <bool> ko: language==1 || (language==0 && system-ko);
     out property <color> canvas-color:Palette.background;
+    out property <length> results-top:results.absolute-position.y;
     out property <length> settings-inset:first-setting.absolute-position.y - pane.absolute-position.y;
     callback native-theme(int);
     in-out property <string> query <=> input.text;
@@ -28,7 +29,7 @@ export component MainWindow inherits Window {
     in-out property <int> kind:0;
     in property <[FileRow]> rows;
     in-out property <[Column]> columns;
-    in-out property <int> current:-1;
+    in-out property <int> current:-1; in-out property <bool> plain-selection:true;
     in-out property <string> status;
     in-out property <string> engine-status;
     in-out property <bool> settings;
@@ -110,13 +111,13 @@ export component MainWindow inherits Window {
         }
         results := Rectangle { visible:!root.settings; vertical-stretch:1; clip:true;
             view := ListView { for row[i] in root.rows: Rectangle { height:26px;
-                background:row.selected?Palette.selection-background:Palette.background;
+                background:(root.plain-selection?root.current==i:row.selected)?Palette.selection-background:Palette.background;
                 accessible-role:list-item; accessible-label:row.name;
                 HorizontalLayout { spacing:0px; alignment:start;
                     for col[j] in root.columns: Rectangle { visible:col.shown; width:col.shown?col.width:0px; clip:true;
                         if j==0: Image { x:6px;y:5px; width:16px;height:16px;source:row.icon;image-fit:contain; }
                         Text { x:j==0?28px:8px;width:parent.width - self.x - 6px;vertical-alignment:center;overflow:elide;
-                            color:row.selected?Palette.selection-foreground:Palette.foreground;text:j==0?row.name:j==1?row.path:j==2?row.size:row.date;}
+                            color:(root.plain-selection?root.current==i:row.selected)?Palette.selection-foreground:Palette.foreground;text:j==0?row.name:j==1?row.path:j==2?row.size:row.date;}
                     }
                 }
                 touch := TouchArea {
@@ -126,7 +127,7 @@ export component MainWindow inherits Window {
                     double-clicked=>{if root.columns[1].shown && self.mouse-x>=root.columns[0].width && self.mouse-x<root.columns[0].width+root.columns[1].width {root.action("parent");}else{root.action("open");}}
                 }
             }}
-            keys := FocusScope { key-pressed(e)=>{
+            keys := FocusScope { focus-on-click:false; key-pressed(e)=>{
                 if e.text==Key.DownArrow {root.move-row(1);return accept;} if e.text==Key.UpArrow {root.move-row(-1);return accept;}
                 if e.text==Key.Return {root.action("open");return accept;} if e.text==Key.Escape {root.action("escape");return accept;}
                 if e.modifiers.control && e.text=="a"{root.action("all");return accept;}

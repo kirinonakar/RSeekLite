@@ -13,11 +13,7 @@ fn raw_names_and_parent_updates() {
     let name = OsString::from_wide(&[0xd800, 0x2e, 0x74]);
     let id = index::put(&db, parent, &name, 0, None, None, None).unwrap();
     index::finish(&db, true).unwrap();
-    db.execute(
-        "UPDATE files SET raw=?,name='New',fold='new' WHERE id=?",
-        rusqlite::params![index::raw("New".as_ref()), parent],
-    )
-    .unwrap();
+    index::relocate(&db, parent, root, "New".as_ref()).unwrap();
     assert_eq!(
         index::path(&db, id).unwrap(),
         std::path::Path::new(r"C:\Root\New").join(name)

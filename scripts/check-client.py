@@ -36,3 +36,7 @@ with tempfile.TemporaryDirectory() as t:
         if lang!="system":assert state["ko"]==(lang=="ko"),state
         print(lang,theme,state)
 
+
+    selection=json.loads(subprocess.check_output([exe,"--benchmark-ui","selection"],env=env,timeout=12))
+    assert selection["rows"] and selection["first_press"]==0 and selection["after_update"]==0,selection
+    print("Selection on first press, retained after index update",selection)

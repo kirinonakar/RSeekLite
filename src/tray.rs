@@ -1,6 +1,6 @@
 use crate::{
     config::{self, Config},
-    watcher::{self, Msg},
+    watcher::{self, Command as EngineCommand},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -25,7 +25,7 @@ use windows_sys::Win32::{
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
 }
-const COMMANDS: [&str; 7] = [
+const COMMANDS: [&str; 8] = [
     "open",
     "quit",
     "rebuild",
@@ -33,6 +33,7 @@ const COMMANDS: [&str; 7] = [
     "rescan",
     "hide",
     "preferences",
+    "fast",
 ];
 fn event_name(cmd: &str) -> Result<Vec<u16>> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -393,7 +394,8 @@ pub fn run(open: bool) -> Result<()> {
                 4 => "rescan",
                 5 => "hide",
                 6 => "preferences",
-                7 => {
+                7 => "fast",
+                8 => {
                     let mut msg = MSG::default();
                     while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                         match msg.message {
@@ -407,14 +409,18 @@ pub fn run(open: bool) -> Result<()> {
                             ) {
                                 1 => show(&mut child)?,
                                 2 => {
-                                    let _ = engine.tx.send(Msg::Rebuild);
+                                    engine.request(EngineCommand::Rebuild);
                                 }
                                 3 => break 'host,
                                 _ => {}
                             },
                             RECREATE => icon(hwnd, NIM_ADD),
                             RESUME => {
-                                let _ = engine.tx.try_send(Msg::Reload);
+                                let new = Config::load()?;
+                                if new.targets != c.targets {
+                                    c = new;
+                                    engine.request(EngineCommand::Reload);
+                                }
                             }
                             _ => {
                                 TranslateMessage(&msg);
@@ -427,24 +433,25 @@ pub fn run(open: bool) -> Result<()> {
                 _ => return Err(io::Error::last_os_error().into()),
             };
             match cmd {
+                "fast" => engine.request(EngineCommand::Fast),
                 "open" => show(&mut child)?,
                 "quit" => break,
                 "hide" => {
                     let _ = signal("ui-hide");
                 }
                 "rebuild" => {
-                    engine.tx.send(Msg::Rebuild).ok();
+                    engine.request(EngineCommand::Rebuild);
                 }
                 "reload" | "preferences" => {
                     c = Config::load()?;
                     UnregisterHotKey(hwnd, 1);
                     register(&c.hotkey);
                     if cmd == "reload" {
-                        engine.tx.send(Msg::Reload).ok();
+                        engine.request(EngineCommand::Reload);
                     }
                 }
                 _ => {
-                    engine.tx.send(Msg::Rescan).ok();
+                    engine.rescan();
                 }
             }
         }
@@ -458,10 +465,7 @@ pub fn run(open: bool) -> Result<()> {
                 PostMessageW(h, WM_CLOSE, 0, 0);
             }
         }
-        engine
-            .stop
-            .store(true, std::sync::atomic::Ordering::Release);
-        let _ = engine.tx.try_send(Msg::Stop);
+        engine.request(EngineCommand::Stop);
         engine
             .join
             .join()

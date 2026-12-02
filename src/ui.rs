@@ -237,6 +237,7 @@ struct State {
     generation: Cell<u64>,
     cancel: RefCell<Arc<AtomicBool>>,
     debounce: slint::Timer,
+    refresh_timer: slint::Timer,
     idle: slint::Timer,
     hidden: Cell<bool>,
 }
@@ -422,6 +423,7 @@ fn worker(
     cancel: Arc<AtomicBool>,
     rx: Receiver<Req>,
 ) -> Result<()> {
+    let _cleanup = index::ReaderCleanup(&c);
     let db = index::reader(&c)?;
     db.execute_batch("BEGIN")?;
     let plan = search::plan(&db, &q, &opt, None)?;
@@ -839,6 +841,7 @@ fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
             slint::quit_event_loop()?;
         }
         "all" => {
+            w.set_plain_selection(false);
             *s.rows.sel.borrow_mut() = Selection {
                 all: true,
                 ..Default::default()
@@ -853,7 +856,10 @@ fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
         "rebuild" => {
             tray::signal("rebuild")?;
         }
-        "elevate" | "install-service" | "uninstall-service" => {
+        "elevate" => {
+            tray::signal("fast")?;
+        }
+        "install-service" | "uninstall-service" => {
             let mode = if id == "elevate" {
                 "--indexer"
             } else if id == "install-service" {
@@ -891,8 +897,28 @@ fn watch_status() -> Result<RecommendedWatcher> {
                 slint::invoke_from_event_loop(move || {
                     state(|s, w| {
                         engine_text(w, &msg);
-                        if msg == "Ready" {
-                            search(s, w);
+                        if msg == "Ready"
+                            && w.get_current() < 0
+                            && !s.rows.sel.borrow().all
+                            && !w.get_settings()
+                            && !w.get_query().trim().is_empty()
+                            && !w.get_body_enabled()
+                            && !s.refresh_timer.running()
+                        {
+                            s.refresh_timer.start(
+                                slint::TimerMode::SingleShot,
+                                Duration::from_millis(500),
+                                || {
+                                    state(|s, w| {
+                                        if w.get_current() < 0
+                                            && !s.rows.sel.borrow().all
+                                            && !w.get_settings()
+                                        {
+                                            search(s, w);
+                                        }
+                                    })
+                                },
+                            );
                         }
                     })
                 })
@@ -905,15 +931,20 @@ fn watch_status() -> Result<RecommendedWatcher> {
 }
 fn engine_text(w: &MainWindow, v: &str) {
     let msg = if w.get_ko() {
-        v.replace("Error:", "오류 ·")
-            .replace("Recovering", "복구 중")
-            .replace(
-                "Global shortcut unavailable",
-                "전역 단축키를 등록할 수 없습니다",
-            )
-            .replace("Ready", "준비")
-            .replace("Checking changes", "변경 확인 중")
-            .replace("Indexing", "인덱싱 중")
+        v.replace(
+            "Ready · checking offline changes",
+            "검색 가능 · 오프라인 변경 확인 중",
+        )
+        .replace("Starting NTFS helper", "NTFS 도우미 시작 중")
+        .replace("Error:", "오류 ·")
+        .replace("Recovering", "복구 중")
+        .replace(
+            "Global shortcut unavailable",
+            "전역 단축키를 등록할 수 없습니다",
+        )
+        .replace("Ready", "준비")
+        .replace("Checking changes", "변경 확인 중")
+        .replace("Indexing", "인덱싱 중")
     } else {
         v.into()
     };
@@ -936,7 +967,7 @@ pub fn run(bench: Option<String>) -> Result<()> {
     }
     if let Some(mode) = &bench {
         ensure!(
-            ["exit", "hide", "recreate", "settings"].contains(&mode.as_str()),
+            ["exit", "hide", "recreate", "settings", "selection"].contains(&mode.as_str()),
             "Invalid lifecycle mode"
         );
     }
@@ -975,6 +1006,7 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
         generation: Cell::new(0),
         cancel: Default::default(),
         debounce: Default::default(),
+        refresh_timer: Default::default(),
         idle: Default::default(),
         hidden: Cell::new(false),
     });
@@ -985,9 +1017,13 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
     w.on_save_config(|| state(|s, w| error(save(s, w))));
     w.on_record_query(|| state(|s, w| error(remember(s, w, false))));
     w.on_select_row(|i, ctrl, shift| {
-        state(|s, _| {
+        state(|s, w| {
+            s.refresh_timer.stop();
+            w.set_plain_selection(!ctrl && !shift);
             s.rows.sel.borrow_mut().choose(i as usize, ctrl, shift);
-            s.rows.update_selection();
+            if ctrl || shift {
+                s.rows.update_selection();
+            }
         })
     });
     w.on_context(|i| {
@@ -1045,7 +1081,36 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
         ));
         w.window().set_position(slint::PhysicalPosition::new(x, y));
     }
-    if bench == Some("settings") {
+    if bench == Some("selection") {
+        w.set_query("report".into());
+        let weak = w.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(750), move || {
+            if let Some(w) = weak.upgrade() {
+                use slint::platform::{PointerEventButton, WindowEvent};
+                let position = slint::LogicalPosition {
+                    x: 60.,
+                    y: w.get_results_top() + 13.,
+                };
+                let button = PointerEventButton::Left;
+                w.window()
+                    .dispatch_event(WindowEvent::PointerPressed { position, button });
+                let row = w.get_current();
+                w.window()
+                    .dispatch_event(WindowEvent::PointerReleased { position, button });
+                let _ = std::fs::write(config::home().unwrap().join("engine.txt"), "Ready");
+                let weak = w.as_weak();
+                slint::Timer::single_shot(Duration::from_millis(650), move || {
+                    if let Some(w) = weak.upgrade() {
+                        println!(
+                            "{}",
+                            serde_json::json!({"first_press":row,"after_update":w.get_current(),"rows":w.get_rows().row_count()})
+                        );
+                        let _ = slint::quit_event_loop();
+                    }
+                });
+            }
+        });
+    } else if bench == Some("settings") {
         w.set_settings(true);
         let weak = w.as_weak();
         slint::Timer::single_shot(Duration::from_millis(250), move || {

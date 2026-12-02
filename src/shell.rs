@@ -190,21 +190,11 @@ pub fn copy(s: String) -> Result<()> {
     Ok(())
 }
 
-pub fn elevate(mode: &str) -> Result<()> {
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
-    };
-    let mut args = OsString::from(mode);
-    if mode == "--indexer" {
-        args.push(" --data-dir \"");
-        args.push(crate::config::home()?);
-        args.push("\"");
-    }
+pub fn elevated_process(args: &OsStr) -> Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     let args = wide(args);
     let exe = wide(std::env::current_exe()?);
     let verb = wide("runas");
-    // The system elevation dialog grants consent to this one operation. The UI itself stays unelevated.
     unsafe {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -218,10 +208,23 @@ pub fn elevate(mode: &str) -> Result<()> {
         if ShellExecuteExW(&mut info) == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        WaitForSingleObject(info.hProcess, INFINITE);
+        ensure!(
+            !info.hProcess.is_null(),
+            "Windows did not return the elevated process handle"
+        );
+        Ok(OwnedHandle::from_raw_handle(info.hProcess))
+    }
+}
+pub fn elevate(mode: &str) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    let proc = elevated_process(OsStr::new(mode))?;
+    unsafe {
+        WaitForSingleObject(proc.as_raw_handle(), INFINITE);
         let mut code = 1;
-        GetExitCodeProcess(info.hProcess, &mut code);
-        CloseHandle(info.hProcess);
+        GetExitCodeProcess(proc.as_raw_handle(), &mut code);
         ensure!(code == 0, "Elevated operation returned {code}");
     }
     Ok(())

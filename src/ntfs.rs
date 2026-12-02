@@ -129,7 +129,7 @@ fn directory(f: &File, frn: u64) -> io::Result<PathBuf> {
         OpenFileById(
             f.as_raw_handle(),
             &descriptor,
-            FILE_LIST_DIRECTORY,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
             7,
             ptr::null(),
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -207,7 +207,7 @@ pub fn build(db: &Connection, c: &Config, p: &Path) -> Result<Option<u64>> {
     }
     let Some(f) = f else { return Ok(None) };
     let Ok(j) = journal(&f) else { return Ok(None) };
-    db.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS by_parent ON files(parent,raw)")?;
+    db.execute_batch(index::PARENT_INDEX)?;
     let root = index::entry(db, c, p, 0, p.as_os_str(), &fs::metadata(p)?)?;
     let mut cursor = 0u64;
     let mut buf = vec![0; 256 * 1024];

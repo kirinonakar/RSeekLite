@@ -217,12 +217,21 @@ impl Compiler<'_> {
         let indexed = !path && self.tri && folded.chars().count() >= 3 && !folded.contains('\0');
         let mut terms = Vec::new();
         if indexed {
-            let a = self.arg(format!("\"{}\"", folded.replace('"', "\"\"")));
+            let chars: Vec<_> = folded.chars().collect();
+            let mut grams = Vec::new();
+            for i in [0, (chars.len() - 3) / 2, chars.len() - 3] {
+                let gram: String = chars[i..i + 3].iter().collect();
+                let token = format!("\"{}\"", gram.replace('"', "\"\""));
+                if !grams.contains(&token) {
+                    grams.push(token);
+                }
+            }
+            let a = self.arg(grams.join(" AND "));
             terms.push(format!(
                 "f.id IN (SELECT rowid FROM grams WHERE grams MATCH {a})"
             ));
         }
-        if self.opt.case || !indexed {
+        {
             if !path && !self.opt.case {
                 let a = self.arg(folded);
                 terms.push(format!("has(f.fold,{a})"));
@@ -324,20 +333,28 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
             .join(",");
         cond = format!("({cond}) AND (f.attr & 16)=0 AND f.ext IN ({values})");
     }
+    // Materialize one reconstructed path per directory. Scanning files in rowid
+    // order avoids random reads and an extra full-path temporary table per file.
     let (cte, join) = if c.path {
         (
-            "WITH RECURSIVE t(id,path) AS (SELECT id,name FROM files WHERE parent=0 UNION ALL SELECT f.id,rtrim(t.path,'\\')||'\\'||f.name FROM files f JOIN t ON f.parent=t.id) ",
-            " JOIN t ON t.id=f.id",
+            "WITH RECURSIVE t(id,path) AS MATERIALIZED (SELECT 0,'' UNION ALL SELECT f.id,CASE WHEN f.parent=0 THEN f.name ELSE rtrim(t.path,'\\')||'\\'||f.name END FROM files f JOIN t ON f.parent=t.id WHERE (f.attr&16)!=0) ",
+            " LEFT JOIN t ON t.id=f.parent",
         )
     } else {
         ("", "")
     };
+    let full_path = "(CASE WHEN f.parent=0 THEN f.name ELSE rtrim(t.path,'\\')||'\\'||f.name END)";
+    let cond = if c.path {
+        cond.replace("t.path", full_path)
+    } else {
+        cond
+    };
     let sort = match opt.sort.as_str() {
-        "" | "name" => "f.fold",
-        "path" => "t.path COLLATE NOCASE",
-        "size" => "f.size",
-        "date" => "f.mtime",
-        "id" => "f.id",
+        "" | "name" => "f.fold".to_owned(),
+        "path" => format!("{full_path} COLLATE NOCASE"),
+        "size" => "f.size".into(),
+        "date" => "f.mtime".into(),
+        "id" => "f.id".into(),
         _ => bail!("Unknown sort column"),
     };
     let dir = if opt.desc { "DESC" } else { "ASC" };

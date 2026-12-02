@@ -7,7 +7,7 @@ use notify::{
     Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
     event::{ModifyKind, RenameMode},
 };
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use std::{
     collections::HashSet,
     fs, io,
@@ -15,7 +15,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     time::{Duration, Instant},
@@ -96,9 +96,35 @@ fn reconcile(db: &Connection, c: &Config, p: &Path) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
-    db.execute("DELETE FROM seen", [])?;
+    // Typical directories fit in one bounded page. Compare in memory so an unchanged
+    // tree does not execute two writes and a name lookup for every file at startup.
+    let mut stmt = db.prepare_cached(
+        "SELECT id,raw,attr,size,mtime,ctime FROM files WHERE parent=? LIMIT 2049",
+    )?;
+    let mut known = std::collections::HashMap::new();
+    {
+        let mut rows = stmt.query([parent])?;
+        while let Some(row) = rows.next()? {
+            known.insert(
+                index::unpack(row.get_ref(1)?.as_blob()?)?,
+                (
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, u32>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ),
+            );
+        }
+    }
+    let small = known.len() <= 2048;
+    if !small {
+        known.clear();
+        db.execute("DELETE FROM seen", [])?;
+    }
     let mut complete = true;
     for item in entries {
+        check_stop()?;
         let Ok(e) = item else {
             complete = false;
             continue;
@@ -111,14 +137,44 @@ fn reconcile(db: &Connection, c: &Config, p: &Path) -> Result<()> {
             complete = false;
             continue;
         };
-        let id = index::entry(db, c, &child, parent, &e.file_name(), &m)?;
-        db.execute("INSERT OR IGNORE INTO seen VALUES(?)", [id])?;
+        let name = e.file_name();
+        let old = known.remove(&name);
+        let attr = if c.attributes {
+            m.file_attributes()
+        } else {
+            m.file_attributes() & (16 | 1024)
+        };
+        let size = (c.sizes && !m.is_dir()).then_some(m.file_size() as i64);
+        let mt = c.modified.then(|| index::stamp(m.last_write_time()));
+        let ct = Some(index::stamp(m.creation_time()));
+        let id = match old {
+            Some((id, a, sz, modified, created))
+                if (a, sz, modified, created) == (attr, size, mt, ct) =>
+            {
+                id
+            }
+            Some((id, a, ..)) if (a ^ attr) & (16 | 1024) != 0 => {
+                index::remove(db, id)?;
+                index::put(db, parent, &name, attr, size, mt, ct)?
+            }
+            None if small => index::put(db, parent, &name, attr, size, mt, ct)?,
+            _ => index::upsert(db, parent, &name, attr, size, mt, ct)?,
+        };
+        if !small {
+            db.execute("INSERT OR IGNORE INTO seen VALUES(?)", [id])?;
+        }
         if m.is_dir() && m.file_attributes() & 1024 == 0 {
             db.execute("INSERT INTO pending VALUES(?)", [id])?;
         }
     }
     if complete {
-        purge_children(db, parent)?
+        if small {
+            for (id, ..) in known.into_values() {
+                index::remove(db, id)?;
+            }
+        } else {
+            purge_children(db, parent)?;
+        }
     }
     Ok(())
 }
@@ -126,11 +182,11 @@ fn purge_children(db: &Connection, parent: i64) -> Result<()> {
     db.execute("WITH RECURSIVE gone(id) AS (SELECT id FROM files WHERE parent=? AND id NOT IN seen UNION SELECT f.id FROM files f JOIN gone g ON f.parent=g.id) DELETE FROM files WHERE id IN gone",[parent])?;
     Ok(())
 }
-fn offline(c: &Config) -> Result<()> {
+fn offline(c: &Config, roots: &[std::path::PathBuf]) -> Result<()> {
     let _lock = index::lock(c)?;
     let mut db = index::writer(c)?;
     db.execute_batch("CREATE TEMP TABLE pending(id INTEGER PRIMARY KEY);CREATE TEMP TABLE seen(id INTEGER PRIMARY KEY)")?;
-    for root in &c.targets {
+    for root in roots {
         check_stop()?;
         if !root.is_dir() {
             if let Some(id) = index::find(&db, c, root)? {
@@ -189,166 +245,236 @@ fn ready(c: &Config) -> bool {
                 db.query_row("SELECT value FROM meta WHERE key='signature'", [], |r| {
                     r.get(0)
                 })?;
-            let check: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-            Ok(check == "ok" && s == index::signature(c)?)
+            Ok(
+                db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?
+                    == index::VERSION
+                    && s == index::signature(c)?,
+            )
         })
         .unwrap_or(false)
 }
 pub enum Msg {
-    Change(Event),
     Rescan,
-    Rebuild,
-    Reload,
-    Stop,
+    Wake,
 }
-thread_local! {static STOP:std::cell::RefCell<Option<Arc<AtomicBool>>>=const{std::cell::RefCell::new(None)};}
+#[derive(Clone, Copy)]
+pub enum Command {
+    Reload = 1,
+    Rebuild = 2,
+    Fast = 4,
+    Stop = 8,
+}
+#[derive(Default)]
+struct Controls {
+    pending: AtomicU8,
+    building: AtomicBool,
+}
+thread_local! {static CONTROL:std::cell::RefCell<Option<Arc<Controls>>>=const{std::cell::RefCell::new(None)};}
 pub fn stopping() -> bool {
-    STOP.with(|v| {
+    CONTROL.with(|v| {
         v.borrow()
             .as_ref()
-            .is_some_and(|f| f.load(Ordering::Acquire))
+            .is_some_and(|c| c.pending.load(Ordering::Acquire) != 0)
     })
 }
 pub fn check_stop() -> Result<()> {
-    anyhow::ensure!(!stopping(), "Indexing cancelled");
+    anyhow::ensure!(!stopping(), "Index operation superseded");
     Ok(())
 }
 pub struct Engine {
-    pub stop: Arc<AtomicBool>,
-    pub tx: SyncSender<Msg>,
+    controls: Arc<Controls>,
+    tx: SyncSender<Msg>,
     pub join: std::thread::JoinHandle<()>,
 }
+impl Engine {
+    pub fn request(&self, cmd: Command) {
+        if matches!(cmd, Command::Rebuild) && self.controls.building.load(Ordering::Acquire) {
+            return;
+        }
+        self.controls.pending.fetch_or(cmd as u8, Ordering::AcqRel);
+        // A full queue already guarantees a wake. The Win32 message thread must never wait for disk I/O.
+        let _ = self.tx.try_send(Msg::Wake);
+    }
+    pub fn rescan(&self) {
+        let _ = self.tx.try_send(Msg::Rescan);
+    }
+}
 pub fn start() -> Engine {
-    let (tx, rx) = mpsc::sync_channel(4096);
+    let (tx, rx) = mpsc::sync_channel(1);
     let send = tx.clone();
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = stop.clone();
+    let controls = Arc::new(Controls::default());
+    let state = controls.clone();
     let join = std::thread::spawn(move || {
-        STOP.with(|slot| *slot.borrow_mut() = Some(flag));
-        while !stopping() {
-            match session(&rx, &send) {
+        CONTROL.with(|v| *v.borrow_mut() = Some(state.clone()));
+        loop {
+            let commands = state.pending.swap(0, Ordering::AcqRel);
+            if commands & Command::Stop as u8 != 0 {
+                break;
+            }
+            let result = session(&rx, &send, &state, commands);
+            state.building.store(false, Ordering::Release);
+            if stopping() {
+                continue;
+            }
+            match result {
                 Ok(false) => break,
                 Ok(true) => continue,
                 Err(e) => {
-                    if stopping() {
-                        break;
-                    }
                     status(&format!("Error: {e:#}"));
-                    match rx.recv_timeout(Duration::from_secs(60)) {
-                        Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                        _ => continue,
+                    // A noisy drive must not continuously retry a failed whole-volume check.
+                    let until = Instant::now() + Duration::from_secs(30);
+                    while !stopping() && Instant::now() < until {
+                        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                            Err(RecvTimeoutError::Disconnected) => return,
+                            Err(_) => break,
+                            _ => {}
+                        }
                     }
                 }
             }
         }
     });
-    Engine { tx, join, stop }
+    Engine { controls, tx, join }
 }
-fn session(rx: &Receiver<Msg>, tx: &SyncSender<Msg>) -> Result<bool> {
+fn session(
+    rx: &Receiver<Msg>,
+    tx: &SyncSender<Msg>,
+    controls: &Controls,
+    commands: u8,
+) -> Result<bool> {
     let c = Config::load()?;
-    let overflow = Arc::new(AtomicBool::new(false));
-    let flag = overflow.clone();
+    #[derive(Default)]
+    struct Pending {
+        paths: HashSet<std::path::PathBuf>,
+        moves: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+        rescan: HashSet<std::path::PathBuf>,
+    }
+    let pending = Arc::new(std::sync::Mutex::new(Pending::default()));
+    let batch = pending.clone();
     let send = tx.clone();
     let exclusions = c.clone();
     let mut w = RecommendedWatcher::new(
-        move |result: notify::Result<Event>| {
-            if result.as_ref().is_ok_and(|e| {
-                !e.need_rescan()
-                    && !e.paths.is_empty()
-                    && e.paths.iter().all(|p| index::excluded(&exclusions, p))
-            }) {
-                return;
+        move |event: notify::Result<Event>| {
+            let mut batch = batch.lock().unwrap();
+            match event {
+                Ok(e) if !e.need_rescan() => {
+                    if matches!(e.kind, EventKind::Access(_))
+                        || e.paths.iter().all(|p| index::excluded(&exclusions, p))
+                    {
+                        return;
+                    }
+                    if matches!(
+                        e.kind,
+                        EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+                    ) && e.paths.len() == 2
+                        && batch.moves.len() < 8192
+                    {
+                        batch.moves.push((e.paths[0].clone(), e.paths[1].clone()));
+                    }
+                    for p in e.paths {
+                        if index::excluded(&exclusions, &p) {
+                            continue;
+                        }
+                        if let Some(root) = exclusions.targets.iter().find(|r| index::within(&p, r))
+                            && !batch.rescan.contains(root)
+                        {
+                            if batch.paths.len() >= 32768 {
+                                batch.rescan.insert(root.clone());
+                                batch.paths.retain(|x| !index::within(x, root));
+                            } else {
+                                batch.paths.insert(p);
+                            }
+                        }
+                    }
+                }
+                other => {
+                    let affected = match &other {
+                        Ok(e) => &e.paths,
+                        Err(e) => &e.paths,
+                    };
+                    for root in &exclusions.targets {
+                        if affected.is_empty() || affected.iter().any(|p| index::within(p, root)) {
+                            batch.rescan.insert(root.clone());
+                        }
+                    }
+                }
             }
-            let msg = match result {
-                Ok(e) if !e.need_rescan() => Msg::Change(e),
-                _ => Msg::Rescan,
-            };
-            if send.try_send(msg).is_err() {
-                flag.store(true, Ordering::Release);
-            }
+            drop(batch);
+            let _ = send.try_send(Msg::Wake);
         },
         notify::Config::default(),
     )?;
-    let mut fallback = false;
+    let mut unsupported = Vec::new();
     for p in &c.targets {
         if w.watch(p, RecursiveMode::Recursive).is_err() {
-            fallback = true;
+            unsupported.push(p.clone());
         }
     }
-    if ready(&c) {
-        status("Checking changes");
-        if let Err(e) = offline(&c) {
-            status(&format!("Recovering: {e}"));
-            index::rebuild(&c, |n| status(&format!("Indexing {n}")))?;
-        }
+    index::reap(&c);
+    let fast = commands & Command::Fast as u8 != 0;
+    let force = fast || commands & Command::Rebuild as u8 != 0;
+    let _broker = if fast && !ntfs::service::available() {
+        status("Starting NTFS helper");
+        Some(ntfs::service::TemporaryBroker::start().context("Starting elevated NTFS helper")?)
     } else {
+        None
+    };
+    if force || !ready(&c) {
+        controls.building.store(true, Ordering::Release);
         status("Indexing");
-        index::rebuild(&c, |n| status(&format!("Indexing {n}")))?;
+        let (_, migrated) =
+            index::build_generation(&c, !force, |n| status(&format!("Indexing {n}")))?;
+        if migrated {
+            status("Ready · checking offline changes");
+            offline(&c, &c.targets)?;
+        }
+        controls.building.store(false, Ordering::Release);
+    } else {
+        status("Ready · checking offline changes");
+        offline(&c, &c.targets)?;
     }
+    drop(_broker);
     status("Ready");
     let mut next = Instant::now() + Duration::from_secs(300);
     loop {
-        let first = if fallback {
+        if stopping() {
+            return Ok(true);
+        }
+        let first = if !unsupported.is_empty() {
             rx.recv_timeout(next.saturating_duration_since(Instant::now()))
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
-        let mut batch = vec![match first {
-            Ok(m) => m,
+        match first {
+            Ok(Msg::Rescan) => {
+                offline(&c, &c.targets)?;
+                status("Ready");
+            }
+            Ok(Msg::Wake) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(false),
             Err(RecvTimeoutError::Timeout) => {
                 next = Instant::now() + Duration::from_secs(300);
-                Msg::Rescan
-            }
-        }];
-        // Coalesce writes only after a change wakes the worker.
-        if matches!(batch[0], Msg::Change(_)) {
-            let end = Instant::now() + Duration::from_millis(90);
-            while batch.len() < 2048 {
-                match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                    Ok(m) => batch.push(m),
-                    Err(_) => break,
-                }
+                offline(&c, &unsupported)?;
+                status("Ready");
             }
         }
-        if batch.iter().any(|m| matches!(m, Msg::Stop)) {
-            return Ok(false);
-        }
-        if batch.iter().any(|m| matches!(m, Msg::Reload)) {
+        if stopping() {
             return Ok(true);
         }
-        if batch.iter().any(|m| matches!(m, Msg::Rebuild)) {
-            status("Indexing");
-            index::rebuild(&c, |n| status(&format!("Indexing {n}")))?;
-            status("Ready");
-            continue;
+        std::thread::sleep(Duration::from_millis(70));
+        if stopping() {
+            return Ok(true);
         }
-        if overflow.swap(false, Ordering::AcqRel) || batch.iter().any(|m| matches!(m, Msg::Rescan))
-        {
-            offline(&c)?;
+        let Pending {
+            mut paths,
+            mut moves,
+            rescan,
+        } = std::mem::take(&mut *pending.lock().unwrap());
+        if !rescan.is_empty() {
+            let roots = rescan.into_iter().collect::<Vec<_>>();
+            offline(&c, &roots)?;
+            paths.retain(|p| !roots.iter().any(|r| index::within(p, r)));
             status("Ready");
-            continue;
-        }
-        let mut paths = HashSet::new();
-        let mut moves = vec![];
-        for msg in batch {
-            if let Msg::Change(e) = msg {
-                if matches!(e.kind, EventKind::Access(_)) {
-                    continue;
-                }
-                if matches!(
-                    e.kind,
-                    EventKind::Modify(ModifyKind::Name(RenameMode::Both))
-                ) && e.paths.len() == 2
-                {
-                    moves.push((e.paths[0].clone(), e.paths[1].clone()));
-                }
-                for p in e.paths {
-                    if !index::excluded(&c, &p) {
-                        paths.insert(p);
-                    }
-                }
-            }
         }
         if paths.is_empty() {
             continue;
@@ -368,8 +494,11 @@ fn session(rx: &Receiver<Msg>, tx: &SyncSender<Msg>) -> Result<bool> {
         for p in paths {
             refresh(&txn, &c, &p)?;
         }
+        let changed = txn.total_changes() > 0;
         txn.commit()?;
-        status("Ready");
+        if changed {
+            status("Ready");
+        }
     }
 }
 fn relocate(db: &Connection, c: &Config, old: &Path, new: &Path) -> Result<()> {
@@ -381,10 +510,7 @@ fn relocate(db: &Connection, c: &Config, old: &Path, new: &Path) -> Result<()> {
         && let Some(parent) = index::find(db, c, dir)?
         && index::find(db, c, new)?.is_none()
     {
-        db.execute(
-            "UPDATE files SET parent=?,raw=? WHERE id=?",
-            params![parent, index::raw(name), id],
-        )?;
+        index::relocate(db, id, parent, name)?;
     }
     Ok(())
 }

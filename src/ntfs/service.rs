@@ -205,7 +205,7 @@ fn dispatch() -> Result<()> {
         wait_hint: Duration::ZERO,
         process_id: None,
     };
-    let first = server_pipe(true)?;
+    let first = server_pipe_at(true, PIPE)?;
     handle.set_service_status(status(ServiceState::Running))?;
     std::thread::spawn(move || {
         let _ = serve(first);
@@ -214,10 +214,10 @@ fn dispatch() -> Result<()> {
     handle.set_service_status(status(ServiceState::Stopped))?;
     Ok(())
 }
-fn server_pipe(first: bool) -> Result<File> {
+fn server_pipe_at(first: bool, name: &str) -> Result<File> {
     unsafe {
         let mut sd = ptr::null_mut();
-        let acl = crate::tray::wide("D:P(A;;GA;;;SY)(A;;0x12019b;;;AU)");
+        let acl = crate::tray::wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;AU)");
         ensure!(
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 acl.as_ptr(),
@@ -233,7 +233,7 @@ fn server_pipe(first: bool) -> Result<File> {
             bInheritHandle: 0,
         };
         let h = CreateNamedPipeW(
-            crate::tray::wide(PIPE).as_ptr(),
+            crate::tray::wide(name).as_ptr(),
             PIPE_ACCESS_DUPLEX
                 | if first {
                     FILE_FLAG_FIRST_PIPE_INSTANCE
@@ -261,10 +261,10 @@ fn serve(mut pipe: File) -> Result<()> {
         if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), ptr::null_mut()) } == 0
             && io::Error::last_os_error().raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32)
         {
-            pipe = server_pipe(false)?;
+            pipe = server_pipe_at(false, PIPE)?;
             continue;
         }
-        let next = server_pipe(false)?;
+        let next = server_pipe_at(false, PIPE)?;
         if active.load(Ordering::Acquire) < 12 {
             let count = active.clone();
             count.fetch_add(1, Ordering::AcqRel);
@@ -296,16 +296,25 @@ impl Drop for AsClient {
         }
     }
 }
-fn readable_parent(vol: &File, frn: u64, pipe: HANDLE) -> Option<PathBuf> {
+fn readable_parent(
+    vol: &File,
+    frn: u64,
+    pipe: HANDLE,
+    verified: &mut std::collections::HashSet<PathBuf>,
+) -> Option<PathBuf> {
     let _client = AsClient::new(pipe).ok()?;
     let p = directory(vol, frn).ok()?;
     for parent in p.ancestors() {
+        if verified.contains(parent) {
+            break;
+        }
         let m = fs::symlink_metadata(parent).ok()?;
         if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return None;
         }
         fs::read_dir(parent).ok()?;
     }
+    verified.extend(p.ancestors().map(Path::to_owned));
     Some(p)
 }
 fn frame(w: &mut impl Write, kind: u8, frn: u64, reason: u32, p: &Path) -> Result<()> {
@@ -385,16 +394,52 @@ fn entries(
         }
     }
 }
+fn initial_error(pipe: &mut File, message: &str) -> Result<()> {
+    let msg = message.as_bytes();
+    let len = msg.len().min(4096);
+    pipe.write_all(b"ERR!")?;
+    pipe.write_all(&(len as u32).to_le_bytes())?;
+    pipe.write_all(&msg[..len])?;
+    Ok(())
+}
 fn reply(pipe: &mut File) -> Result<()> {
     let mut req = [0; 30];
     pipe.read_exact(&mut req)?;
+    reply_to(pipe, req, false)
+}
+fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> {
     ensure!(
         &req[..4] == b"RSL1" && req[5].is_ascii_uppercase() && matches!(req[4], b'E' | b'J'),
         "Invalid request"
     );
     let op = req[4];
-    let vol = volume(req[5])?;
-    let j = journal(&vol)?;
+    let vol = match volume(req[5]) {
+        Ok(f) => f,
+        Err(e) => {
+            initial_error(pipe, &e.to_string())?;
+            return Err(e.into());
+        }
+    };
+    let j = match journal(&vol) {
+        Ok(j) => j,
+        Err(e)
+            if create_missing
+                && e.downcast_ref::<io::Error>()
+                    .is_some_and(|v| v.raw_os_error() == Some(ERROR_JOURNAL_NOT_ACTIVE as i32)) =>
+        {
+            let write = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(7)
+                .open(format!(r"\\.\{}:", req[5] as char))?;
+            ioctl(&write, FSCTL_CREATE_USN_JOURNAL, &[0; 16], &mut [])?;
+            journal(&vol)?
+        }
+        Err(e) => {
+            initial_error(pipe, &format!("{e:#}"))?;
+            return Err(e);
+        }
+    };
     let mut cursor = u64at(&req, 6) as i64;
     if op == b'J' {
         ensure!(
@@ -422,10 +467,11 @@ fn reply(pipe: &mut File) -> Result<()> {
             };
             ensure!(n >= 8 && u64at(&buf, 0) > pos, "MFT cursor stalled");
             pos = u64at(&buf, 0);
+            let mut verified = std::collections::HashSet::new();
             records(&buf[8..n], |r| {
                 if r.attr & 16 != 0
                     && r.attr & 1024 == 0
-                    && let Some(p) = readable_parent(&vol, r.frn, h)
+                    && let Some(p) = readable_parent(&vol, r.frn, h, &mut verified)
                 {
                     let _client = AsClient::new(h)?;
                     frame(&mut w, 1, r.frn, 0, &p)?;
@@ -462,13 +508,14 @@ fn reply(pipe: &mut File) -> Result<()> {
                 "USN cursor stalled"
             );
             cursor = u64at(&buf, 0) as i64;
+            let mut verified = std::collections::HashSet::new();
             records(&buf[8..n], |r| {
                 if seen.len() >= 256 {
                     seen.clear();
                 }
                 let dir = seen
                     .entry(r.parent)
-                    .or_insert_with(|| readable_parent(&vol, r.parent, h));
+                    .or_insert_with(|| readable_parent(&vol, r.parent, h, &mut verified));
                 if let Some(parent) = dir
                     && Path::new(&r.name).file_name() == Some(&r.name)
                 {
@@ -484,7 +531,7 @@ fn reply(pipe: &mut File) -> Result<()> {
     Ok(())
 }
 pub fn available() -> bool {
-    server_pid().is_ok()
+    LOCAL.with(|v| v.borrow().is_some()) || server_pid().is_ok()
 }
 fn server_pid() -> Result<u32> {
     let scm = manager(ServiceManagerAccess::CONNECT)?;
@@ -498,7 +545,10 @@ fn receive(
     state: Option<(i64, i64, i64)>,
     mut consume: impl FnMut(u8, u64, u32, &Path, Option<[i64; 3]>) -> Result<()>,
 ) -> Result<(i64, i64, i64)> {
-    let pid = server_pid()?;
+    let (address, pid) = match LOCAL.with(|v| v.borrow().as_ref().map(|(s, p)| (s.clone(), *p))) {
+        Some(endpoint) => endpoint,
+        None => (PIPE.to_owned(), server_pid()?),
+    };
     let name = root.to_string_lossy();
     let letter = name
         .as_bytes()
@@ -513,7 +563,8 @@ fn receive(
     let mut pipe = OpenOptions::new()
         .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE)
         .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION)
-        .open(PIPE)?;
+        .open(&address)
+        .with_context(|| format!("Cannot connect to NTFS broker {pid}"))?;
     let mut server = 0;
     ensure!(
         unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) } != 0
@@ -532,7 +583,17 @@ fn receive(
     pipe.write_all(&req)?;
     let mut reader = BufReader::new(pipe);
     let mut header = [0; 32];
-    reader.read_exact(&mut header)?;
+    reader.read_exact(&mut header[..4])?;
+    if &header[..4] == b"ERR!" {
+        let mut n = [0; 4];
+        reader.read_exact(&mut n)?;
+        let len = u32::from_le_bytes(n) as usize;
+        ensure!(len <= 4096, "Invalid broker message");
+        let mut msg = vec![0; len];
+        reader.read_exact(&mut msg)?;
+        bail!("NTFS broker: {}", String::from_utf8_lossy(&msg));
+    }
+    reader.read_exact(&mut header[4..])?;
     let mut tag = [0];
     loop {
         reader.read_exact(&mut tag)?;
@@ -588,9 +649,11 @@ fn receive(
     ))
 }
 pub(super) fn initial(db: &Connection, c: &Config, p: &Path) -> Result<u64> {
-    db.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS by_parent ON files(parent,raw)")?;
+    db.execute_batch(index::PARENT_INDEX)?;
     let root = index::entry(db, c, p, 0, p.as_os_str(), &fs::metadata(p)?)?;
     let mut parent = None;
+    let mut count = 0u64;
+    let mut last = Instant::now();
     let (serial, journal, next) = receive(p, None, |kind, frn, attr, part, data| {
         if kind == 1 {
             parent = None;
@@ -606,8 +669,13 @@ pub(super) fn initial(db: &Connection, c: &Config, p: &Path) -> Result<u64> {
         } else if let Some((id, dir)) = &parent
             && !index::excluded(c, &dir.join(part))
         {
+            count += 1;
+            if count % 1024 == 0 && last.elapsed() >= Duration::from_millis(450) {
+                crate::watcher::status(&format!("Indexing {} {count}", p.display()));
+                last = Instant::now();
+            }
             let [size, modified, created] = data.context("Missing entry metadata")?;
-            let child = index::put(
+            let child = index::upsert(
                 db,
                 *id,
                 part.as_os_str(),
@@ -620,10 +688,12 @@ pub(super) fn initial(db: &Connection, c: &Config, p: &Path) -> Result<u64> {
                 c.modified.then_some(modified),
                 Some(created),
             )?;
-            db.execute(
-                "INSERT OR IGNORE INTO refs VALUES(?,?,?)",
-                params![root, frn as i64, child],
-            )?;
+            if attr & 16 != 0 {
+                db.execute(
+                    "INSERT OR IGNORE INTO refs VALUES(?,?,?)",
+                    params![root, frn as i64, child],
+                )?;
+            }
         }
         Ok(())
     })?;
@@ -679,4 +749,115 @@ mod tests {
         assert_eq!(items[OsStr::new("alias")], items[OsStr::new("first")]);
         assert_eq!(items[OsStr::new("alias")].1, 4);
     }
+}
+
+thread_local! {static LOCAL:RefCell<Option<(String,u32)>>=const{RefCell::new(None)};}
+fn broker_address(parent: u32) -> String {
+    format!(r"\\.\pipe\RSeekLite.NTFS.temporary.{parent}")
+}
+fn broker_event(parent: u32) -> Vec<u16> {
+    crate::tray::wide(format!(r"Local\RSeekLite.broker.stop.{parent}"))
+}
+pub struct TemporaryBroker {
+    stop: OwnedHandle,
+    _process: OwnedHandle,
+}
+impl TemporaryBroker {
+    pub fn start() -> Result<Self> {
+        let parent = std::process::id();
+        let address = broker_address(parent);
+        let stop = unsafe { CreateEventW(ptr::null(), 1, 0, broker_event(parent).as_ptr()) };
+        ensure!(!stop.is_null(), "Cannot create NTFS broker lifetime event");
+        let stop = unsafe { OwnedHandle::from_raw_handle(stop) };
+        let process =
+            crate::shell::elevated_process(OsStr::new(&format!("--volume-broker {parent}")))?;
+        let pid = unsafe { GetProcessId(process.as_raw_handle()) };
+        ensure!(pid != 0, "Cannot identify elevated NTFS broker");
+        let start = Instant::now();
+        loop {
+            if unsafe { WaitNamedPipeW(crate::tray::wide(&address).as_ptr(), 100) } != 0 {
+                break;
+            }
+            ensure!(
+                unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT,
+                "Elevated NTFS broker exited during startup"
+            );
+            ensure!(
+                start.elapsed() < Duration::from_secs(12),
+                "Timed out starting NTFS broker"
+            );
+            std::thread::sleep(Duration::from_millis(35));
+        }
+        LOCAL.with(|v| *v.borrow_mut() = Some((address.clone(), pid)));
+        Ok(Self {
+            stop,
+            _process: process,
+        })
+    }
+}
+impl Drop for TemporaryBroker {
+    fn drop(&mut self) {
+        LOCAL.with(|v| v.borrow_mut().take());
+        unsafe {
+            SetEvent(self.stop.as_raw_handle());
+        }
+    }
+}
+pub fn temporary_server(parent: u32) -> Result<()> {
+    ensure!(elevated()?, "NTFS broker requires elevation");
+    let h = unsafe { OpenProcess(SYNCHRONIZE, 0, parent) };
+    if h.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    let owner = unsafe { OwnedHandle::from_raw_handle(h) };
+    let address = broker_address(parent);
+    let first = server_pipe_at(true, &address)?;
+    let done = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    ensure!(!done.is_null(), "Cannot create broker stop event");
+    let done = Arc::new(unsafe { OwnedHandle::from_raw_handle(done) });
+    let signal = done.clone();
+    std::thread::spawn(move || {
+        let mut pipe = first;
+        loop {
+            let ok = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), ptr::null_mut()) } != 0
+                || io::Error::last_os_error().raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32);
+            if !ok {
+                break;
+            }
+            let mut client = 0;
+            if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client) } != 0
+                && client == parent
+            {
+                let mut req = [0; 30];
+                if pipe.read_exact(&mut req).is_ok() {
+                    if &req[..5] == b"RSL1Q" {
+                        break;
+                    }
+                    let _ = reply_to(&mut pipe, req, true);
+                }
+            }
+            unsafe {
+                FlushFileBuffers(pipe.as_raw_handle());
+                DisconnectNamedPipe(pipe.as_raw_handle());
+            }
+        }
+        unsafe {
+            SetEvent(signal.as_raw_handle());
+        }
+    });
+    // An abandoned client cannot leave an elevated helper running.
+    let stop = unsafe { OpenEventW(SYNCHRONIZE, 0, broker_event(parent).as_ptr()) };
+    if stop.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    let stop = unsafe { OwnedHandle::from_raw_handle(stop) };
+    let handles = [
+        owner.as_raw_handle(),
+        done.as_raw_handle(),
+        stop.as_raw_handle(),
+    ];
+    unsafe {
+        WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE);
+    }
+    Ok(())
 }

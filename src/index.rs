@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-pub const VERSION: i32 = 2;
+pub const VERSION: i32 = 3;
 pub fn raw(s: &OsStr) -> Vec<u8> {
     s.encode_wide().flat_map(u16::to_le_bytes).collect()
 }
@@ -49,10 +49,21 @@ pub fn reader(c: &Config) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     tune(&db, c)?;
-    ensure!(
-        db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? == VERSION,
-        "Index version mismatch"
-    );
+    let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(matches!(version, 2 | VERSION), "Index version mismatch");
+    if version == 2 {
+        db.create_scalar_function(
+            "pack_old",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let name =
+                    os(ctx.get_raw(0).as_blob()?).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                Ok(packed(&name).into_owned())
+            },
+        )?;
+        db.execute_batch("CREATE TEMP VIEW lookup_names AS SELECT id,parent,pack_old(raw) AS raw FROM main.files")?;
+    }
     Ok(db)
 }
 pub fn writer(c: &Config) -> Result<Connection> {
@@ -68,28 +79,79 @@ pub fn lock(c: &Config) -> Result<fs::File> {
         .truncate(false)
         .write(true)
         .open(dir.join("writer.lock"))?;
-    f.lock().context("Cannot lock index writer")?;
+    loop {
+        match f.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                crate::watcher::check_stop()?;
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(f)
 }
+pub const PARENT_INDEX: &str = "CREATE INDEX IF NOT EXISTS by_parent ON files(parent,namekey)";
 pub fn schema(db: &Connection) -> Result<()> {
-    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA user_version=2;
-    CREATE TABLE files(id INTEGER PRIMARY KEY AUTOINCREMENT,parent INTEGER NOT NULL,raw BLOB NOT NULL,name TEXT NOT NULL,fold TEXT NOT NULL,ext TEXT NOT NULL,attr INTEGER NOT NULL,size INTEGER,mtime INTEGER,ctime INTEGER);
-
+    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA user_version=3;
+    CREATE TABLE files(id INTEGER PRIMARY KEY,parent INTEGER NOT NULL,namekey INTEGER NOT NULL,raw BLOB NOT NULL,display TEXT,norm TEXT,
+        name TEXT GENERATED ALWAYS AS (coalesce(display,cast(raw AS TEXT))) VIRTUAL,
+        fold TEXT GENERATED ALWAYS AS (coalesce(norm,name)) VIRTUAL,
+        ext TEXT,attr INTEGER NOT NULL,size INTEGER,mtime INTEGER,created_delta INTEGER,
+        ctime INTEGER GENERATED ALWAYS AS (created_delta+coalesce(mtime,0)) VIRTUAL);
+    CREATE VIEW lookup_names AS SELECT id,parent,raw FROM files;
     CREATE TABLE volume(root INTEGER PRIMARY KEY,serial INTEGER,journal INTEGER,next INTEGER,guid TEXT);
     CREATE TABLE refs(root INTEGER,frn INTEGER,id INTEGER,PRIMARY KEY(root,frn,id)) WITHOUT ROWID;
-    CREATE TRIGGER clean_refs AFTER DELETE ON files BEGIN DELETE FROM refs WHERE id=old.id; DELETE FROM volume WHERE root=old.id; END; CREATE INDEX refs_by_id ON refs(id); CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);")?;
+    CREATE INDEX refs_by_id ON refs(id);
+    CREATE TRIGGER clean_refs AFTER DELETE ON files WHEN old.attr&16!=0 BEGIN DELETE FROM refs WHERE id=old.id; DELETE FROM volume WHERE root=old.id; END;
+    CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);")?;
     Ok(())
 }
 pub fn finish(db: &Connection, tri: bool) -> Result<()> {
-    db.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS by_parent ON files(parent,raw);CREATE INDEX by_size ON files(size);CREATE INDEX by_date ON files(mtime);CREATE INDEX by_name ON files(fold); CREATE INDEX by_ext ON files(ext,fold);")?;
+    db.execute_batch(PARENT_INDEX)?;
+    db.execute_batch("CREATE INDEX by_ext ON files(ext) WHERE ext IS NOT NULL; CREATE INDEX by_dir_parent ON files(parent) WHERE (attr&16)!=0;")?;
     if tri {
-        db.execute_batch("CREATE VIRTUAL TABLE grams USING fts5(fold,content='files',content_rowid='id',tokenize='trigram case_sensitive 1');
-    INSERT INTO grams(grams) VALUES('rebuild');
-    CREATE TRIGGER ins AFTER INSERT ON files BEGIN INSERT INTO grams(rowid,fold) VALUES(new.id,new.fold);END;
-    CREATE TRIGGER del AFTER DELETE ON files BEGIN INSERT INTO grams(grams,rowid,fold) VALUES('delete',old.id,old.fold);END;
-    CREATE TRIGGER upd AFTER UPDATE OF fold ON files WHEN old.fold!=new.fold BEGIN INSERT INTO grams(grams,rowid,fold) VALUES('delete',old.id,old.fold);INSERT INTO grams(rowid,fold) VALUES(new.id,new.fold);END;")?;
+        db.execute_batch("CREATE VIRTUAL TABLE grams USING fts5(fold,content='files',content_rowid='id',tokenize='trigram case_sensitive 1',detail=none,columnsize=0);
+        INSERT INTO grams(grams) VALUES('rebuild');
+        CREATE TRIGGER ins AFTER INSERT ON files BEGIN INSERT INTO grams(rowid,fold) VALUES(new.id,new.fold); END;
+        CREATE TRIGGER del AFTER DELETE ON files BEGIN INSERT INTO grams(grams,rowid,fold) VALUES('delete',old.id,old.fold); END;
+        CREATE TRIGGER upd AFTER UPDATE OF raw,norm ON files WHEN old.fold!=new.fold BEGIN INSERT INTO grams(grams,rowid,fold) VALUES('delete',old.id,old.fold);INSERT INTO grams(rowid,fold) VALUES(new.id,new.fold); END;")?;
     }
     Ok(())
+}
+fn packed(name: &OsStr) -> std::borrow::Cow<'_, [u8]> {
+    if let Some(s) = name.to_str() {
+        return std::borrow::Cow::Borrowed(s.as_bytes());
+    }
+    let mut b = vec![255];
+    b.extend(raw(name));
+    std::borrow::Cow::Owned(b)
+}
+pub(crate) fn unpack(b: &[u8]) -> Result<OsString> {
+    if let Some(rest) = b.strip_prefix(&[255]) {
+        os(rest)
+    } else {
+        Ok(std::str::from_utf8(b)?.into())
+    }
+}
+fn key(b: &[u8]) -> i32 {
+    b.iter().fold(2166136261u32, |h, c| {
+        (h ^ u32::from(*c)).wrapping_mul(16777619)
+    }) as i32
+}
+fn spell(name: &OsStr) -> (Option<String>, Option<String>, Option<String>) {
+    let text = name.to_string_lossy();
+    let folded = text.to_lowercase();
+    let ext = Path::new(&*text)
+        .extension()
+        .map(|x| x.to_string_lossy().to_lowercase())
+        .filter(|x| !x.is_empty());
+    let norm = (folded != text).then_some(folded);
+    (
+        name.to_str().is_none().then(|| text.into_owned()),
+        norm,
+        ext,
+    )
 }
 pub fn put(
     db: &Connection,
@@ -100,37 +162,80 @@ pub fn put(
     mt: Option<i64>,
     ct: Option<i64>,
 ) -> Result<i64> {
-    let text = name.to_string_lossy();
-    let fold = text.to_lowercase();
-    let ext = if attr & 16 == 0 {
-        Path::new(&*text)
-            .extension()
-            .map(|x| x.to_string_lossy().to_lowercase())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    Ok(db.prepare_cached("INSERT INTO files(parent,raw,name,fold,ext,attr,size,mtime,ctime) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET name=excluded.name,fold=excluded.fold,ext=excluded.ext,attr=excluded.attr,size=excluded.size,mtime=excluded.mtime,ctime=excluded.ctime RETURNING id")?.query_row(params![parent,raw(name),text,fold,ext,attr,size,mt,ct],|r|r.get(0))?)
+    insert(db, None, parent, name, attr, size, mt, ct)
 }
-fn stamp(t: u64) -> i64 {
-    (t / 10_000_000) as i64 - 11644473600
+fn insert(
+    db: &Connection,
+    id: Option<i64>,
+    parent: i64,
+    name: &OsStr,
+    attr: u32,
+    size: Option<i64>,
+    mt: Option<i64>,
+    ct: Option<i64>,
+) -> Result<i64> {
+    let raw = packed(name);
+    let (display, norm, ext) = spell(name);
+    db.prepare_cached("INSERT INTO files(id,parent,namekey,raw,display,norm,ext,attr,size,mtime,created_delta) VALUES(?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![id,parent,key(&raw),raw.as_ref(),display,norm,if attr&16==0{ext}else{None},attr,size,mt,ct.map(|v|v-mt.unwrap_or(0))])?;
+    Ok(db.last_insert_rowid())
+}
+fn child(db: &Connection, parent: i64, name: &OsStr) -> Result<Option<i64>> {
+    let raw = packed(name);
+    Ok(db
+        .prepare_cached("SELECT id FROM files WHERE parent=? AND namekey=? AND raw=?")?
+        .query_row(params![parent, key(&raw), raw.as_ref()], |r| r.get(0))
+        .optional()?)
+}
+pub fn upsert(
+    db: &Connection,
+    parent: i64,
+    name: &OsStr,
+    attr: u32,
+    size: Option<i64>,
+    mt: Option<i64>,
+    ct: Option<i64>,
+) -> Result<i64> {
+    if let Some(id) = child(db, parent, name)? {
+        db.prepare_cached("UPDATE files SET attr=?1,size=?2,mtime=?3,created_delta=?4 WHERE id=?5 AND (attr IS NOT ?1 OR size IS NOT ?2 OR mtime IS NOT ?3 OR created_delta IS NOT ?4)")?
+            .execute(params![attr,size,mt,ct.map(|v|v-mt.unwrap_or(0)),id])?;
+        return Ok(id);
+    }
+    put(db, parent, name, attr, size, mt, ct)
+}
+pub fn relocate(db: &Connection, id: i64, parent: i64, name: &OsStr) -> Result<()> {
+    let raw = packed(name);
+    let (display, norm, ext) = spell(name);
+    db.execute("UPDATE files SET parent=?,raw=?,namekey=?,display=?,norm=?,ext=CASE WHEN attr&16=0 THEN ? END WHERE id=?",params![parent,raw.as_ref(),key(&raw),display,norm,ext,id])?;
+    Ok(())
+}
+pub(crate) fn stamp(t: u64) -> i64 {
+    (t / 10_000_000) as i64 - 11_644_473_600
 }
 pub fn entry(
     db: &Connection,
     c: &Config,
-    p: &Path,
+    _p: &Path,
     parent: i64,
     name: &OsStr,
     m: &fs::Metadata,
 ) -> Result<i64> {
-    let attr = m.file_attributes();
+    metadata_entry(db, c, parent, name, m, false)
+}
+fn metadata_entry(
+    db: &Connection,
+    c: &Config,
+    parent: i64,
+    name: &OsStr,
+    m: &fs::Metadata,
+    new: bool,
+) -> Result<i64> {
     let attr = if c.attributes {
-        attr
+        m.file_attributes()
     } else {
-        attr & (16 | 1024)
+        m.file_attributes() & (16 | 1024)
     };
-    let _ = p;
-    put(
+    let store = if new { put } else { upsert };
+    store(
         db,
         parent,
         name,
@@ -173,7 +278,7 @@ pub fn walk(
     } else {
         path.file_name().context("Invalid name")?
     };
-    let root = entry(db, c, path, parent, name, &meta)?;
+    let root = metadata_entry(db, c, parent, name, &meta, true)?;
     let mut count = 1;
     // Keep only open ancestor enumerators, including for directories with millions of siblings.
     let mut stack = Vec::new();
@@ -192,7 +297,7 @@ pub fn walk(
             continue;
         }
         let Ok(m) = item.metadata() else { continue };
-        let child = entry(db, c, &p, *id, &item.file_name(), &m)?;
+        let child = metadata_entry(db, c, *id, &item.file_name(), &m, true)?;
         count += 1;
         if count % 8192 == 0 {
             progress(count)
@@ -209,11 +314,11 @@ pub fn walk(
 pub fn path(db: &Connection, id: i64) -> Result<PathBuf> {
     let mut parts = Vec::new();
     let mut cur = id;
-    let mut st = db.prepare_cached("SELECT parent,raw FROM files WHERE id=?")?;
+    let mut st = db.prepare_cached("SELECT parent,raw FROM lookup_names WHERE id=?")?;
     while cur != 0 {
         ensure!(parts.len() < 16384, "Invalid parent chain");
         let (parent, b): (i64, Vec<u8>) = st.query_row([cur], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let name = os(&b)?;
+        let name = unpack(&b)?;
         if parent != 0 {
             ensure!(
                 Path::new(&name).components().count() == 1
@@ -239,17 +344,14 @@ pub fn find(db: &Connection, c: &Config, p: &Path) -> Result<Option<i64>> {
     else {
         return Ok(None);
     };
-    let mut st = db.prepare_cached("SELECT id FROM files WHERE parent=? AND raw=?")?;
+
     let mut parent = 0;
     for name in std::iter::once(root.as_os_str()).chain(
         p.components()
             .skip(root.components().count())
             .map(|v| v.as_os_str()),
     ) {
-        let Some(id) = st
-            .query_row(params![parent, raw(name)], |r| r.get(0))
-            .optional()?
-        else {
+        let Some(id) = child(db, parent, name)? else {
             return Ok(None);
         };
         parent = id;
@@ -268,12 +370,98 @@ pub fn signature(c: &Config) -> Result<String> {
         c.modified,
         c.attributes,
         c.trigram,
-        crate::ntfs::service::available(),
     ))?)
 }
-pub fn rebuild(c: &Config, mut progress: impl FnMut(u64)) -> Result<u64> {
+pub fn rebuild(c: &Config, progress: impl FnMut(u64)) -> Result<u64> {
+    Ok(build_generation(c, false, progress)?.0)
+}
+fn migrate(c: &Config, tx: &Connection, progress: &mut impl FnMut(u64)) -> Result<Option<u64>> {
+    let Ok(old) = reader(c) else { return Ok(None) };
+    if old.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? != 2 {
+        return Ok(None);
+    }
+    old.execute_batch("BEGIN")?;
+    let sig: String = old.query_row("SELECT value FROM meta WHERE key='signature'", [], |r| {
+        r.get(0)
+    })?;
+    let mut sig: Vec<serde_json::Value> = serde_json::from_str(&sig)?;
+    sig.truncate(6);
+    if serde_json::to_value(sig)? != serde_json::from_str::<serde_json::Value>(&signature(c)?)? {
+        return Ok(None);
+    }
+    let mut st =
+        old.prepare("SELECT id,parent,raw,attr,size,mtime,ctime FROM files ORDER BY id")?;
+    let mut rows = st.query([])?;
+    let mut n = 0;
+    while let Some(r) = rows.next()? {
+        let name = os(r.get_ref(2)?.as_blob()?)?;
+        insert(
+            tx,
+            Some(r.get(0)?),
+            r.get(1)?,
+            &name,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+        )?;
+        n += 1;
+        if n % 8192 == 0 {
+            crate::watcher::check_stop()?;
+            progress(n)
+        }
+    }
+    for (read, write) in [
+        (
+            "SELECT root,serial,journal,next,guid FROM volume",
+            "INSERT INTO volume VALUES(?,?,?,?,?)",
+        ),
+        (
+            "SELECT r.root,r.frn,r.id FROM refs r JOIN files f ON f.id=r.id WHERE f.attr&16!=0",
+            "INSERT OR IGNORE INTO refs VALUES(?,?,?)",
+        ),
+    ] {
+        let mut src = old.prepare(read)?;
+        let cols = src.column_count();
+        let mut dest = tx.prepare(write)?;
+        let mut items = src.query([])?;
+        while let Some(r) = items.next()? {
+            let args = (0..cols)
+                .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            dest.execute(rusqlite::params_from_iter(args))?;
+        }
+    }
+    Ok(Some(n))
+}
+pub fn build_generation(
+    c: &Config,
+    allow_migration: bool,
+    mut progress: impl FnMut(u64),
+) -> Result<(u64, bool)> {
+    let before = active(c).ok();
     let _lock = lock(c)?;
+    if active(c).ok() != before
+        && let Ok(db) = reader(c)
+        && db
+            .query_row("SELECT value FROM meta WHERE key='signature'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+            == Some(signature(c)?)
+    {
+        return Ok((
+            db.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?,
+            false,
+        ));
+    }
     let dir = c.store()?;
+    if let Some(name) = active(c)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+    {
+        cleanup(&dir, &name);
+    }
     let name = format!(
         "files-{}-{}.db",
         std::process::id(),
@@ -282,17 +470,33 @@ pub fn rebuild(c: &Config, mut progress: impl FnMut(u64)) -> Result<u64> {
             .as_nanos()
     );
     let dest = dir.join(&name);
-    let build = (|| -> Result<u64> {
+    let build = (|| -> Result<(u64, bool)> {
         let mut db = Connection::open(&dest)?;
         tune(&db, c)?;
         schema(&db)?;
         db.progress_handler(8192, Some(crate::watcher::stopping));
         let tx = db.transaction()?;
-        let mut total = 0;
+        let migrated = if allow_migration {
+            tx.execute_batch("SAVEPOINT migrate")?;
+            match migrate(c, &tx, &mut progress) {
+                Ok(result) => {
+                    tx.execute_batch("RELEASE migrate")?;
+                    result
+                }
+                Err(_) => {
+                    tx.execute_batch("ROLLBACK TO migrate; RELEASE migrate")?;
+                    crate::watcher::check_stop()?;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut total = migrated.unwrap_or(0);
         let mut done: Vec<&Path> = vec![];
         let mut roots = c.targets.clone();
         roots.sort_by_key(|r| r.components().count());
-        for p in &roots {
+        for p in roots.iter().filter(|_| migrated.is_none()) {
             ensure!(p.is_absolute(), "Expected absolute root: {}", p.display());
             if done.iter().any(|r| within(p, r)) || excluded(c, p) {
                 continue;
@@ -301,20 +505,31 @@ pub fn rebuild(c: &Config, mut progress: impl FnMut(u64)) -> Result<u64> {
                 continue;
             }
             tx.execute_batch("SAVEPOINT mft")?;
-            let n = match crate::ntfs::build(&tx, c, p) {
+            let result = crate::ntfs::build(&tx, c, p);
+            let source = match &result {
+                Ok(Some(_)) => "MFT + USN".to_owned(),
+                Ok(None) => "Directory notifications".to_owned(),
+                Err(e) => format!("Directory fallback: {e:#}"),
+            };
+            let n = match result {
                 Ok(Some(n)) => {
                     tx.execute_batch("RELEASE mft")?;
                     n
                 }
                 _ => {
                     tx.execute_batch("ROLLBACK TO mft; RELEASE mft")?;
+                    crate::watcher::check_stop()?;
                     walk(&tx, c, p, 0, &mut |n| progress(total + n))?
                 }
             };
+            tx.execute(
+                "INSERT OR REPLACE INTO meta VALUES(?,?)",
+                params![format!("source:{}", p.display()), source],
+            )?;
             total += n;
             done.push(p);
         }
-        if done.is_empty() && !c.targets.is_empty() {
+        if migrated.is_none() && done.is_empty() && !c.targets.is_empty() {
             bail!("No accessible indexing roots");
         }
         tx.execute("INSERT INTO meta VALUES('signature',?)", [signature(c)?])?;
@@ -323,7 +538,7 @@ pub fn rebuild(c: &Config, mut progress: impl FnMut(u64)) -> Result<u64> {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE);")?;
         drop(db);
         atomic_write(&dir.join("current"), name.as_bytes())?;
-        Ok(total)
+        Ok((total, migrated.is_some()))
     })();
     if build.is_err() {
         let _ = fs::remove_file(&dest);
@@ -333,20 +548,67 @@ pub fn rebuild(c: &Config, mut progress: impl FnMut(u64)) -> Result<u64> {
     build
 }
 fn cleanup(dir: &Path, active: &str) {
-    // Keep open reader snapshots alive. Windows rejects removal while SQLite holds the file.
-    if let Ok(files) = fs::read_dir(dir) {
-        for f in files.flatten() {
-            let n = f.file_name();
-            let n = n.to_string_lossy();
-            if n != active
-                && n.starts_with("files-")
-                && n.ends_with(".db")
-                && n[6..n.len() - 3]
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || b == b'-')
-            {
-                let _ = fs::remove_file(f.path());
-            }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let filename = e.file_name();
+        let name = filename.to_string_lossy();
+        let Some((stem, suffix)) = name.split_once(".db") else {
+            continue;
+        };
+        let Some((pid, timestamp)) = stem.strip_prefix("files-").and_then(|v| v.split_once('-'))
+        else {
+            continue;
+        };
+        if pid.parse::<u32>().is_err() || timestamp.parse::<u128>().is_err() {
+            continue;
+        }
+        let base = format!("{stem}.db");
+        if base == active {
+            continue;
+        }
+        if suffix.is_empty()
+            || (matches!(suffix, "-wal" | "-shm" | "-journal") && !dir.join(base).exists())
+        {
+            // Sharing violations deliberately leave an open SQLite snapshot alive.
+            let _ = fs::remove_file(e.path());
         }
     }
+}
+pub fn reap(c: &Config) {
+    if let Ok(dir) = c.store()
+        && let Ok(lock) = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("writer.lock"))
+        && lock.try_lock().is_ok()
+    {
+        if let Ok(active) = active(c)
+            && let Some(current) = active.file_name()
+        {
+            cleanup(&dir, &current.to_string_lossy());
+        }
+    }
+}
+pub struct ReaderCleanup<'a>(pub &'a Config);
+impl Drop for ReaderCleanup<'_> {
+    fn drop(&mut self) {
+        reap(self.0)
+    }
+}
+pub fn sources(db: &Connection) -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(db
+        .prepare("SELECT substr(key,8),value FROM meta WHERE key LIKE 'source:%'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+pub fn temp_dir() -> Result<()> {
+    let dir = crate::config::home()?.join("scratch");
+    fs::create_dir_all(&dir)?;
+    let name = crate::tray::wide(dir);
+    // Called before spawning threads or opening any SQLite connection. SQLite copies this string.
+    let rc =
+        unsafe { rusqlite::ffi::sqlite3_win32_set_directory(2, name.as_ptr().cast_mut().cast()) };
+    ensure!(rc == 0, "Cannot configure SQLite temporary directory");
+    Ok(())
 }

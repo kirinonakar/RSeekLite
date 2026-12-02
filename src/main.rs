@@ -42,16 +42,44 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
         args.drain(i..i + 2);
     }
     let cmd = args.first().and_then(|a| a.to_str()).unwrap_or("");
+    if !matches!(
+        cmd,
+        "--volume-broker"
+            | "--service"
+            | "--install-service"
+            | "--uninstall-service"
+            | "--indexer"
+            | "--version"
+            | "--help"
+            | "-h"
+            | "--licenses"
+    ) {
+        index::temp_dir()?;
+    }
     match cmd {
         "--install-service" | "--uninstall-service" => {
             ntfs::service::install(cmd == "--uninstall-service")?
         }
         "--service" => ntfs::service::run()?,
+        "--volume-broker" => ntfs::service::temporary_server(
+            args.get(1)
+                .context("Missing client PID")?
+                .to_string_lossy()
+                .parse()?,
+        )?,
         "--indexer" => {
-            if !ntfs::service::elevated()? {
-                return shell::elevate("--indexer");
+            if tray::signal("fast")? {
+                println!("NTFS indexing requested from the running tray host.");
+                return Ok(());
             }
-            ntfs::restricted_helper()?;
+            let _broker = if ntfs::service::elevated()? {
+                ntfs::restricted_helper()?;
+                None
+            } else if ntfs::service::available() {
+                None
+            } else {
+                Some(ntfs::service::TemporaryBroker::start()?)
+            };
             let c = config::Config::load()?;
             watcher::status("Indexing NTFS");
             let result = index::rebuild(&c, |n| watcher::status(&format!("Indexing {n}")));
@@ -118,6 +146,10 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 c.resolve()?;
                 c.save()?;
             }
+            if args.len() == 1 && tray::signal("rebuild")? {
+                println!("{}", serde_json::json!({"queued":true}));
+                return Ok(());
+            }
             let n = index::rebuild(&c, |_| {})?;
             watcher::status("Ready");
             if !args[1..].is_empty() {
@@ -134,7 +166,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             let count: i64 = db.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
             println!(
                 "{}",
-                serde_json::json!({"records":count,"version":index::VERSION,"database":index::active(&c)?,"roots":c.targets,"ntfs_service":ntfs::service::available(),"journal_volumes":db.query_row("SELECT count(*) FROM volume",[],|r|r.get::<_,i64>(0))?,"engine":std::fs::read_to_string(config::home()?.join("engine.txt")).unwrap_or_default()})
+                serde_json::json!({"records":count,"version":index::VERSION,"database":index::active(&c)?,"roots":c.targets,"ntfs_service":ntfs::service::available(),"index_sources":index::sources(&db)?,"journal_volumes":db.query_row("SELECT count(*) FROM volume",[],|r|r.get::<_,i64>(0))?,"engine":std::fs::read_to_string(config::home()?.join("engine.txt")).unwrap_or_default()})
             );
         }
         "--search" | "--content" => {
