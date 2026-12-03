@@ -1,0 +1,192 @@
+import { CheckBox, Palette } from "std-widgets.slint";
+
+export global SearchPalette {
+    private property <color> system-background: Palette.background;
+    out property <bool> dark: system-background.red < 128;
+    out property <color> canvas: dark ? #151c28 : #f3f6fb;
+    out property <color> surface: dark ? #1d2635 : #ffffff;
+    out property <color> tint: dark ? #202c3e : #ebf1fa;
+    out property <color> line: dark ? #37465b : #d6e0ee;
+    out property <color> divider: dark ? #303c4e : #e8edf5;
+    out property <color> ink: dark ? #edf3ff : #17233a;
+    out property <color> muted: dark ? #aab9cf : #4b5e79;
+    out property <color> blue: dark ? #8dbbff : #125edb;
+    out property <color> blue-tint: dark ? #283f61 : #e0edff;
+    out property <color> orange: dark ? #ffb06e : #a94b10;
+    out property <color> orange-tint: dark ? #392c29 : #fff5ed;
+    out property <color> orange-line: dark ? #72492f : #edc7a9;
+    out property <color> green: dark ? #84d8a5 : #23784b;
+}
+
+export enum SearchGlyph { search, folder, bookmark, layers, file, sliders, history, info, index, close }
+
+export component Glyph inherits Path {
+    in property <SearchGlyph> glyph;
+    in property <color> ink: SearchPalette.blue;
+    width: 18px;
+    height: 18px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke: root.ink;
+    stroke-width: 1.75px;
+    commands: root.glyph == SearchGlyph.search ? "M 16 16 L 21 21 M 18 10.5 A 7.5 7.5 0 1 1 3 10.5 A 7.5 7.5 0 1 1 18 10.5 Z"
+        : root.glyph == SearchGlyph.folder ? "M 3 5 H 9 L 11 7 H 20 Q 22 7 22 9 V 18 Q 22 20 20 20 H 4 Q 2 20 2 18 V 7 Q 2 5 3 5 Z"
+        : root.glyph == SearchGlyph.bookmark ? "M 5 4 Q 5 3 7 3 H 17 Q 19 3 19 5 V 21 L 12 16 L 5 21 Z"
+        : root.glyph == SearchGlyph.layers ? "M 2 8 L 12 3 L 22 8 L 12 13 Z M 2 12 L 12 17 L 22 12 M 2 16 L 12 21 L 22 16"
+        : root.glyph == SearchGlyph.file ? "M 6 2 H 14 L 20 8 V 20 Q 20 22 18 22 H 6 Q 4 22 4 20 V 4 Q 4 2 6 2 Z M 14 2 V 8 H 20 M 8 13 H 16 M 8 17 H 16"
+        : root.glyph == SearchGlyph.sliders ? "M 2 5 H 6 M 10 5 H 22 M 2 12 H 14 M 18 12 H 22 M 2 19 H 6 M 10 19 H 22 M 6 3 H 10 V 7 H 6 Z M 14 10 H 18 V 14 H 14 Z M 6 17 H 10 V 21 H 6 Z"
+        : root.glyph == SearchGlyph.history ? "M 3 11 A 9 9 0 1 1 5 18 M 3 5 V 11 H 9 M 12 7 V 12 L 16 14"
+        : root.glyph == SearchGlyph.info ? "M 22 12 A 10 10 0 1 1 2 12 A 10 10 0 1 1 22 12 Z M 12 10 V 17 M 12 7 V 8"
+        : root.glyph == SearchGlyph.index ? "M 21 6 A 9 3.5 0 1 1 3 6 A 9 3.5 0 1 1 21 6 Z M 3 6 V 18 A 9 3.5 0 0 0 21 18 V 6 M 3 12 A 9 3.5 0 0 0 21 12"
+        : "M 6 6 L 18 18 M 18 6 L 6 18";
+}
+
+export component SearchButton inherits Rectangle {
+    in property <string> label;
+    in property <string> text: root.label;
+    in property <SearchGlyph> glyph;
+    in property <bool> warm;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: keyboard;
+    horizontal-stretch: 0;
+
+    border-radius: 8px;
+    border-width: keyboard.has-focus ? 2px : root.text == "" ? 0px : 1px;
+    border-color: keyboard.has-focus ? SearchPalette.blue : root.warm ? SearchPalette.orange-line : SearchPalette.line;
+    background: hit.pressed || hit.has-hover ? (root.warm ? SearchPalette.orange-line : SearchPalette.blue-tint)
+        : root.warm ? SearchPalette.orange-tint : root.text == "" ? transparent : SearchPalette.surface;
+
+    HorizontalLayout {
+        padding-left: root.text == "" ? 5px : 11px;
+        padding-right: self.padding-left;
+        spacing: 7px;
+        alignment: center;
+        Glyph { glyph: root.glyph; cross-axis-self-alignment: center; ink: root.warm ? SearchPalette.orange : SearchPalette.blue; }
+        if root.text != "": Text { text: root.text; font-weight: 600; color: SearchPalette.ink; vertical-alignment: center; }
+    }
+    hit := TouchArea { clicked => { root.clicked(); } }
+    keyboard := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+}
+
+export component SearchField inherits Rectangle {
+    in property <string> placeholder-text;
+    in property <bool> ko;
+    in-out property <string> text <=> edit.text;
+    callback accepted();
+    callback edited();
+    callback key-pressed(KeyEvent) -> EventResult;
+    forward-focus: edit;
+
+    preferred-height: 44px;
+    border-radius: 9px;
+    border-width: edit.has-focus ? 2px : 1px;
+    border-color: edit.has-focus ? SearchPalette.blue : SearchPalette.line;
+    background: SearchPalette.surface;
+
+    HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 8px;
+        spacing: 10px;
+        Glyph { glyph: SearchGlyph.search; width: 21px; height: 21px; cross-axis-self-alignment: center; }
+        Rectangle {
+            min-width: 80px;
+            horizontal-stretch: 1;
+            clip: true;
+            Text {
+                x: 0px;
+                width: 100%;
+                height: 100%;
+                text: root.text == "" && edit.preedit-text == "" ? root.placeholder-text : "";
+                font-size: edit.font-size;
+                color: SearchPalette.muted;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            ContextMenuArea {
+                Menu {
+                    MenuItem { title: root.ko ? "실행 취소" : "Undo"; activated => { edit.undo(); } }
+                    MenuItem { title: root.ko ? "다시 실행" : "Redo"; activated => { edit.redo(); } }
+                    MenuSeparator {}
+                    MenuItem { title: root.ko ? "잘라내기" : "Cut"; enabled: edit.has-selection; activated => { edit.cut(); } }
+                    MenuItem { title: root.ko ? "복사" : "Copy"; enabled: edit.has-selection; activated => { edit.copy(); } }
+                    MenuItem { title: root.ko ? "붙여넣기" : "Paste"; activated => { edit.paste(); } }
+                    MenuItem { title: root.ko ? "전체 선택" : "Select all"; enabled: root.text != ""; activated => { edit.select-all(); } }
+                }
+                edit := TextInput {
+                    private property <length> scroll-offset;
+                    x: min(0px, max(parent.width - self.width, self.scroll-offset));
+                    width: max(parent.width, self.preferred-width + self.text-cursor-width);
+                    height: 100%;
+                    font-size: 16px;
+                    color: SearchPalette.ink;
+                    selection-background-color: SearchPalette.blue-tint;
+                    selection-foreground-color: SearchPalette.ink;
+                    vertical-alignment: center;
+                    accessible-placeholder-text: root.placeholder-text;
+                    cursor-position-changed(position) => {
+                        self.scroll-offset = min(-position.x, max(self.scroll-offset, parent.width - self.text-cursor-width - position.x));
+                    }
+                    key-pressed(event) => { root.key-pressed(event) }
+                    edited => { root.edited(); }
+                    accepted => { root.accepted(); }
+                }
+            }
+        }
+        if root.text != "": SearchButton {
+            glyph: SearchGlyph.close;
+            cross-axis-self-alignment: center;
+            label: root.ko ? "검색어 지우기" : "Clear search";
+            text: "";
+            width: 28px;
+            height: 28px;
+            clicked => { root.text = ""; root.edited(); edit.focus(); }
+        }
+    }
+}
+
+export component FilterGroup inherits VerticalLayout {
+    in property <string> title;
+    in property <SearchGlyph> glyph;
+    spacing: 5px;
+    alignment: start;
+    HorizontalLayout {
+        height: 21px;
+        spacing: 6px;
+        alignment: start;
+        Glyph { glyph: root.glyph; width: 16px; height: 16px; cross-axis-self-alignment: center; }
+        Text { text: root.title; color: SearchPalette.ink; font-weight: 650; vertical-alignment: center; }
+    }
+    @children
+}
+
+export component FilterOption inherits CheckBox {
+    font-size: 12px;
+    height: 23px;
+}
+
+export component FilterChip inherits Rectangle {
+    in property <string> text <=> input.text;
+    in-out property <bool> checked <=> input.checked;
+    callback toggled();
+    height: 25px;
+    border-radius: 5px;
+    border-width: 1px;
+    background: root.checked ? SearchPalette.blue-tint : SearchPalette.surface;
+    border-color: root.checked ? SearchPalette.blue : SearchPalette.line;
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        input := FilterOption { toggled => { root.toggled(); } }
+    }
+}
