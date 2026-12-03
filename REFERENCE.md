@@ -135,7 +135,7 @@ Search responses include results, elapsed time, the number of skipped candidates
 
 ## Measurements
 
-Measured on December 3, 2026 with the RSeekLite 1.0.0 x64 release build from source revision `102a26f`. The machine ran Windows 11 Pro x64 (build 26300) with an Intel Core i5-13600K, 64 GiB of RAM, and a Samsung SSD 980 NVMe drive.
+Measured on December 3, 2026 using the RSeekLite 1.0.0 x64 release build. This build loads desktop DLLs on first use and reuses parent paths during CLI output. The machine ran Windows 11 Pro x64 (build 26300) with an Intel Core i5-13600K, 64 GiB of RAM, and a Samsung SSD 980 NVMe drive.
 
 ### RSeekLite search engine
 
@@ -143,11 +143,11 @@ Measured on December 3, 2026 with the RSeekLite 1.0.0 x64 release build from sou
 
 | Synthetic files | Matches | Index build (s) | Database (MB) | Cold first / complete (ms) | Warm first / complete (ms) |
 |---:|---:|---:|---:|---:|---:|
-| 100,000 | 204 | 0.23 | 11.2 | 5.44 / 5.47 | 0.26 / 0.28 |
-| 1,000,000 | 2,037 | 2.64 | 114.3 | 75.92 / 76.09 | 1.79 / 1.94 |
-| 5,000,000 | 10,184 | 15.50 | 570.5 | 346.13 / 347.25 | 8.63 / 9.32 |
-| 10,000,000 | 20,367 | 31.89 | 1,144.1 | 982.87 / 984.11 | 39.72 / 40.93 |
-| 30,000,000 | 61,100 | 101.21 | 3,481.6 | 3,638.76 / 3,642.64 | 199.64 / 203.78 |
+| 100,000 | 204 | 0.21 | 11.2 | 14.82 / 14.85 | 0.36 / 0.39 |
+| 1,000,000 | 2,037 | 2.60 | 114.3 | 40.61 / 40.80 | 1.78 / 1.93 |
+| 5,000,000 | 10,184 | 15.51 | 570.5 | 398.70 / 399.36 | 8.13 / 8.77 |
+| 10,000,000 | 20,367 | 32.35 | 1,144.1 | 951.41 / 952.64 | 40.58 / 41.85 |
+| 30,000,000 | 61,100 | 102.56 | 3,481.6 | 3,666.42 / 3,669.88 | 184.74 / 188.38 |
 
 The cold trial used a fresh database copy written with Windows unbuffered I/O. The warm trial immediately repeated the query on the same connection. The tests ran with normal background activity and storage-controller caching. [100K records](benchmarks/100000.jsonl) · [1M](benchmarks/1000000.jsonl) · [5M](benchmarks/5000000.jsonl) · [10M](benchmarks/10000000.jsonl) · [30M](benchmarks/30000000.jsonl)
 
@@ -159,17 +159,17 @@ The comparison measured end-to-end CLI time, including process launch and text o
 
 | Files | Query | Matching paths | RSeekLite median (ms) | Everything / ES median (ms) |
 |---:|---|---:|---:|---:|
-| 1,024 | `report-5` | 176 | 77.60 | 36.29 |
-| 1,024 | `report` | 1,024 | 77.76 | 37.60 |
-| 50,000 | `report-5` | 2,750 | 89.09 | 42.35 |
-| 50,000 | `report` | 50,000 | 188.49 | 127.63 |
+| 1,024 | `report-5` | 176 | 9.15 | 34.91 |
+| 1,024 | `report` | 1,024 | 10.52 | 37.18 |
+| 50,000 | `report-5` | 2,750 | 19.40 | 41.44 |
+| 50,000 | `report` | 50,000 | 64.13 | 130.45 |
 
 | Files | RSeekLite saved database (KiB) | Everything saved database (KiB) |
 |---:|---:|---:|
 | 1,024 | 100.0 | 46.1 |
 | 50,000 | 2,580.0 | 2,207.2 |
 
-RSeekLite took 1.48–2.14 times as long as Everything across these CLI searches. At 50,000 files its main database was 16.9% larger. These figures describe folder indexes, CLI filename searches, and the saved main database files. [Comparison records](benchmarks/everything.jsonl)
+RSeekLite used 26–49% of the Everything CLI wall time in these searches. At 50,000 files its main database was 16.9% larger. These figures describe folder indexes, CLI filename searches, and the saved main database files. [Comparison records](benchmarks/everything.jsonl)
 
 ## Build, test and distribute
 

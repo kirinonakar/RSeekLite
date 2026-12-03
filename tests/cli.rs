@@ -57,6 +57,25 @@ fn query_language_and_unicode() {
         ok(&home, &["--search", "report", "--case", "--json"]),
         serde_json::json!([])
     );
+    let plain = cli(&home, &["--search", "file:", "--sort", "path", "--desc"]);
+    assert!(plain.status.success());
+    let json = ok(
+        &home,
+        &["--search", "file:", "--sort", "path", "--desc", "--json"],
+    );
+    let expected: Vec<_> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        String::from_utf8(plain.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        expected
+    );
     assert!(!cli(&home, &["--search", "[", "--regex"]).status.success());
 }
 #[test]

@@ -722,12 +722,42 @@ pub(crate) fn page_hit(
     id: i64,
     parents: &mut HashMap<i64, PathBuf>,
 ) -> Result<Hit> {
-    hit_with_parent(db, id, |parent| {
-        Ok(match parents.entry(parent) {
-            Entry::Occupied(path) => path.get().clone(),
-            Entry::Vacant(path) => path.insert(index::path(db, parent)?).clone(),
-        })
+    hit_with_parent(db, id, |parent| cached_parent(db, parents, parent))
+}
+
+pub(crate) fn page_path(
+    db: &Connection,
+    id: i64,
+    parents: &mut HashMap<i64, PathBuf>,
+) -> Result<PathBuf> {
+    let (parent, name) = {
+        let mut stmt = db.prepare_cached("SELECT parent,raw FROM lookup_names WHERE id=?")?;
+        let mut rows = stmt.query([id])?;
+        let row = rows.next()?.context("File no longer in the index")?;
+        (row.get(0)?, index::unpack(row.get_ref(1)?.as_blob()?)?)
+    };
+    path_with_parent(parent, name, |parent| cached_parent(db, parents, parent))
+}
+
+fn cached_parent(db: &Connection, parents: &mut HashMap<i64, PathBuf>, parent: i64) -> Result<PathBuf> {
+    Ok(match parents.entry(parent) {
+        Entry::Occupied(path) => path.get().clone(),
+        Entry::Vacant(path) => path.insert(index::path(db, parent)?).clone(),
     })
+}
+
+fn path_with_parent(
+    parent: i64,
+    name: OsString,
+    parent_path: impl FnOnce(i64) -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    if parent == 0 {
+        return Ok(name.into());
+    }
+    index::validate_component(&name)?;
+    let mut path = parent_path(parent)?;
+    path.push(name);
+    Ok(path)
 }
 
 fn hit_with_parent(
@@ -743,14 +773,7 @@ fn hit_with_parent(
     let r = rows.next()?.context("File no longer in the index")?;
     let parent: i64 = r.get(4)?;
     let name = index::unpack(r.get_ref(5)?.as_blob()?)?;
-    let path = if parent == 0 {
-        name.into()
-    } else {
-        index::validate_component(&name)?;
-        let mut path = parent_path(parent)?;
-        path.push(name);
-        path
-    };
+    let path = path_with_parent(parent, name, parent_path)?;
     let native = path.as_os_str().to_owned();
     Ok(Hit {
         id,

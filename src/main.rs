@@ -2,6 +2,8 @@
 mod benchmark;
 mod config;
 mod content;
+#[cfg(target_env = "msvc")]
+mod delay_load;
 mod index;
 mod mcp;
 mod ntfs;
@@ -14,6 +16,7 @@ mod watcher;
 slint::include_modules!();
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::HashMap,
     ffi::OsString,
     io::{self, Write},
     path::PathBuf,
@@ -285,16 +288,22 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 w.write_all(b"[")?;
             }
             let cancel = Arc::default();
+            let mut parents = HashMap::new();
             let mut emit = |id| {
-                let h = search::hit(&db, id)?;
+                // Bound memory when streaming matches from many unrelated directories.
+                if parents.len() >= 1024 {
+                    parents.clear();
+                }
                 if json {
+                    let h = search::page_hit(&db, id, &mut parents)?;
                     if !first {
                         w.write_all(b",")?;
                     }
                     first = false;
                     serde_json::to_writer(&mut w, &h.json())?;
                 } else {
-                    writeln!(w, "{}", h.path.display())?
+                    let path = search::page_path(&db, id, &mut parents)?;
+                    writeln!(w, "{}", path.display())?
                 }
                 Ok(())
             };
