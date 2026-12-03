@@ -865,7 +865,8 @@ fn generation_file(name: &str) -> Option<(&str, &str)> {
     (pid.parse::<u32>().is_ok()
         && timestamp.parse::<u128>().is_ok()
         && (matches!(suffix, "" | "-wal" | "-shm" | "-journal" | ".search-lock")
-            || suffix.strip_prefix(".search-").is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))))
+            || [".search-", ".search-v2-"].iter().any(|prefix|
+                suffix.strip_prefix(prefix).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())))))
     .then_some((stem, suffix))
 }
 fn cleanup(dir: &Path, active: &str) {

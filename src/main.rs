@@ -257,8 +257,8 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             db.execute_batch("BEGIN")?;
             let mut w = io::BufWriter::new(io::stdout().lock());
             let mut first = true;
-            let terms = search_cache::Names::terms(q, &opt);
-            let view = terms.as_ref().and_then(|_| search_cache::saved_view(&db, &path, &c));
+            let parsed = search_cache::Names::query(q, &opt);
+            let view = parsed.as_ref().and_then(|_| search_cache::saved_view(&db, &path, &c));
             let plan = if view.is_none() {
                 Some(search::plan(&db, q, &opt, limit)?)
             } else {
@@ -281,8 +281,8 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 }
                 Ok(())
             };
-            let cached = if let Some((view, terms)) = view.zip(terms) {
-                view.stream(&terms, &opt, &cancel, 48, limit, &mut emit)?
+            let cached = if let Some((view, parsed)) = view.zip(parsed) {
+                view.stream(&parsed, &opt, &cancel, 48, limit, &mut emit)?
             } else {
                 false
             };

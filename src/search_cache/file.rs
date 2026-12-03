@@ -1,4 +1,4 @@
-use super::{AlternateName, Directory, Entry, Names};
+use super::{AlternateName, Directory, Entry, Extensions, Names};
 use crate::{config, index};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
@@ -25,11 +25,12 @@ use windows_sys::Win32::{
 #[repr(C)]
 struct Header {
     magic: [u8; 8],
-    lengths: [u64; 7],
+    lengths: [u64; 8],
     attributes: u64,
 }
 
-const MAGIC: [u8; 8] = *b"RSLNAME1";
+const MAGIC: [u8; 8] = *b"RSLNAME2";
+const SUFFIX: &str = ".search-v2-";
 
 pub(super) struct MappedFile {
     bytes: Mmap,
@@ -68,14 +69,14 @@ impl<T: Pod> Data<T> {
 }
 
 fn version_path(db: &Path, stamp: i64) -> PathBuf {
-    db.with_extension(format!("db.search-{stamp}"))
+    db.with_extension(format!("db{SUFFIX}{stamp}"))
 }
 
-fn files(db: &Path) -> impl Iterator<Item = (i64, PathBuf)> {
+fn files(db: &Path, suffix: &str) -> impl Iterator<Item = (i64, PathBuf)> {
     let prefix = db
         .file_name()
         .and_then(|name| name.to_str())
-        .map(|name| format!("{name}.search-"));
+        .map(|name| format!("{name}{suffix}"));
     db.parent()
         .and_then(|dir| fs::read_dir(dir).ok())
         .into_iter()
@@ -101,11 +102,11 @@ pub(super) fn lock(path: &Path) -> Result<File> {
 }
 
 pub(super) fn has_recent_file(db: &Path, revision: i64, limit: i64) -> bool {
-    files(db).any(|(stamp, _)| stamp >= 0 && stamp <= revision && revision - stamp <= limit)
+    files(db, SUFFIX).any(|(stamp, _)| stamp >= 0 && stamp <= revision && revision - stamp <= limit)
 }
 
 pub(super) fn latest(db: &Path, revision: i64, budget: usize) -> Option<(i64, Names)> {
-    let (stamp, path) = files(db)
+    let (stamp, path) = files(db, SUFFIX)
         .filter(|(stamp, _)| {
             *stamp >= 0 && *stamp <= revision && revision - stamp <= index::SEARCH_CHANGE_WINDOW
         })
@@ -147,6 +148,7 @@ fn read(file: File) -> Result<Names> {
         alternates,
         alternate_bytes,
         order_count,
+        extension_bytes,
     ] = header.lengths;
     let entries = section::<Entry>(&map, &mut offset, entry_count)?;
     let names = section::<u8>(&map, &mut offset, name_bytes)?;
@@ -155,6 +157,21 @@ fn read(file: File) -> Result<Names> {
     let path_names = section::<AlternateName>(&map, &mut offset, alternates)?;
     let path_bytes = section::<u8>(&map, &mut offset, alternate_bytes)?;
     let order = section::<u32>(&map, &mut offset, order_count)?;
+    let encoded = section::<u8>(&map, &mut offset, extension_bytes)?;
+    let mut remaining: &[u8] = &encoded;
+    let mut extensions = Extensions::default();
+    while !remaining.is_empty() {
+        let (length, rest) = remaining
+            .split_first_chunk::<4>()
+            .context("Truncated extension length")?;
+        let (name, rest) = rest
+            .split_at_checked(u32::from_le_bytes(*length) as usize)
+            .context("Truncated extension name")?;
+        let expected = extensions.names.len() + 1;
+        let id = extensions.intern(Some(std::str::from_utf8(name)?))?;
+        ensure!(id as usize == expected, "Invalid extension ID");
+        remaining = rest;
+    }
     ensure!(
         offset <= map.bytes.len() && !directories.is_empty() && order.len() == entries.len(),
         "Invalid search cache lengths"
@@ -167,7 +184,8 @@ fn read(file: File) -> Result<Names> {
             last_id.is_none_or(|last| entry.id > last)
                 && entry.end >= last_end
                 && entry.end as usize <= names.len()
-                && (entry.directory as usize) < directories.len(),
+                && (entry.directory as usize) < directories.len()
+                && entry.extension() as usize <= extensions.names.len(),
             "Invalid search cache entry"
         );
         last_id = Some(entry.id);
@@ -200,6 +218,7 @@ fn read(file: File) -> Result<Names> {
         prefixes,
         path_names,
         path_bytes,
+        extensions,
         stored_attributes: header.attributes == 1,
         path_order: OnceLock::from(order),
     })
@@ -223,6 +242,11 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
     // The filesystem decompresses pages as they are mapped. Unsupported volumes
     // keep the same file layout and use ordinary uncompressed writes.
     enable_compression(temp.as_file());
+    let mut extensions = Vec::new();
+    for ext in &names.extensions.names {
+        extensions.extend_from_slice(&u32::try_from(ext.len())?.to_le_bytes());
+        extensions.extend_from_slice(ext.as_bytes());
+    }
     {
         let mut out = BufWriter::new(temp.as_file_mut());
         let header = Header {
@@ -235,6 +259,7 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
                 names.path_names.len(),
                 names.path_bytes.len(),
                 order.len(),
+                extensions.len(),
             ]
             .map(|len| len as u64),
             attributes: names.stored_attributes.into(),
@@ -248,6 +273,7 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
             bytemuck::cast_slice::<_, u8>(&names.path_names),
             &names.path_bytes,
             bytemuck::cast_slice::<_, u8>(&order[..]),
+            &extensions,
         ];
         for (i, bytes) in slices.into_iter().enumerate() {
             for block in bytes.chunks(8 * 1024 * 1024) {
@@ -264,10 +290,13 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
     temp.as_file().sync_all()?;
     ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
     temp.persist(&path)?;
-    for (old, file) in files(db) {
+    for (old, file) in files(db, SUFFIX) {
         if old < stamp {
             let _ = fs::remove_file(file);
         }
+    }
+    for (_, file) in files(db, ".search-") {
+        let _ = fs::remove_file(file);
     }
     Ok(())
 }

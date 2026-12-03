@@ -1,7 +1,7 @@
 use crate::{
     config::{Config, DEVELOPMENT_FOLDERS},
     index,
-    search::{self, FileFilter, Options},
+    search::{self, FileTypes, Options},
 };
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
@@ -124,7 +124,7 @@ impl View {
         &self,
         old: &Self,
         db: &Connection,
-        terms: &[String],
+        query: &Query,
         options: &Options,
     ) -> Result<bool> {
         if self.revision == old.revision {
@@ -136,18 +136,30 @@ impl View {
         let Some(ids) = changed_ids(db, old.revision, self.revision)? else {
             return Ok(true);
         };
-        let filter = Predicate::new(terms, options);
+        let filter = Predicate::new(query, options);
         Ok(ids.into_iter().any(|id| {
             [old.find(id), self.find(id)]
                 .into_iter()
                 .flatten()
-                .any(|(names, i)| filter.matches(names, i))
+                .any(|(names, i)| {
+                    let entry = &names.entries[i];
+                    let types = &query.types;
+                    let allowed = if entry.attributes & 16 != 0 {
+                        types.folders
+                    } else {
+                        types.files
+                            || names.extensions.name(entry.extension()).is_some_and(|ext| {
+                                types.extensions.iter().any(|selected| selected == ext)
+                            })
+                    };
+                    allowed && filter.matches(names, i)
+                })
         }))
     }
 
     pub fn stream(
         &self,
-        terms: &[String],
+        query: &Query,
         options: &Options,
         cancel: &AtomicBool,
         first_batch: usize,
@@ -166,17 +178,45 @@ impl View {
             remaining -= 1;
             Ok::<_, anyhow::Error>(remaining > 0)
         };
-        let filter = Predicate::new(terms, options);
+        let filter = Predicate::new(query, options);
         let shadowed = self
             .overlay
             .as_ref()
             .map_or(&[][..], |overlay| overlay.shadowed.as_slice());
-        let base = filter.collect(&self.base, shadowed, cancel)?;
-        let mut delta = if let Some(overlay) = &self.overlay {
+        let delta = if let Some(overlay) = &self.overlay {
             filter.collect(&overlay.names, &[], cancel)?
         } else {
             Vec::new()
         };
+        if query.words.is_empty()
+            && options.sort == "path"
+            && let Some(order) = self.base.path_order.get()
+        {
+            let types = SelectedTypes::new(&query.types, &self.base.extensions);
+            let mut excluded = Vec::new();
+            if !shadowed.is_empty() {
+                excluded.resize(self.base.entries.len(), false);
+                for &i in shadowed {
+                    excluded[i] = true;
+                }
+            }
+            // With only filters selected, the stored order can emit matches
+            // immediately without a full scan before the first page.
+            self.stream_ordered(
+                if types.empty() { &[] } else { order },
+                delta,
+                options,
+                cancel,
+                |i| {
+                    excluded.get(i).copied() != Some(true)
+                        && types.matches(&self.base.entries[i])
+                        && filter.matches(&self.base, i)
+                },
+                send,
+            )?;
+            return Ok(true);
+        }
+        let base = filter.collect(&self.base, shadowed, cancel)?;
         if options.sort == "path"
             && base.len() > 16_384
             && let Some(order) = self.base.path_order.get()
@@ -185,44 +225,7 @@ impl View {
             for index in base {
                 matched[index as usize] = true;
             }
-            let overlay = self.overlay.as_ref().map(|overlay| &overlay.names);
-            if let Some(overlay) = overlay {
-                delta.sort_unstable_by(|&a, &b| compare(overlay, a, overlay, b, options));
-            }
-            let mut delta = delta.into_iter().peekable();
-            for offset in 0..order.len() {
-                if offset % 4096 == 0 {
-                    ensure!(!cancel.load(Relaxed), "Cancelled");
-                }
-                let i = order[if options.desc {
-                    order.len() - offset - 1
-                } else {
-                    offset
-                }];
-                if !matched[i as usize] {
-                    continue;
-                }
-                if let Some(overlay) = overlay {
-                    while let Some(&j) = delta.peek()
-                        && compare(overlay, j, &self.base, i, options).is_lt()
-                    {
-                        if !send(overlay.entries[j as usize].id)? {
-                            return Ok(true);
-                        }
-                        delta.next();
-                    }
-                }
-                if !send(self.base.entries[i as usize].id)? {
-                    return Ok(true);
-                }
-            }
-            if let Some(overlay) = overlay {
-                for j in delta {
-                    if !send(overlay.entries[j as usize].id)? {
-                        return Ok(true);
-                    }
-                }
-            }
+            self.stream_ordered(order, delta, options, cancel, |i| matched[i], send)?;
             return Ok(true);
         }
 
@@ -264,38 +267,81 @@ impl View {
         }
         Ok(true)
     }
+
+    fn stream_ordered(
+        &self,
+        order: &[u32],
+        mut delta: Vec<u32>,
+        options: &Options,
+        cancel: &AtomicBool,
+        mut matches: impl FnMut(usize) -> bool,
+        mut send: impl FnMut(i64) -> Result<bool>,
+    ) -> Result<()> {
+        let overlay = self.overlay.as_ref().map(|overlay| &overlay.names);
+        if let Some(overlay) = overlay {
+            delta.sort_unstable_by(|&a, &b| compare(overlay, a, overlay, b, options));
+        }
+        let mut delta = delta.into_iter().peekable();
+        for offset in 0..order.len() {
+            if offset % 4096 == 0 {
+                ensure!(!cancel.load(Relaxed), "Cancelled");
+            }
+            let i = order[if options.desc {
+                order.len() - offset - 1
+            } else {
+                offset
+            }];
+            if !matches(i as usize) {
+                continue;
+            }
+            if let Some(overlay) = overlay {
+                while let Some(&j) = delta.peek()
+                    && compare(overlay, j, &self.base, i, options).is_lt()
+                {
+                    if !send(overlay.entries[j as usize].id)? {
+                        return Ok(());
+                    }
+                    delta.next();
+                }
+            }
+            if !send(self.base.entries[i as usize].id)? {
+                return Ok(());
+            }
+        }
+        if let Some(overlay) = overlay {
+            for j in delta {
+                if !send(overlay.entries[j as usize].id)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Predicate<'a> {
     options: &'a Options,
+    types: &'a FileTypes,
     finders: Vec<Finder<'a>>,
-    files: bool,
-    folders: bool,
 }
 
 impl<'a> Predicate<'a> {
-    fn new(terms: &'a [String], options: &'a Options) -> Self {
+    fn new(query: &'a Query, options: &'a Options) -> Self {
         Self {
             options,
-            finders: terms
+            types: &query.types,
+            finders: query
+                .words
                 .iter()
                 .map(|term| Finder::new(term.as_bytes()))
                 .collect(),
-            files: options.files.is_empty()
-                || options.files.iter().any(|f| matches!(f, FileFilter::Files)),
-            folders: options.files.is_empty()
-                || options
-                    .files
-                    .iter()
-                    .any(|f| matches!(f, FileFilter::Folders)),
         }
     }
 
     fn matches(&self, names: &Names, i: usize) -> bool {
         let entry = &names.entries[i];
         let folder = entry.attributes & 16 != 0;
-        (if folder { self.folders } else { self.files })
-            && (!self.options.exclude_hidden || entry.attributes & 2 == 0)
+        (!self.options.exclude_hidden || entry.attributes & 2 == 0)
             && self
                 .finders
                 .iter()
@@ -306,7 +352,11 @@ impl<'a> Predicate<'a> {
     }
 
     fn collect(&self, names: &Names, shadowed: &[usize], cancel: &AtomicBool) -> Result<Vec<u32>> {
+        let types = SelectedTypes::new(self.types, &names.extensions);
         let mut found = Vec::new();
+        if types.empty() {
+            return Ok(found);
+        }
         let mut start = 0;
         if names.entries.len() >= 4096
             && let Some(finder) = self
@@ -332,6 +382,7 @@ impl<'a> Predicate<'a> {
                 start = i + 1;
                 if hit + finder.needle().len() <= offset
                     && shadowed.binary_search(&i).is_err()
+                    && types.matches(&names.entries[i])
                     && self.matches(names, i)
                 {
                     found.push(i as u32);
@@ -346,11 +397,59 @@ impl<'a> Predicate<'a> {
             if i % 4096 == 0 {
                 ensure!(!cancel.load(Relaxed), "Cancelled");
             }
-            if shadowed.next_if_eq(&i).is_none() && self.matches(names, i) {
+            if shadowed.next_if_eq(&i).is_none()
+                && types.matches(&names.entries[i])
+                && self.matches(names, i)
+            {
                 found.push(i as u32);
             }
         }
         Ok(found)
+    }
+}
+
+pub(crate) struct Query {
+    words: Vec<String>,
+    types: FileTypes,
+}
+
+struct SelectedTypes {
+    files: bool,
+    folders: bool,
+    extensions: Vec<bool>,
+}
+
+impl SelectedTypes {
+    fn new(types: &FileTypes, dictionary: &Extensions) -> Self {
+        let mut extensions = Vec::new();
+        if !types.files {
+            for ext in &types.extensions {
+                if let Some(&id) = dictionary.ids.get(ext.as_str()) {
+                    let id = id as usize;
+                    if id >= extensions.len() {
+                        extensions.resize(id + 1, false);
+                    }
+                    extensions[id] = true;
+                }
+            }
+        }
+        Self {
+            files: types.files,
+            folders: types.folders,
+            extensions,
+        }
+    }
+
+    fn empty(&self) -> bool {
+        !self.files && !self.folders && self.extensions.is_empty()
+    }
+
+    fn matches(&self, entry: &Entry) -> bool {
+        if entry.attributes & 16 != 0 {
+            self.folders
+        } else {
+            self.files || self.extensions.get(entry.extension() as usize) == Some(&true)
+        }
     }
 }
 
@@ -660,11 +759,56 @@ impl Entry {
     fn flag(&self, bit: u32) -> bool {
         self.flags & bit != 0
     }
+
+    fn extension(&self) -> u32 {
+        self.flags >> EXTENSION_SHIFT
+    }
+
+    fn set_extension(&mut self, id: u32) {
+        self.flags = (self.flags & ((1 << EXTENSION_SHIFT) - 1)) | (id << EXTENSION_SHIFT);
+    }
 }
 
 const ALT_NAME: u32 = 1;
 const HAS_SIZE: u32 = 2;
 const HAS_DATE: u32 = 4;
+const EXTENSION_SHIFT: u32 = 3;
+
+#[derive(Default)]
+struct Extensions {
+    ids: HashMap<Arc<str>, u32>,
+    names: Vec<Arc<str>>,
+    bytes: usize,
+}
+
+impl Extensions {
+    fn intern(&mut self, value: Option<&str>) -> Result<u32> {
+        let Some(value) = value else { return Ok(0) };
+        if let Some(&id) = self.ids.get(value) {
+            return Ok(id);
+        }
+        let id = u32::try_from(self.names.len() + 1)?;
+        ensure!(
+            id <= u32::MAX >> EXTENSION_SHIFT,
+            "Too many extensions in search cache"
+        );
+        self.bytes += value.len() + 64;
+        ensure!(
+            self.bytes <= 32 * 1024 * 1024,
+            "Extension dictionary exceeds memory budget"
+        );
+        let value = Arc::<str>::from(value);
+        self.ids.insert(value.clone(), id);
+        self.names.push(value);
+        Ok(id)
+    }
+
+    fn name(&self, id: u32) -> Option<&str> {
+        self.names
+            .get(id.checked_sub(1)? as usize)
+            .map(AsRef::as_ref)
+    }
+}
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -688,6 +832,7 @@ pub(crate) struct Names {
     prefixes: Data<u8>,
     path_names: Data<AlternateName>,
     path_bytes: Data<u8>,
+    extensions: Extensions,
     stored_attributes: bool,
     path_order: OnceLock<Data<u32>>,
 }
@@ -749,8 +894,9 @@ impl Names {
             .names
             .vec()
             .try_reserve_exact(count.saturating_mul(18).min(name_budget))?;
-        let mut stmt =
-            db.prepare("SELECT id,parent,attr,raw,display,norm,size,mtime FROM files ORDER BY id")?;
+        let mut stmt = db.prepare(
+            "SELECT id,parent,attr,raw,display,norm,size,mtime,ext FROM files ORDER BY id",
+        )?;
         let mut rows = stmt.query([])?;
         let mut alternate_bytes = 0usize;
         while let Some(row) = rows.next()? {
@@ -778,6 +924,7 @@ impl Names {
             prefixes: Vec::new().into(),
             path_names: Vec::new().into(),
             path_bytes: Vec::new().into(),
+            extensions: Extensions::default(),
             stored_attributes,
             path_order: OnceLock::new(),
         }
@@ -792,8 +939,9 @@ impl Names {
     ) -> Result<Self> {
         let mut names = Self::new(stored_attributes);
         let mut slots = HashMap::from([(0, 0)]);
-        let mut stmt =
-            db.prepare("SELECT id,parent,attr,raw,display,norm,size,mtime FROM files WHERE id=?")?;
+        let mut stmt = db.prepare(
+            "SELECT id,parent,attr,raw,display,norm,size,mtime,ext FROM files WHERE id=?",
+        )?;
         let mut ancestors =
             db.prepare("SELECT parent,lower(name) FROM files WHERE id=? AND (attr&16)!=0")?;
         let mut alternate_bytes = 0;
@@ -824,6 +972,10 @@ impl Names {
         directories: &mut HashMap<u32, u32>,
     ) -> Result<()> {
         let mut entry = old.entries[i];
+        entry.set_extension(
+            self.extensions
+                .intern(old.extensions.name(entry.extension()))?,
+        );
         entry.directory = match directories.entry(entry.directory) {
             std::collections::hash_map::Entry::Occupied(slot) => *slot.get(),
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -960,7 +1112,11 @@ impl Names {
         }
         let size: Option<i64> = row.get(6)?;
         let modified: Option<i64> = row.get(7)?;
-        self.entries.vec().push(Entry {
+        let extension = match row.get_ref(8)? {
+            ValueRef::Null => None,
+            value => Some(value.as_str()?),
+        };
+        let mut entry = Entry {
             id,
             size: size.unwrap_or_default(),
             modified: modified.unwrap_or_default(),
@@ -970,11 +1126,13 @@ impl Names {
             flags: u32::from(normalized.is_some()) * ALT_NAME
                 | u32::from(size.is_some()) * HAS_SIZE
                 | u32::from(modified.is_some()) * HAS_DATE,
-        });
+        };
+        entry.set_extension(self.extensions.intern(extension)?);
+        self.entries.vec().push(entry);
         Ok(())
     }
 
-    pub fn supports(query: &str, options: &Options) -> bool {
+    fn supports(query: &str, options: &Options) -> bool {
         !options.case
             && !options.word
             && !options.path
@@ -985,30 +1143,42 @@ impl Names {
                 options.sort.as_str(),
                 "" | "name" | "path" | "size" | "date"
             )
-            && options
-                .files
-                .iter()
-                .all(|f| matches!(f, FileFilter::Files | FileFilter::Folders))
             && query.len() <= 16384
     }
 
     // A simple literal query uses the same tokenization and fold as the SQL
     // planner. Operators and advanced options continue through that planner.
-    pub fn terms(query: &str, options: &Options) -> Option<Vec<String>> {
+    pub fn query(query: &str, options: &Options) -> Option<Query> {
         if !Self::supports(query, options) {
             return None;
         }
         let terms = search::words(query).ok()?;
-        (terms.len() <= 128
-            && terms.iter().all(|term| {
-                !term.contains([':', '*', '?', '\0'])
-                    && !term.starts_with('!')
-                    && term != "|"
-                    && !["and", "or", "not"]
-                        .iter()
-                        .any(|word| term.eq_ignore_ascii_case(word))
-            }))
-        .then(|| terms.into_iter().map(|term| term.to_lowercase()).collect())
+        if terms.len() > 128 {
+            return None;
+        }
+        let mut types = FileTypes::from_filters(&options.files).ok()?;
+        let mut words = Vec::new();
+        for term in terms {
+            if term.eq_ignore_ascii_case("and") {
+                continue;
+            }
+            if let Some((key, value)) = term.split_once(':')
+                && key.eq_ignore_ascii_case("ext")
+            {
+                types.restrict_extensions(value);
+            } else if term.contains([':', '*', '?', '\0'])
+                || term.starts_with('!')
+                || term == "|"
+                || ["or", "not"]
+                    .iter()
+                    .any(|word| term.eq_ignore_ascii_case(word))
+            {
+                return None;
+            } else {
+                words.push(term.to_lowercase());
+            }
+        }
+        Some(Query { words, types })
     }
 
     fn name(&self, i: usize) -> &[u8] {
@@ -1062,6 +1232,7 @@ fn dev_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::FileFilter;
     use std::ffi::OsStr;
 
     fn add(db: &Connection, parent: i64, name: &str, attr: u32) -> i64 {
@@ -1090,10 +1261,17 @@ mod tests {
         add(&db, root, "Équipe-report.txt", 0);
         add(&db, root, "Êquipe-report.txt", 0);
         add(&db, root, "équipe-report.txt", 0);
+        add(&db, root, "report.PDF", 0);
+        add(&db, root, "report.DOCX", 0);
+        add(&db, root, "report.Σ", 0);
+        add(&db, root, "report.pdf.backup", 0);
+        add(&db, root, "report.pdf", 16);
+        add(&db, root, ".pdf", 0);
         let count = db
             .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
             .unwrap();
         let names = Names::load(&db, count, &Default::default(), 32 * 1024 * 1024).unwrap();
+        names.prepare_path_order(&Default::default());
         let cache = View {
             base: Arc::new(names),
             overlay: None,
@@ -1107,6 +1285,8 @@ mod tests {
             "équipe",
             "숨김",
             "missing",
+            "ext:.pdf;txt",
+            "report AND ext:docx;pdf ext:pdf",
         ] {
             for (sort, desc) in [
                 ("name", false),
@@ -1126,6 +1306,28 @@ mod tests {
                         exclude_hidden: true,
                         ..Default::default()
                     },
+                    Options {
+                        files: vec![FileFilter::Text, FileFilter::Office],
+                        exclude_dev: true,
+                        exclude_hidden: true,
+                        ..Default::default()
+                    },
+                    Options {
+                        files: vec![FileFilter::Folders, FileFilter::Pdf],
+                        ..Default::default()
+                    },
+                    Options {
+                        files: vec![FileFilter::Files, FileFilter::Pdf],
+                        ..Default::default()
+                    },
+                    Options {
+                        files: vec![FileFilter::Custom("*.PDF; .σ; backup".into())],
+                        ..Default::default()
+                    },
+                    Options {
+                        files: vec![FileFilter::Pdf, FileFilter::Custom(" ".into())],
+                        ..Default::default()
+                    },
                 ] {
                     let opt = Options {
                         sort: sort.into(),
@@ -1139,11 +1341,11 @@ mod tests {
                         Ok(())
                     })
                     .unwrap();
-                    let terms = Names::terms(query, &opt).unwrap();
+                    let parsed = Names::query(query, &opt).unwrap();
                     let mut actual = Vec::new();
                     assert!(
                         cache
-                            .stream(&terms, &opt, &Default::default(), 2, None, |id| {
+                            .stream(&parsed, &opt, &Default::default(), 2, None, |id| {
                                 actual.push(id);
                                 Ok(())
                             })
@@ -1153,6 +1355,12 @@ mod tests {
                 }
             }
         }
+        let invalid = Options {
+            files: vec![FileFilter::Custom("*".into())],
+            ..Default::default()
+        };
+        assert!(Names::query("report", &invalid).is_none());
+        assert!(search::plan(&db, "report", &invalid, None).is_err());
     }
 
     #[test]
@@ -1169,14 +1377,18 @@ mod tests {
         let removed = add(&writer, root, "removed.txt", 0);
         index::enable_search_changes(&writer).unwrap();
         let config = Config::default();
+        let legacy = path.with_extension("db.search-0");
+        std::fs::write(&legacy, b"old search format").unwrap();
         let cache = Cache::new(path.clone());
         cache
             .load(&config, |_, count| assert_eq!(count, 4))
             .unwrap();
         assert_eq!(cache.publication(), 1);
+        assert!(!legacy.exists());
         let old = index::reader_at(&config, &path).unwrap();
         let old_names = cache.begin(&old).unwrap().unwrap();
         index::relocate(&writer, folder, root, OsStr::new("new-folder")).unwrap();
+        index::relocate(&writer, kept, folder, OsStr::new("keep.pdf")).unwrap();
         let added = add(&writer, root, "new-file.txt", 0);
         index::remove(&writer, removed).unwrap();
         let fresh = index::reader_at(&config, &path).unwrap();
@@ -1204,22 +1416,50 @@ mod tests {
         assert_eq!(mapped.count(), 4);
         assert!(mapped.find(removed).is_none());
         assert!(mapped.find(added).is_some());
-        let options = Options::default();
-        assert!(
-            !mapped
-                .affects_results(&old_names, &reader, &["unrelated".into()], &options)
-                .unwrap()
-        );
-        assert!(
+        for (filter, expected) in [(FileFilter::Text, vec![]), (FileFilter::Pdf, vec![kept])] {
+            let options = Options {
+                files: vec![filter],
+                ..Default::default()
+            };
+            let parsed = Names::query("keep", &options).unwrap();
+            let mut hits = Vec::new();
             mapped
-                .affects_results(&old_names, &reader, &["removed".into()], &options)
-                .unwrap()
-        );
-        assert!(
-            mapped
-                .affects_results(&old_names, &reader, &["new-file".into()], &options)
-                .unwrap()
-        );
+                .stream(&parsed, &options, &Default::default(), 48, None, |id| {
+                    hits.push(id);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(hits, expected);
+        }
+        for (term, options, affects) in [
+            ("unrelated", Options::default(), false),
+            ("removed", Options::default(), true),
+            ("new-file", Options::default(), true),
+            (
+                "new-file",
+                Options {
+                    files: vec![FileFilter::Pdf],
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "new-file",
+                Options {
+                    files: vec![FileFilter::Text],
+                    ..Default::default()
+                },
+                true,
+            ),
+        ] {
+            let query = Names::query(term, &options).unwrap();
+            assert_eq!(
+                mapped
+                    .affects_results(&old_names, &reader, &query, &options)
+                    .unwrap(),
+                affects
+            );
+        }
     }
 
     #[test]
@@ -1250,6 +1490,8 @@ mod tests {
             ("report", false, Some(48)),
             ("report", true, Some(48)),
             ("report", false, Some(0)),
+            ("", false, Some(48)),
+            ("ext:txt", true, Some(48)),
         ] {
             let options = Options {
                 sort: "path".into(),
@@ -1264,17 +1506,11 @@ mod tests {
             })
             .unwrap();
             let mut cached = Vec::new();
-            view.stream(
-                &[term.into()],
-                &options,
-                &Default::default(),
-                48,
-                limit,
-                |id| {
-                    cached.push(id);
-                    Ok(())
-                },
-            )
+            let query = Names::query(term, &options).unwrap();
+            view.stream(&query, &options, &Default::default(), 48, limit, |id| {
+                cached.push(id);
+                Ok(())
+            })
             .unwrap();
             assert_eq!(cached, sql, "{term} desc={desc} limit={limit:?}");
         }

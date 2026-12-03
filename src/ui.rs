@@ -877,13 +877,13 @@ fn search_ids(
     cache: Option<&Arc<Cache>>,
     mut emit: impl FnMut(i64) -> Result<()>,
 ) -> Result<(u64, Option<View>)> {
-    let terms = Names::terms(query, options);
-    let eligible = cache.zip(terms.as_deref());
+    let parsed = Names::query(query, options);
+    let eligible = cache.zip(parsed.as_ref());
     let mut ready = None;
-    if let Some((cache, terms)) = eligible {
+    if let Some((cache, parsed)) = eligible {
         let publication = cache.publication();
         if let Some(view) = cache.begin(db)? {
-            if view.stream(terms, options, cancel, PAGE, None, &mut emit)? {
+            if view.stream(parsed, options, cancel, PAGE, None, &mut emit)? {
                 return Ok((0, Some(view)));
             }
         } else {
@@ -902,7 +902,7 @@ fn search_ids(
         Err(e) if !cancel.load(Ordering::Relaxed)
             && e.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code)
                 == Some(rusqlite::ErrorCode::OperationInterrupted)
-            && let Some((cache, terms)) = eligible =>
+            && let Some((cache, parsed)) = eligible =>
         {
             // The preload finished before SQLite emitted a row. Pin a fresh snapshot.
             db.progress_handler(0, None::<fn() -> bool>);
@@ -910,7 +910,7 @@ fn search_ids(
                 db.execute_batch("ROLLBACK")?;
             }
             if let Some(view) = cache.begin(db)?
-                && view.stream(terms, options, cancel, PAGE, None, &mut emit)?
+                && view.stream(parsed, options, cancel, PAGE, None, &mut emit)?
             {
                 return Ok((0, Some(view)));
             }
@@ -941,10 +941,10 @@ fn worker(
         && let Some((previous_path, previous)) = &refresh.previous
         && previous_path == &path
         && let Some(cache) = &cache
-        && let Some(terms) = Names::terms(&q, &opt)
+        && let Some(parsed) = Names::query(&q, &opt)
     {
         if let Some(view) = cache.begin(&db)?
-            && !view.affects_results(previous, &db, &terms, &opt)?
+            && !view.affects_results(previous, &db, &parsed, &opt)?
         {
             post(generation, move |s, _| {
                 if !cancel.load(Ordering::Relaxed) {
@@ -1350,7 +1350,7 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
         }
         .into(),
     );
-    let delay = if cache.is_some() && Names::terms(&q, &opt).is_some() { 18 } else { 35 };
+    let delay = if cache.is_some() && Names::query(&q, &opt).is_some() { 18 } else { 35 };
     let pending = RefCell::new(Some((c, q, opt, cancel, rx, update, cache)));
     let spawn = move || {
         if let Some((c, q, opt, cancel, rx, update, cache)) = pending.take() {

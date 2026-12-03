@@ -24,6 +24,60 @@ pub enum FileFilter {
     Custom(String),
 }
 
+pub(crate) struct FileTypes {
+    pub files: bool,
+    pub folders: bool,
+    pub extensions: Vec<String>,
+}
+
+impl FileTypes {
+    pub fn from_filters(filters: &[FileFilter]) -> Result<Self> {
+        let mut types = Self {
+            files: filters.is_empty(),
+            folders: filters.is_empty(),
+            extensions: Vec::new(),
+        };
+        for filter in filters {
+            let preset = match filter {
+                FileFilter::Files => {
+                    types.files = true;
+                    continue;
+                }
+                FileFilter::Folders => {
+                    types.folders = true;
+                    continue;
+                }
+                FileFilter::Text => content::TEXT,
+                FileFilter::Office => content::OFFICE,
+                FileFilter::Pdf => "pdf",
+                FileFilter::Custom(list) => {
+                    if !list.trim().is_empty() || filters.len() == 1 {
+                        types.extensions.extend(content::parse_extensions(list)?);
+                    }
+                    continue;
+                }
+            };
+            types.extensions.extend(preset.split_whitespace().map(str::to_owned));
+        }
+        Ok(types)
+    }
+
+    pub fn restrict_extensions(&mut self, value: &str) {
+        let extensions = query_extensions(value).collect::<Vec<_>>();
+        if self.files {
+            self.extensions = extensions;
+        } else {
+            self.extensions.retain(|ext| extensions.contains(ext));
+        }
+        self.files = false;
+        self.folders = false;
+    }
+}
+
+fn query_extensions(value: &str) -> impl Iterator<Item = String> {
+    value.split(';').map(|s| s.trim_start_matches('.').to_lowercase())
+}
+
 #[derive(Clone)]
 pub enum ContentSearch {
     SelectedTypes(String),
@@ -156,10 +210,7 @@ impl Compiler<'_> {
                 };
             }
             "ext" => {
-                let extensions = v
-                    .split(';')
-                    .map(|s| s.trim_start_matches('.').to_lowercase());
-                return Ok(self.file_extensions(extensions));
+                return Ok(self.file_extensions(query_extensions(v)));
             }
             "path" => return self.text(v, true),
             "drive" => {
@@ -404,38 +455,14 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
     } else {
         groups.join(" OR ")
     };
-    let mut files = opt.files.is_empty();
-    let mut folders = opt.files.is_empty();
-    let mut extensions = Vec::new();
-    for category in &opt.files {
-        let preset = match category {
-            FileFilter::Files => {
-                files = true;
-                continue;
-            }
-            FileFilter::Folders => {
-                folders = true;
-                continue;
-            }
-            FileFilter::Text => content::TEXT,
-            FileFilter::Office => content::OFFICE,
-            FileFilter::Pdf => "pdf",
-            FileFilter::Custom(list) => {
-                if !list.trim().is_empty() || opt.files.len() == 1 {
-                    extensions.extend(content::parse_extensions(list)?);
-                }
-                continue;
-            }
-        };
-        extensions.extend(preset.split_whitespace().map(str::to_owned));
-    }
+    let FileTypes { files, folders, mut extensions } = FileTypes::from_filters(&opt.files)?;
     let body = match &opt.content {
         Some(ContentSearch::SelectedTypes(text)) => {
             if files {
                 extensions.extend(content::supported_extensions().map(str::to_owned));
             }
             let filter = c.file_extensions(&extensions);
-            cond = format!("({cond}) AND {filter}");
+            cond = format!("({filter}) AND ({cond})");
             Some(content::Filter::new(text, opt.case, opt.word)?)
         }
         request => {
@@ -448,11 +475,11 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
                     }
                     _ => c.file_extensions(&extensions),
                 };
-                cond = format!("({cond}) AND {filter}");
+                cond = format!("({filter}) AND ({cond})");
             }
             if let Some(ContentSearch::Preset(req)) = request {
                 let filter = c.file_extensions(req.file_extensions()?);
-                cond = format!("({cond}) AND {filter}");
+                cond = format!("({filter}) AND ({cond})");
                 Some(content::Filter::new(&req.text, opt.case, opt.word)?)
             } else {
                 None
