@@ -6,8 +6,8 @@ use std::{
     ffi::OsStr,
     io::{BufReader, BufWriter, Read, Write},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -22,6 +22,8 @@ use windows_service::{
 use windows_sys::Win32::{Security::Authorization::*, System::Pipes::*};
 const NAME: &str = "RSeekLiteNTFS";
 const PIPE: &str = r"\\.\pipe\RSeekLite.NTFS.v1";
+const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+static SERVICE_USED: AtomicU32 = AtomicU32::new(0);
 fn manager(access: ServiceManagerAccess) -> Result<ServiceManager> {
     Ok(ServiceManager::local_computer(None::<&str>, access)?)
 }
@@ -60,18 +62,96 @@ pub fn elevated() -> Result<bool> {
     }
 }
 fn stop(service: &Service) -> Result<()> {
-    if service.query_status()?.current_state != ServiceState::Stopped {
-        service.stop()?;
-        let start = Instant::now();
-        while service.query_status()?.current_state != ServiceState::Stopped {
-            ensure!(
-                start.elapsed() < Duration::from_secs(20),
-                "Service stop timed out"
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
+    match service.query_status()?.current_state {
+        ServiceState::Stopped => return Ok(()),
+        ServiceState::StopPending => {}
+        _ => match service.stop() {
+            Ok(_) => {}
+            Err(windows_service::Error::Winapi(e))
+                if e.raw_os_error() == Some(ERROR_SERVICE_NOT_ACTIVE as i32) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        },
+    }
+    let start = Instant::now();
+    while service.query_status()?.current_state != ServiceState::Stopped {
+        ensure!(
+            start.elapsed() < Duration::from_secs(20),
+            "Service stop timed out"
+        );
+        std::thread::sleep(Duration::from_millis(100));
     }
     Ok(())
+}
+
+fn grant_interactive_start(service: &Service) -> Result<()> {
+    unsafe {
+        let handle = service.raw_handle().cast();
+        let mut old_acl = ptr::null_mut();
+        let mut descriptor = ptr::null_mut();
+        let result = GetSecurityInfo(
+            handle,
+            SE_SERVICE,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut old_acl,
+            ptr::null_mut(),
+            &mut descriptor,
+        );
+        if result != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(result as i32).into());
+        }
+        if old_acl.is_null() {
+            LocalFree(descriptor);
+            return Ok(());
+        }
+        let mut sid = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+        let mut sid_size = size_of_val(&sid) as u32;
+        if CreateWellKnownSid(
+            WinInteractiveSid,
+            ptr::null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut sid_size,
+        ) == 0
+        {
+            let error = io::Error::last_os_error();
+            LocalFree(descriptor);
+            return Err(error.into());
+        }
+        let access = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: ServiceAccess::START.bits(),
+            grfAccessMode: GRANT_ACCESS,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                ptstrName: sid.as_mut_ptr().cast(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut updated = ptr::null_mut();
+        let mut result = SetEntriesInAclW(1, &access, old_acl, &mut updated);
+        LocalFree(descriptor);
+        if result == ERROR_SUCCESS {
+            result = SetSecurityInfo(
+                handle,
+                SE_SERVICE,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                updated,
+                ptr::null(),
+            );
+            LocalFree(updated.cast());
+        }
+        if result != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(result as i32).into());
+        }
+        Ok(())
+    }
 }
 pub fn install(remove: bool) -> Result<()> {
     if !elevated()? {
@@ -87,7 +167,9 @@ pub fn install(remove: bool) -> Result<()> {
         | ServiceAccess::STOP
         | ServiceAccess::CHANGE_CONFIG
         | ServiceAccess::DELETE
-        | ServiceAccess::QUERY_CONFIG;
+        | ServiceAccess::QUERY_CONFIG
+        | ServiceAccess::READ_CONTROL
+        | ServiceAccess::WRITE_DAC;
     let dest = binary()?;
     let folder = dest.parent().unwrap();
     if folder.exists() {
@@ -136,7 +218,7 @@ pub fn install(remove: bool) -> Result<()> {
         name: NAME.into(),
         display_name: "RSeekLite NTFS".into(),
         service_type: ServiceType::OWN_PROCESS,
-        start_type: ServiceStartType::AutoStart,
+        start_type: ServiceStartType::OnDemand,
         error_control: ServiceErrorControl::Normal,
         executable_path: dest,
         launch_arguments: vec!["--service".into()],
@@ -171,7 +253,7 @@ pub fn install(remove: bool) -> Result<()> {
         } != 0,
         "Cannot restrict service privileges"
     );
-    svc.start::<&OsStr>(&[])?;
+    grant_interactive_start(&svc)?;
     let _ = crate::tray::signal("reload");
     Ok(())
 }
@@ -207,10 +289,24 @@ fn dispatch() -> Result<()> {
     };
     let first = server_pipe_at(true, PIPE)?;
     handle.set_service_status(status(ServiceState::Running))?;
+    let activity = Arc::new(Mutex::new(RequestActivity {
+        running: 0,
+        idle_since: Instant::now(),
+        stopping: false,
+    }));
+    let requests = activity.clone();
     std::thread::spawn(move || {
-        let _ = serve(first);
+        let _ = serve(first, &requests);
     });
-    rx.recv()?;
+    while matches!(
+        rx.recv_timeout(Duration::from_millis(250)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ) {
+        let mut activity = activity.lock().unwrap();
+        if activity.stop_if_idle(Instant::now()) {
+            break;
+        }
+    }
     handle.set_service_status(status(ServiceState::Stopped))?;
     Ok(())
 }
@@ -255,8 +351,38 @@ fn server_pipe_at(first: bool, name: &str) -> Result<File> {
         Ok(File::from_raw_handle(h))
     }
 }
-fn serve(mut pipe: File) -> Result<()> {
-    let active = Arc::new(AtomicUsize::new(0));
+struct RequestActivity {
+    running: usize,
+    idle_since: Instant,
+    stopping: bool,
+}
+
+impl RequestActivity {
+    fn stop_if_idle(&mut self, now: Instant) -> bool {
+        if self.running == 0 && now.duration_since(self.idle_since) >= IDLE_TIMEOUT {
+            self.stopping = true;
+        }
+        self.stopping
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn service_waits_for_active_requests_before_exiting() {
+    let now = Instant::now();
+    let mut activity = RequestActivity {
+        running: 1,
+        idle_since: now,
+        stopping: false,
+    };
+    assert!(!activity.stop_if_idle(now + IDLE_TIMEOUT));
+    activity.running = 0;
+    activity.idle_since = now + IDLE_TIMEOUT;
+    assert!(!activity.stop_if_idle(now + IDLE_TIMEOUT));
+    assert!(activity.stop_if_idle(now + IDLE_TIMEOUT * 2));
+}
+
+fn serve(mut pipe: File, activity: &Arc<Mutex<RequestActivity>>) -> Result<()> {
     loop {
         if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), ptr::null_mut()) } == 0
             && io::Error::last_os_error().raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32)
@@ -265,16 +391,28 @@ fn serve(mut pipe: File) -> Result<()> {
             continue;
         }
         let next = server_pipe_at(false, PIPE)?;
-        if active.load(Ordering::Acquire) < 12 {
-            let count = active.clone();
-            count.fetch_add(1, Ordering::AcqRel);
+        let accept = {
+            let mut requests = activity.lock().unwrap();
+            if requests.stopping {
+                return Ok(());
+            }
+            let accept = requests.running < 12;
+            if accept {
+                requests.running += 1;
+            }
+            accept
+        };
+        if accept {
+            let activity = activity.clone();
             std::thread::spawn(move || {
                 let _ = reply(&mut pipe);
                 unsafe {
                     FlushFileBuffers(pipe.as_raw_handle());
                     DisconnectNamedPipe(pipe.as_raw_handle());
                 }
-                count.fetch_sub(1, Ordering::AcqRel);
+                let mut requests = activity.lock().unwrap();
+                requests.running -= 1;
+                requests.idle_since = Instant::now();
             });
         }
         pipe = next;
@@ -531,24 +669,106 @@ fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> 
     Ok(())
 }
 pub fn available() -> bool {
-    LOCAL.with(|v| v.borrow().is_some()) || server_pid().is_ok()
+    LOCAL.with(|v| v.borrow().is_some())
+        || manager(ServiceManagerAccess::CONNECT)
+            .is_ok_and(|scm| scm.open_service(NAME, ServiceAccess::START).is_ok())
+        || running_service_pid().is_ok()
 }
-fn server_pid() -> Result<u32> {
+fn running_service_pid() -> Result<u32> {
     let scm = manager(ServiceManagerAccess::CONNECT)?;
     scm.open_service(NAME, ServiceAccess::QUERY_STATUS)?
         .query_status()?
         .process_id
         .context("NTFS service is stopped")
 }
+
+fn start_service() -> Result<u32> {
+    let scm = manager(ServiceManagerAccess::CONNECT)?;
+    let status = scm.open_service(NAME, ServiceAccess::QUERY_STATUS)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        crate::watcher::check_stop()?;
+        let state = status.query_status()?;
+        match state.current_state {
+            ServiceState::Running => return state.process_id.context("Missing NTFS service PID"),
+            ServiceState::Stopped => {
+                let service = scm.open_service(NAME, ServiceAccess::START)?;
+                match service.start::<&OsStr>(&[]) {
+                    Ok(()) => {}
+                    Err(windows_service::Error::Winapi(e))
+                        if e.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING as i32) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            _ => {}
+        }
+        ensure!(Instant::now() < deadline, "Timed out starting NTFS service");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+pub fn wait_for_idle_service() {
+    let pid = SERVICE_USED.load(Ordering::Relaxed);
+    let deadline = Instant::now() + IDLE_TIMEOUT + Duration::from_millis(500);
+    if pid != 0
+        && let Ok(scm) = manager(ServiceManagerAccess::CONNECT)
+        && let Ok(service) = scm.open_service(NAME, ServiceAccess::QUERY_STATUS)
+    {
+        while Instant::now() < deadline
+            && service
+                .query_status()
+                .is_ok_and(|status| status.process_id == Some(pid))
+        {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+fn connect(address: &str, pid: u32) -> Result<File> {
+    let pipe = OpenOptions::new()
+        .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE)
+        .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION)
+        .open(address)
+        .with_context(|| format!("Cannot connect to NTFS broker {pid}"))?;
+    let mut server = 0;
+    ensure!(
+        unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) } != 0
+            && pid == server,
+        "Unverified NTFS service"
+    );
+    Ok(pipe)
+}
+
+fn connect_service() -> Result<File> {
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        let pid = start_service()?;
+        match connect(PIPE, pid) {
+            Ok(pipe) => {
+                SERVICE_USED.store(pid, Ordering::Relaxed);
+                return Ok(pipe);
+            }
+            Err(e)
+                if Instant::now() < deadline
+                    && e.downcast_ref::<io::Error>()
+                        .and_then(io::Error::raw_os_error)
+                        .is_some_and(|code| {
+                            [ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_NO_DATA]
+                                .contains(&(code as u32))
+                        }) =>
+            {
+                // The service may become idle between reading its status and opening the pipe.
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn receive(
     root: &Path,
     state: Option<(i64, i64, i64)>,
     mut consume: impl FnMut(u8, u64, u32, &Path, Option<[i64; 3]>) -> Result<()>,
 ) -> Result<(i64, i64, i64)> {
-    let (address, pid) = match LOCAL.with(|v| v.borrow().as_ref().map(|(s, p)| (s.clone(), *p))) {
-        Some(endpoint) => endpoint,
-        None => (PIPE.to_owned(), server_pid()?),
-    };
     let name = root.to_string_lossy();
     let letter = name
         .as_bytes()
@@ -560,17 +780,10 @@ fn receive(
         name.len() == 3 && letter.is_ascii_uppercase(),
         "Expected drive root"
     );
-    let mut pipe = OpenOptions::new()
-        .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE)
-        .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION)
-        .open(&address)
-        .with_context(|| format!("Cannot connect to NTFS broker {pid}"))?;
-    let mut server = 0;
-    ensure!(
-        unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) } != 0
-            && pid == server,
-        "Unverified NTFS service"
-    );
+    let mut pipe = LOCAL.with(|local| match local.borrow().as_ref() {
+        Some((address, pid)) => connect(address, *pid),
+        None => connect_service(),
+    })?;
     let mut req = [0; 30];
     req[..4].copy_from_slice(b"RSL1");
     req[4] = if state.is_some() { b'J' } else { b'H' };
@@ -709,7 +922,7 @@ fn broker_event(parent: u32) -> Vec<u16> {
 }
 pub struct TemporaryBroker {
     stop: OwnedHandle,
-    _process: OwnedHandle,
+    process: OwnedHandle,
 }
 impl TemporaryBroker {
     pub fn start() -> Result<Self> {
@@ -720,15 +933,17 @@ impl TemporaryBroker {
         let stop = unsafe { OwnedHandle::from_raw_handle(stop) };
         let process =
             crate::shell::elevated_process(OsStr::new(&format!("--volume-broker {parent}")))?;
-        let pid = unsafe { GetProcessId(process.as_raw_handle()) };
+        let broker = Self { stop, process };
+        let pid = unsafe { GetProcessId(broker.process.as_raw_handle()) };
         ensure!(pid != 0, "Cannot identify elevated NTFS broker");
         let start = Instant::now();
         loop {
+            crate::watcher::check_stop()?;
             if unsafe { WaitNamedPipeW(crate::tray::wide(&address).as_ptr(), 100) } != 0 {
                 break;
             }
             ensure!(
-                unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT,
+                unsafe { WaitForSingleObject(broker.process.as_raw_handle(), 0) } == WAIT_TIMEOUT,
                 "Elevated NTFS broker exited during startup"
             );
             ensure!(
@@ -737,11 +952,8 @@ impl TemporaryBroker {
             );
             std::thread::sleep(Duration::from_millis(35));
         }
-        LOCAL.with(|v| *v.borrow_mut() = Some((address.clone(), pid)));
-        Ok(Self {
-            stop,
-            _process: process,
-        })
+        LOCAL.with(|v| *v.borrow_mut() = Some((address, pid)));
+        Ok(broker)
     }
 }
 impl Drop for TemporaryBroker {
@@ -749,6 +961,7 @@ impl Drop for TemporaryBroker {
         LOCAL.with(|v| v.borrow_mut().take());
         unsafe {
             SetEvent(self.stop.as_raw_handle());
+            WaitForSingleObject(self.process.as_raw_handle(), 1500);
         }
     }
 }

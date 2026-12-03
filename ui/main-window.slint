@@ -95,6 +95,7 @@ export component MainWindow inherits Window {
     in-out property <int> current:-1; in-out property <bool> plain-selection:true;
     in-out property <string> status;
     in-out property <string> engine-status;
+    in property <string> indexed-count;
     in-out property <bool> settings;
     in-out property <string> roots; in-out property <string> excludes;
     in-out property <[FolderChoice]> folder-choices;
@@ -398,7 +399,8 @@ export component MainWindow inherits Window {
         }
         }
         status-bar := Rectangle {height:25px;background:Palette.alternate-background;
-            HorizontalLayout {padding-left:8px;padding-right:8px;Text{text:root.status;vertical-alignment:center;overflow:elide;horizontal-stretch:1;}
+            HorizontalLayout {padding-left:8px;padding-right:8px;spacing:12px;Text{text:root.status;vertical-alignment:center;overflow:elide;horizontal-stretch:1;}
+                if root.indexed-count != "": Text{text:root.ko?"인덱스 "+root.indexed-count+"개":root.indexed-count+" indexed";vertical-alignment:center;}
                 Text{text:root.engine-status;vertical-alignment:center;} }
         }
     }

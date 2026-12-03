@@ -3,6 +3,7 @@ use crate::{
     config::{self, Config, TRAY_RELEASE_SECONDS},
     index,
     search::{self, ContentSearch, FileFilter, Hit, Options},
+    search_cache::{Cache, Names},
     shell, tray,
 };
 use anyhow::{Context, Result, ensure};
@@ -313,7 +314,7 @@ struct State {
     rows: Rc<Rows>,
     config: RefCell<Config>,
     search_folder: RefCell<Option<PathBuf>>,
-    preload: RefCell<Option<IndexPreload>>,
+    cache: RefCell<Option<Arc<Cache>>>,
     generation: Cell<u64>,
     cancel: RefCell<Arc<AtomicBool>>,
     debounce: slint::Timer,
@@ -328,36 +329,59 @@ struct State {
     hidden: Cell<bool>,
 }
 
-struct IndexPreload {
-    path: PathBuf,
-    cancelled: Arc<AtomicBool>,
-}
-
-impl Drop for IndexPreload {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+fn clear_cache(s: &State) {
+    if let Some(cache) = s.cache.take() {
+        cache.stop();
     }
 }
 
 fn warm_index(s: &State) {
-    let Ok(path) = index::active(&s.config.borrow()) else {
-        s.preload.take();
+    let config = s.config.borrow();
+    let Ok(path) = index::active(&config) else {
+        clear_cache(s);
+        if let Some(w) = s.ui.upgrade() {
+            w.set_indexed_count(SharedString::default());
+        }
         return;
     };
-    if s.preload
+    if !s
+        .cache
         .borrow()
         .as_ref()
-        .is_some_and(|warm| warm.path == path)
+        .is_some_and(|cache| cache.path == path)
     {
-        return;
+        clear_cache(s);
+        if let Some(w) = s.ui.upgrade() {
+            w.set_indexed_count(SharedString::default());
+        }
+        s.cache.replace(Some(Cache::new(path)));
     }
-    let cancelled = Arc::new(AtomicBool::new(false));
-    s.preload.replace(Some(IndexPreload {
-        path: path.clone(),
-        cancelled: cancelled.clone(),
-    }));
-    std::thread::spawn(move || {
-        let _ = index::prefetch(&path, &cancelled);
+    if let Some(cache) = s.cache.borrow().as_ref() {
+        cache.warm(config.clone(), report_indexed_count);
+    }
+}
+
+fn report_indexed_count(cache: &Arc<Cache>, count: u64) {
+    let cache = Arc::downgrade(cache);
+    let _ = slint::invoke_from_event_loop(move || {
+        state(|s, w| {
+            if let Some(cache) = cache.upgrade()
+                && s.cache
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(&cache, current))
+            {
+                let digits = count.to_string();
+                let mut formatted = String::new();
+                for (i, digit) in digits.chars().enumerate() {
+                    if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                        formatted.push(',');
+                    }
+                    formatted.push(digit);
+                }
+                w.set_indexed_count(formatted.into());
+            }
+        })
     });
 }
 thread_local! {static STATE:RefCell<Option<Rc<State>>>=const{RefCell::new(None)};}
@@ -835,6 +859,59 @@ fn cancel_work(slot: &RefCell<Option<Arc<AtomicBool>>>) -> bool {
     false
 }
 
+fn search_ids(
+    db: &Connection,
+    query: &str,
+    options: &Options,
+    cancel: &Arc<AtomicBool>,
+    cache: Option<&Arc<Cache>>,
+    mut emit: impl FnMut(i64) -> Result<()>,
+) -> Result<u64> {
+    let terms = Names::terms(query, options);
+    let eligible = cache.zip(terms.as_deref());
+    let mut ready = None;
+    if let Some((cache, terms)) = eligible {
+        let publication = cache.publication();
+        if let Some(names) = cache.begin(db)? {
+            if names.stream(terms, options, cancel, PAGE, &mut emit)? {
+                return Ok(0);
+            }
+        } else {
+            let cache = cache.clone();
+            ready = Some(
+                Box::new(move || cache.publication() != publication) as Box<dyn Fn() -> bool + Send>
+            );
+        }
+    } else {
+        db.execute_batch("BEGIN")?;
+    }
+
+    let plan = search::plan(db, query, options, None)?;
+    match search::stream_until_ready(db, &plan, cancel.clone(), ready, &mut emit) {
+        Ok((_, _, _, skipped)) => Ok(skipped),
+        Err(e) if !cancel.load(Ordering::Relaxed)
+            && e.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code)
+                == Some(rusqlite::ErrorCode::OperationInterrupted)
+            && let Some((cache, terms)) = eligible =>
+        {
+            // The preload finished before SQLite emitted a row. Pin a fresh snapshot.
+            db.progress_handler(0, None::<fn() -> bool>);
+            if !db.is_autocommit() {
+                db.execute_batch("ROLLBACK")?;
+            }
+            if let Some(names) = cache.begin(db)?
+                && names.stream(terms, options, cancel, PAGE, &mut emit)?
+            {
+                return Ok(0);
+            }
+            let plan = search::plan(db, query, options, None)?;
+            let (_, _, _, skipped) = search::stream(db, &plan, cancel.clone(), emit)?;
+            Ok(skipped)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn worker(
     c: Config,
     q: String,
@@ -843,11 +920,13 @@ fn worker(
     cancel: Arc<AtomicBool>,
     rx: Receiver<Req>,
     update: ResultUpdate,
+    cache: Option<Arc<Cache>>,
 ) -> Result<()> {
+    let start = Instant::now();
     let _cleanup = index::ReaderCleanup(&c);
-    let db = index::reader(&c)?;
-    db.execute_batch("BEGIN")?;
-    let plan = search::plan(&db, &q, &opt, None)?;
+    let path = index::active(&c)?;
+    let db = index::reader_at(&c, &path)?;
+    let cache = cache.filter(|cache| cache.path == path);
     let scratch = config::home()?.join("scratch");
     let mut spool = ResultSpool::new(&scratch)?;
     let mut out = BufWriter::new(spool.temp.as_file());
@@ -864,7 +943,7 @@ fn worker(
         ResultUpdate::Filter(sender) => (None, Some(sender)),
         ResultUpdate::Refresh(refresh) => (Some(refresh), None),
     };
-    let (_, _, elapsed, skipped) = search::stream(&db, &plan, cancel.clone(), |id| {
+    let skipped = search_ids(&db, &q, &opt, &cancel, cache.as_ref(), |id| {
         id.hash(&mut hasher);
         out.write_all(&id.to_le_bytes())?;
         n += 1;
@@ -897,9 +976,11 @@ fn worker(
         }
         Ok(())
     })?;
+    drop(cache);
     out.flush()?;
     drop(out);
     let fingerprint = hasher.finish();
+    let elapsed = start.elapsed();
     if let Some(refresh) = refresh {
         let mut updated_pages = Vec::new();
         for (start, previous) in refresh.cached {
@@ -1181,6 +1262,7 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
         desc: c.descending,
     };
     let cancel = Arc::new(AtomicBool::new(false));
+    let cache = s.cache.borrow().clone();
     let (tx, rx) = mpsc::channel();
     if matches!(mode, SearchMode::Refresh) {
         s.refreshing.replace(Some(cancel.clone()));
@@ -1201,6 +1283,7 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
                 cancel.clone(),
                 rx,
                 ResultUpdate::Refresh(refresh),
+                cache,
             )
             .is_err()
             {
@@ -1233,11 +1316,11 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
         }
         .into(),
     );
-    let pending = RefCell::new(Some((c, q, opt, cancel, rx, update)));
+    let pending = RefCell::new(Some((c, q, opt, cancel, rx, update, cache)));
     let spawn = move || {
-        if let Some((c, q, opt, cancel, rx, update)) = pending.take() {
+        if let Some((c, q, opt, cancel, rx, update, cache)) = pending.take() {
             std::thread::spawn(move || {
-                if let Err(e) = worker(c, q, opt, generation, cancel.clone(), rx, update)
+                if let Err(e) = worker(c, q, opt, generation, cancel.clone(), rx, update, cache)
                     && !cancel.load(Ordering::Relaxed)
                 {
                     post(generation, move |s, w| {
@@ -1484,6 +1567,7 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
     }
     let old = s.config.borrow();
     let reindex = index::signature(&old)? != index::signature(&c)? || old.index_dir != c.index_dir;
+    let cache_mode_changed = old.mode != c.mode;
     drop(old);
     c.save()?;
     *s.config.borrow_mut() = c.clone();
@@ -1494,6 +1578,9 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
         &fs::read_to_string(config::home()?.join("engine.txt")).unwrap_or_default(),
     );
     tray::signal(if reindex { "reload" } else { "preferences" })?;
+    if cache_mode_changed {
+        clear_cache(s);
+    }
     warm_index(s);
     search(s, w);
     Ok(())
@@ -1726,7 +1813,11 @@ pub fn run(bench: Option<String>) -> Result<()> {
     };
     for pass in 0..passes {
         let start = if pass == 0 { launch } else { Instant::now() };
-        window(&c, bench.as_deref(), start, pass)?;
+        let cache = index::active(&c).ok().map(Cache::new);
+        if let Some(cache) = &cache {
+            cache.warm(c.clone(), report_indexed_count);
+        }
+        window(&c, bench.as_deref(), start, pass, cache)?;
         if pass + 1 < passes {
             println!(
                 "{}",
@@ -1737,7 +1828,13 @@ pub fn run(bench: Option<String>) -> Result<()> {
     }
     Ok(())
 }
-fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Result<()> {
+fn window(
+    c: &Config,
+    bench: Option<&str>,
+    start: Instant,
+    pass: usize,
+    cache: Option<Arc<Cache>>,
+) -> Result<()> {
     let w = MainWindow::new()?;
     w.set_app_version(env!("CARGO_PKG_VERSION").into());
     w.set_repository_url(env!("CARGO_PKG_REPOSITORY").into());
@@ -1749,7 +1846,7 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
         rows,
         config: RefCell::new(c.clone()),
         search_folder: Default::default(),
-        preload: Default::default(),
+        cache: RefCell::new(cache),
         generation: Cell::new(0),
         cancel: Default::default(),
         debounce: Default::default(),
@@ -1938,9 +2035,9 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
         observe(&w, bench, start, pass);
     }
     w.invoke_focus_query();
+    warm_index(&s);
     search(&s, &w);
     w.show()?;
-    warm_index(&s);
     let weak = w.as_weak();
     slint::spawn_local(async move {
         use slint::winit_030::WinitWindowAccessor;
@@ -2031,7 +2128,7 @@ fn native_theme(w: &MainWindow, theme: i32) {
     });
 }
 fn release_search(s: &State, w: &MainWindow) {
-    s.preload.take();
+    clear_cache(s);
     s.generation.set(s.generation.get() + 1);
     s.cancel.borrow().store(true, Ordering::Relaxed);
     cancel_work(&s.refreshing);
@@ -2109,8 +2206,8 @@ fn listen() -> Result<std::thread::JoinHandle<()>> {
                         if s.hidden.replace(false) {
                             w.set_query("".into());
                             w.set_body_query("".into());
-                            let _ = w.show();
                             warm_index(s);
+                            let _ = w.show();
                             search(s, w);
                         }
                         w.window().set_minimized(false);

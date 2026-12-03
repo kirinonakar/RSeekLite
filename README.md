@@ -88,7 +88,7 @@ Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Suppl
 .\RSeekLite.exe --uninstall-service
 ```
 
-Service installation is optional. It copies the binary to **Program Files\RSeekLite Service**, registers **RSeekLiteNTFS** with the Windows Service Control Manager, and starts it. Installation and removal require UAC. The tray and search window run as the interactive user. Remove the optional service separately when removing the portable or installed application.
+Service installation is optional. It copies the binary to **Program Files\RSeekLite Service** and registers **RSeekLiteNTFS** with the Windows Service Control Manager. The service starts on demand and exits after two seconds without active requests. Installation and removal require UAC. The tray and search window run as the interactive user. Remove the optional service separately when removing the portable or installed application.
 
 The service uses a local-only named pipe. Clients verify the server PID against the SCM. The service opens fixed-format volume device paths and impersonates the requesting client before resolving directories or listing their entries. It accepts a drive letter and journal cursor. The tray owns the on-disk index. The service never starts Slint.
 
@@ -96,7 +96,7 @@ Initial builds use FindFirstFileExW with large fetch and reuse the metadata retu
 
 ## Storage and memory
 
-A Win32 tray host owns the hotkey, notification icon, watchers and writer. When opened, the separate search window preloads the active SQLite index in the Windows file cache in the background, using up to half of the currently available physical memory. After ten seconds in the tray it releases search workers, result caches and their database handles. The search window process exits at that point by default. **Keep UI (seconds)** can retain the window process longer.
+A Win32 tray host owns the hotkey, notification icon, watchers and writer. The search window starts loading a bounded in-memory filename index before displaying the window. Plain filename queries use it once ready. Searches can start through SQLite during loading and switch to the in-memory index before the first result. Advanced queries continue to use SQLite. The status bar shows the total number of indexed entries and updates as the index changes. After ten seconds in the tray the window releases its search workers, caches and database handles. The search window process exits at that point by default. **Keep UI (seconds)** can retain the window process longer.
 
 The application uses an application-specific SQLite schema with a statically linked engine, memory-mapped database pages, WAL transactions, parent IDs, losslessly stored native names and Unicode-aware search keys. The compact default omits the independent extension and trigram indexes. **Accelerate search (larger index)** enables both and can improve eligible queries. Existing indexes can be converted from their stored records when the configured scope and metadata match. [SQLite FTS5](https://www.sqlite.org/fts5.html)
 

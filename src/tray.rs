@@ -15,11 +15,12 @@ use std::{
     },
     process::{Child, Command},
     ptr,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::*, *},
-    System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::*},
+    System::{JobObjects::*, LibraryLoader::GetModuleHandleW, Registry::*, Threading::*},
     UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -63,6 +64,40 @@ pub fn signal(cmd: &str) -> Result<bool> {
         ensure!(SetEvent(h.as_raw_handle()) != 0, "SetEvent failed");
     }
     Ok(true)
+}
+
+pub fn quit() -> Result<()> {
+    let lock = match fs::OpenOptions::new()
+        .write(true)
+        .open(config::home()?.join("tray.lock"))
+    {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let _ = signal("ui-quit");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut requested = false;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {
+                if !requested {
+                    let _ = signal("ui-quit");
+                }
+                return Ok(());
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if !requested {
+                    requested = signal("quit")?;
+                }
+                ensure!(Instant::now() < deadline, "RSeekLite shutdown timed out");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 pub fn create_event(cmd: &str) -> Result<OwnedHandle> {
     let name = event_name(cmd)?;
@@ -244,12 +279,83 @@ fn child_hwnd(pid: u32) -> HWND {
     }
     spec.1
 }
-fn show(child: &mut Option<Child>) -> Result<()> {
+fn ui_job(child: &Child) -> Result<OwnedHandle> {
+    unsafe {
+        let job = owned(CreateJobObjectW(ptr::null(), ptr::null()))?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+            || AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(job)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closing_the_tray_job_terminates_its_owned_process() {
+    use std::os::windows::process::CommandExt;
+    let mut process = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 10",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap();
+    let job = ui_job(&process);
+    let assigned = job.is_ok();
+    drop(job);
+    let result = unsafe { WaitForSingleObject(process.as_raw_handle(), 3000) };
+    if result != WAIT_OBJECT_0 {
+        let _ = process.kill();
+    }
+    process.wait().unwrap();
+    assert!(assigned);
+    assert_eq!(result, WAIT_OBJECT_0);
+}
+
+struct SearchWindow {
+    process: Child,
+    job: Option<OwnedHandle>,
+}
+
+impl Drop for SearchWindow {
+    fn drop(&mut self) {
+        if self.process.try_wait().is_ok_and(|status| status.is_some()) {
+            return;
+        }
+        let grace = if signal("ui-quit").is_ok_and(|sent| sent) {
+            1500
+        } else {
+            0
+        };
+        let gone =
+            unsafe { WaitForSingleObject(self.process.as_raw_handle(), grace) } == WAIT_OBJECT_0;
+        if !gone {
+            drop(self.job.take());
+            let _ = self.process.kill();
+        }
+        let _ = self.process.wait();
+    }
+}
+
+fn show(child: &mut Option<SearchWindow>) -> Result<()> {
     if let Some(ch) = child
-        && ch.try_wait()?.is_none()
+        && ch.process.try_wait()?.is_none()
     {
         let _ = signal("ui-show");
-        let h = child_hwnd(ch.id());
+        let h = child_hwnd(ch.process.id());
         if !h.is_null() {
             unsafe {
                 ShowWindow(h, SW_RESTORE);
@@ -258,11 +364,11 @@ fn show(child: &mut Option<Child>) -> Result<()> {
         }
         return Ok(());
     }
-    *child = Some(
-        Command::new(std::env::current_exe()?)
-            .arg("--ui-child")
-            .spawn()?,
-    );
+    let process = Command::new(std::env::current_exe()?)
+        .arg("--ui-child")
+        .spawn()?;
+    let job = ui_job(&process).ok();
+    *child = Some(SearchWindow { process, job });
     Ok(())
 }
 fn menu(hwnd: HWND, ko: bool) -> u32 {
@@ -458,19 +564,20 @@ pub fn run(open: bool) -> Result<()> {
         icon(hwnd, NIM_DELETE);
         UnregisterHotKey(hwnd, 1);
         DestroyWindow(hwnd);
-        let _ = signal("ui-quit");
-        if let Some(ch) = child {
-            let h = child_hwnd(ch.id());
-            if !h.is_null() {
-                PostMessageW(h, WM_CLOSE, 0, 0);
-            }
-        }
         engine.request(EngineCommand::Stop);
-        engine
-            .join
-            .join()
-            .ok()
-            .context("Index engine stopped unexpectedly")?;
+        drop(child);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !engine.join.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if engine.join.is_finished() {
+            engine
+                .join
+                .join()
+                .ok()
+                .context("Index engine stopped unexpectedly")?;
+        }
+        crate::ntfs::service::wait_for_idle_service();
     }
     Ok(())
 }

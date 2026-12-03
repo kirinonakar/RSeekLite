@@ -6,6 +6,7 @@ mod index;
 mod mcp;
 mod ntfs;
 mod search;
+mod search_cache;
 mod shell;
 mod tray;
 mod ui;
@@ -123,9 +124,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             tray::signal("hide")?;
         }
         "--mcp" | "mcp" => mcp::run()?,
-        "--quit" => {
-            tray::signal("quit")?;
-        }
+        "--quit" => tray::quit()?,
         "--help" | "-h" => println!("{HELP}"),
         "--version" => println!("RSeekLite {}", env!("CARGO_PKG_VERSION")),
         "--benchmark" => benchmark::run(

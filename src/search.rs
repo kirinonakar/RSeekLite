@@ -51,7 +51,7 @@ pub struct Plan {
     check_hidden_on_disk: bool,
     limit: Option<u64>,
 }
-fn words(s: &str) -> Result<Vec<String>> {
+pub(crate) fn words(s: &str) -> Result<Vec<String>> {
     let mut words = vec![];
     let mut word = String::new();
     let mut quoted = false;
@@ -263,13 +263,17 @@ impl Compiler<'_> {
         {
             if !path && !self.opt.case {
                 let a = self.arg(folded);
-                terms.push(format!("has(f.fold,{a})"));
+                terms.push(format!("instr(f.fold,{a})"));
             } else if path && !self.opt.case {
                 let a = self.arg(folded);
                 terms.push(format!("has(fold(t.path),{a})"));
             } else {
                 let a = self.arg(v.to_owned());
-                terms.push(format!("has({field},{a})"));
+                terms.push(if path {
+                    format!("has({field},{a})")
+                } else {
+                    format!("instr({field},{a})")
+                });
             }
         }
         Ok(format!("({})", terms.join(" AND ")))
@@ -279,6 +283,22 @@ const DIRECTORY_PATHS: &str = "t(id,path) AS MATERIALIZED (SELECT 0,'' UNION ALL
 const PATH_JOIN: &str = " LEFT JOIN t ON t.id=f.parent";
 const FULL_PATH: &str =
     "(CASE WHEN f.parent=0 THEN f.name ELSE rtrim(t.path,'\\')||'\\'||f.name END)";
+const MATCHED_DIRECTORY_PATHS: &str = "
+    ancestors(id) AS (
+        SELECT DISTINCT parent FROM matched WHERE parent!=0
+        UNION
+        SELECT f.parent FROM ancestors a CROSS JOIN files f ON f.id=a.id WHERE f.parent!=0
+    ),
+    directories(id,parent,name) AS MATERIALIZED (
+        SELECT f.id,f.parent,f.name FROM ancestors a CROSS JOIN files f ON f.id=a.id
+        WHERE (f.attr&16)!=0
+    ),
+    t(id,path) AS MATERIALIZED (
+        SELECT 0,''
+        UNION ALL
+        SELECT d.id,CASE WHEN d.parent=0 THEN d.name ELSE rtrim(t.path,'\\')||'\\'||d.name END
+        FROM t JOIN directories d ON d.parent=t.id
+    )";
 
 fn order_by(sort: &str, descending: bool) -> Result<String> {
     let key = match sort {
@@ -333,7 +353,7 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
         opt,
         tri,
         args: vec![],
-        path: opt.sort == "path",
+        path: false,
         functions: 0,
     };
     let mut groups = vec![];
@@ -500,11 +520,20 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
     }
     // Materialize one reconstructed path per directory. Scanning files in rowid
     // order avoids random reads and an extra full-path temporary table per file.
-    let (cond, join) = if c.path {
+    let (source, cond, join) = if c.path {
         ctes.push(DIRECTORY_PATHS.into());
-        (cond.replace("t.path", FULL_PATH), PATH_JOIN)
+        ("files", cond.replace("t.path", FULL_PATH), PATH_JOIN)
+    } else if opt.sort == "path" {
+        // Reconstruct paths only after filtering when paths are used solely for sorting.
+        ctes.push(format!(
+            "matched(id,parent,name) AS MATERIALIZED (
+                SELECT f.id,f.parent,f.name FROM files f WHERE {cond}
+            )"
+        ));
+        ctes.push(MATCHED_DIRECTORY_PATHS.into());
+        ("matched", "1".into(), PATH_JOIN)
     } else {
-        (cond, "")
+        ("files", cond, "")
     };
     let cte = if ctes.is_empty() {
         String::new()
@@ -517,7 +546,7 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
         .map(|n| format!(" LIMIT {}", n.min(i64::MAX as u64)))
         .unwrap_or_default();
     Ok(Plan {
-        sql: format!("{cte}SELECT f.id FROM files f{join} WHERE {cond} ORDER BY {order}{lim}"),
+        sql: format!("{cte}SELECT f.id FROM {source} f{join} WHERE {cond} ORDER BY {order}{lim}"),
         args: c.args,
         body,
         check_hidden_on_disk,
@@ -528,11 +557,25 @@ pub fn stream(
     db: &Connection,
     plan: &Plan,
     cancel: Arc<AtomicBool>,
+    emit: impl FnMut(i64) -> Result<()>,
+) -> Result<(u64, Option<Span>, Span, u64)> {
+    stream_until_ready(db, plan, cancel, None, emit)
+}
+
+pub(crate) fn stream_until_ready(
+    db: &Connection,
+    plan: &Plan,
+    cancel: Arc<AtomicBool>,
+    ready: Option<Box<dyn Fn() -> bool + Send>>,
     mut emit: impl FnMut(i64) -> Result<()>,
 ) -> Result<(u64, Option<Span>, Span, u64)> {
     let start = Instant::now();
+    let watch_cache = ready.is_some();
     let flag = cancel.clone();
-    db.progress_handler(1024, Some(move || flag.load(Ordering::Relaxed)));
+    db.progress_handler(
+        1024,
+        Some(move || flag.load(Ordering::Relaxed) || ready.as_ref().is_some_and(|ready| ready())),
+    );
     let mut stmt = db.prepare(&plan.sql)?;
     let mut rows = stmt.query(params_from_iter(&plan.args))?;
     let mut n = 0;
@@ -571,7 +614,11 @@ pub fn stream(
             }
         }
         if n == 0 {
-            first = Some(start.elapsed())
+            first = Some(start.elapsed());
+            if watch_cache {
+                let flag = cancel.clone();
+                db.progress_handler(1024, Some(move || flag.load(Ordering::Relaxed)));
+            }
         }
         emit(id)?;
         n += 1;
@@ -621,6 +668,53 @@ impl Hit {
 mod tests {
     use super::*;
     use std::{ffi::OsStr, path::Path};
+
+    #[test]
+    fn preload_replaces_sql_only_before_its_first_result() {
+        let db = Connection::open_in_memory().unwrap();
+        let plan = Plan {
+            sql:
+                "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<4000)
+                  SELECT id FROM ids"
+                    .into(),
+            args: vec![],
+            body: None,
+            check_hidden_on_disk: false,
+            limit: None,
+        };
+        let ready = Arc::new(AtomicBool::new(false));
+        let check = ready.clone();
+        let (count, _, _, _) = stream_until_ready(
+            &db,
+            &plan,
+            Default::default(),
+            Some(Box::new(move || check.load(Ordering::Relaxed))),
+            |_| {
+                ready.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 4000);
+
+        let mut sorted = plan;
+        sorted.sql.push_str(" ORDER BY id DESC");
+        let error = stream_until_ready(
+            &db,
+            &sorted,
+            Default::default(),
+            Some(Box::new(|| true)),
+            |_| panic!("The preload should interrupt SQLite before it emits the first row"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .unwrap()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+    }
 
     #[test]
     fn folder_search_matches_indexed_descendants_and_nested_roots() {

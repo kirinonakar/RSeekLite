@@ -123,8 +123,12 @@ fn prefetch_releases_the_index_mapping() {
 }
 
 pub fn reader(c: &Config) -> Result<Connection> {
+    reader_at(c, &active(c)?)
+}
+
+pub fn reader_at(c: &Config, path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(
-        active(c)?,
+        path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     tune(&db, c)?;
