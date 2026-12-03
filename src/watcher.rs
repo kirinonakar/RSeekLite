@@ -9,6 +9,7 @@ use notify::{
 };
 use rusqlite::Connection;
 use std::{
+    cell::Cell,
     collections::HashSet,
     fs, io,
     os::windows::fs::MetadataExt,
@@ -98,12 +99,9 @@ pub fn refresh(db: &Connection, c: &Config, p: &Path) -> Result<()> {
     index::entry(db, c, p, parent, name, &m)?;
     Ok(())
 }
-fn reconcile(db: &Connection, c: &Config, p: &Path) -> Result<()> {
+fn reconcile(db: &Connection, c: &Config, p: &Path, parent: i64) -> Result<()> {
     // Disk-backed marks bound memory even for a single extremely wide directory.
-    let Some(parent) = index::find(db, c, p)? else {
-        return refresh(db, c, p);
-    };
-    let entries = match fs::read_dir(p) {
+    let mut entries = match index::Directory::open(p) {
         Ok(v) => v,
         Err(e)
             if e.kind() == io::ErrorKind::PermissionDenied && !c.targets.iter().any(|r| r == p) =>
@@ -144,34 +142,28 @@ fn reconcile(db: &Connection, c: &Config, p: &Path) -> Result<()> {
         known.clear();
         db.execute("DELETE FROM seen", [])?;
     }
-    let mut complete = true;
-    for item in entries {
+    loop {
         check_stop()?;
-        let Ok(e) = item else {
-            complete = false;
-            continue;
+        let item = match entries.next_entry() {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => return Ok(()), // Preserve unobserved entries after a partial listing.
         };
-        let child = e.path();
-        if index::excluded(c, &child) {
+        let child = p.join(&item.name);
+        if index::excluded(c, &child) || index::excluded_entry(c, &child, item.attr) {
             continue;
         }
-        let Ok(m) = e.metadata() else {
-            complete = false;
-            continue;
-        };
-        let name = e.file_name();
-        if index::excluded_entry(c, &child, m.file_attributes()) {
-            continue;
-        }
+        let name = item.name;
+        let is_dir = item.attr & 16 != 0;
         let old = known.remove(&name);
         let attr = if c.attributes {
-            m.file_attributes()
+            item.attr
         } else {
-            m.file_attributes() & (16 | 1024)
+            item.attr & (16 | 1024)
         };
-        let size = (c.sizes && !m.is_dir()).then_some(m.file_size() as i64);
-        let mt = c.modified.then(|| index::stamp(m.last_write_time()));
-        let ct = Some(index::stamp(m.creation_time()));
+        let size = (c.sizes && !is_dir).then_some(item.size);
+        let mt = c.modified.then_some(item.modified);
+        let ct = Some(item.created);
         let id = match old {
             Some((id, a, sz, modified, created))
                 if (a, sz, modified, created) == (attr, size, mt, ct) =>
@@ -188,18 +180,16 @@ fn reconcile(db: &Connection, c: &Config, p: &Path) -> Result<()> {
         if !small {
             db.execute("INSERT OR IGNORE INTO seen VALUES(?)", [id])?;
         }
-        if m.is_dir() && m.file_attributes() & 1024 == 0 {
+        if is_dir && item.attr & 1024 == 0 {
             db.execute("INSERT OR IGNORE INTO pending VALUES(?)", [id])?;
         }
     }
-    if complete {
-        if small {
-            for (id, ..) in known.into_values() {
-                index::remove(db, id)?;
-            }
-        } else {
-            purge_children(db, parent)?;
+    if small {
+        for (id, ..) in known.into_values() {
+            index::remove(db, id)?;
         }
+    } else {
+        purge_children(db, parent)?;
     }
     Ok(())
 }
@@ -246,9 +236,10 @@ fn flush_changes(db: &mut Connection, c: &Config, pending: &Mutex<Pending>) -> R
     Ok(())
 }
 
-fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<()> {
+fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<bool> {
     let _lock = index::lock(c)?;
     let mut db = index::writer(c)?;
+    let revision = index::search_revision(&db)?;
     db.execute_batch("CREATE TEMP TABLE pending(id INTEGER PRIMARY KEY);CREATE TEMP TABLE seen(id INTEGER PRIMARY KEY)")?;
     for root in roots {
         check_stop()?;
@@ -289,7 +280,11 @@ fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<()
                 ntfs::checkpoint(root).ok().flatten()
             }
         };
-        if let Err(e) = reconcile(&tx, c, root) {
+        let reconciled = match index::find(&tx, c, root)? {
+            Some(id) => reconcile(&tx, c, root, id),
+            None => refresh(&tx, c, root),
+        };
+        if let Err(e) = reconciled {
             if e.downcast_ref::<io::Error>()
                 .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
             {
@@ -319,7 +314,7 @@ fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<()
                 tx.execute("DELETE FROM pending WHERE id=?", [id])?;
                 if directory {
                     let p = index::path(&tx, id)?;
-                    reconcile(&tx, c, &p)?;
+                    reconcile(&tx, c, &p, id)?;
                 }
                 if Instant::now() >= next_flush && !pending.lock().unwrap().paths.is_empty() {
                     break;
@@ -335,7 +330,16 @@ fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<()
             tx.commit()?;
         }
     }
-    Ok(())
+    Ok(index::search_revision(&db)? != revision)
+}
+
+fn automatic_offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<bool> {
+    // Let small journal replays finish immediately. Longer maintenance yields
+    // between short work slices while the existing index serves searches.
+    BACKGROUND_PAUSE.set(Some(Instant::now() + Duration::from_millis(100)));
+    let result = offline(c, roots, pending);
+    BACKGROUND_PAUSE.set(None);
+    result
 }
 
 #[cfg(test)]
@@ -362,13 +366,16 @@ fn invalid_journal_reconciles_existing_rows_in_place() {
 
     let added = root.join("added.txt");
     fs::write(&added, b"added").unwrap();
-    offline(&c, &c.targets, &Mutex::new(Pending::default())).unwrap();
+    let pending = Mutex::new(Pending::default());
+    assert!(offline(&c, &c.targets, &pending).unwrap());
 
     let db = index::reader(&c).unwrap();
     assert_eq!(index::find(&db, &c, &root).unwrap(), Some(root_id));
     assert_eq!(index::find(&db, &c, &existing).unwrap(), Some(existing_id));
     assert!(index::find(&db, &c, &added).unwrap().is_some());
     assert_eq!(index::search_revision(&db).unwrap(), Some(revision + 1));
+    drop(db);
+    assert!(!offline(&c, &c.targets, &pending).unwrap());
 }
 
 pub enum Msg {
@@ -388,6 +395,7 @@ struct Controls {
     building: AtomicBool,
 }
 thread_local! {static CONTROL:std::cell::RefCell<Option<Arc<Controls>>>=const{std::cell::RefCell::new(None)};}
+thread_local! {static BACKGROUND_PAUSE: Cell<Option<Instant>> = const { Cell::new(None) };}
 pub fn stopping() -> bool {
     CONTROL.with(|v| {
         v.borrow()
@@ -397,6 +405,16 @@ pub fn stopping() -> bool {
 }
 pub fn check_stop() -> Result<()> {
     anyhow::ensure!(!stopping(), "Index operation superseded");
+    if let Some(pause) = BACKGROUND_PAUSE.get()
+        && Instant::now() >= pause
+    {
+        let remaining = (pause + Duration::from_millis(48)).saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining);
+            anyhow::ensure!(!stopping(), "Index operation superseded");
+        }
+        BACKGROUND_PAUSE.set(Some(Instant::now() + Duration::from_millis(12)));
+    }
     Ok(())
 }
 pub struct Engine {
@@ -535,23 +553,22 @@ fn session(
     } else {
         None
     };
-    if force || index::needs_generation(&c)? {
+    let catch_up = if force || index::needs_generation(&c)? {
         controls.building.store(true, Ordering::Release);
         status("Indexing");
         let (_, migrated) =
             index::build_generation(&c, !force, |n| status(&format!("Indexing {n}")))?;
-        if migrated {
-            status("Ready · checking offline changes");
-            offline(&c, &c.targets, &pending)?;
-        }
         controls.building.store(false, Ordering::Release);
+        index_changed();
+        migrated
     } else {
-        status("Ready · checking offline changes");
-        offline(&c, &c.targets, &pending)?;
+        true
+    };
+    status("Ready");
+    if catch_up && automatic_offline(&c, &c.targets, &pending)? {
+        index_changed();
     }
     drop(_broker);
-    status("Ready");
-    index_changed();
     let _preheat = crate::search_cache::preheat(c.clone());
     let mut next = Instant::now() + Duration::from_secs(300);
     loop {
@@ -565,17 +582,17 @@ fn session(
         };
         match first {
             Ok(Msg::Rescan) => {
-                offline(&c, &c.targets, &pending)?;
-                status("Ready");
-                index_changed();
+                if offline(&c, &c.targets, &pending)? {
+                    index_changed();
+                }
             }
             Ok(Msg::Wake) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(false),
             Err(RecvTimeoutError::Timeout) => {
                 next = Instant::now() + Duration::from_secs(300);
-                offline(&c, &unsupported, &pending)?;
-                status("Ready");
-                index_changed();
+                if automatic_offline(&c, &unsupported, &pending)? {
+                    index_changed();
+                }
             }
         }
         if stopping() {
@@ -599,9 +616,9 @@ fn session(
                 index_changed();
             }
         }
-        if !rescan.is_empty() {
-            offline(&c, &rescan.into_iter().collect::<Vec<_>>(), &pending)?;
-            status("Ready");
+        if !rescan.is_empty()
+            && automatic_offline(&c, &rescan.into_iter().collect::<Vec<_>>(), &pending)?
+        {
             index_changed();
         }
     }

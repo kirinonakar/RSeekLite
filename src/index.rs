@@ -507,7 +507,7 @@ pub fn walk(
     }
     while let Some((id, dir, it)) = stack.last_mut() {
         crate::watcher::check_stop()?;
-        let Some(item) = it.next() else {
+        let Some(item) = it.next_entry().unwrap_or_default() else {
             stack.pop();
             continue;
         };
@@ -1026,19 +1026,19 @@ pub fn temp_dir() -> Result<()> {
     ensure!(rc == 0, "Cannot configure SQLite temporary directory");
     Ok(())
 }
-struct Directory {
+pub(crate) struct Directory {
     handle: windows_sys::Win32::Foundation::HANDLE,
     first: Option<windows_sys::Win32::Storage::FileSystem::WIN32_FIND_DATAW>,
 }
-struct Entry {
-    name: OsString,
-    attr: u32,
-    size: i64,
-    created: i64,
-    modified: i64,
+pub(crate) struct Entry {
+    pub name: OsString,
+    pub attr: u32,
+    pub size: i64,
+    pub created: i64,
+    pub modified: i64,
 }
 impl Directory {
-    fn open(path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         use std::path::{Component, Prefix};
         use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*};
         let mut pattern = Vec::new();
@@ -1081,25 +1081,35 @@ impl Directory {
             handle = open(0, &mut data);
         }
         if handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+                return Ok(Self { handle, first: None });
+            }
+            return Err(error);
         }
         Ok(Self {
             handle,
             first: Some(data),
         })
     }
-}
-impl Iterator for Directory {
-    type Item = Entry;
-    fn next(&mut self) -> Option<Entry> {
-        use windows_sys::Win32::Storage::FileSystem::*;
+
+    pub(crate) fn next_entry(&mut self) -> io::Result<Option<Entry>> {
+        use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*};
+        if self.handle == INVALID_HANDLE_VALUE {
+            return Ok(None);
+        }
         loop {
             let data = if let Some(first) = self.first.take() {
                 first
             } else {
                 let mut data = WIN32_FIND_DATAW::default();
                 if unsafe { FindNextFileW(self.handle, &mut data) } == 0 {
-                    return None;
+                    let error = io::Error::last_os_error();
+                    return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                        Ok(None)
+                    } else {
+                        Err(error)
+                    };
                 }
                 data
             };
@@ -1116,20 +1126,22 @@ impl Iterator for Directory {
             };
             let size = ((u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow))
                 .min(i64::MAX as u64) as i64;
-            return Some(Entry {
+            return Ok(Some(Entry {
                 name: OsString::from_wide(name),
                 attr: data.dwFileAttributes,
                 size,
                 created: timestamp(data.ftCreationTime),
                 modified: timestamp(data.ftLastWriteTime),
-            });
+            }));
         }
     }
 }
 impl Drop for Directory {
     fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Storage::FileSystem::FindClose(self.handle);
+        if self.handle != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            unsafe {
+                windows_sys::Win32::Storage::FileSystem::FindClose(self.handle);
+            }
         }
     }
 }
