@@ -192,6 +192,7 @@ export component MainWindow inherits Window {
     in-out property <string> excludes;
     in-out property <[FolderChoice]> folder-choices;
     in-out property <bool> startup; in-out property <bool> hidden-start;
+    in-out property <bool> explorer-search-menu;
     in-out property <bool> close-tray; in-out property <bool> esc-tray;
     in-out property <bool> top; always-on-top:top;
     in-out property <bool> grams; in-out property <bool> sizes; in-out property <bool> dates; in-out property <bool> attrs;
@@ -735,6 +736,7 @@ export component MainWindow inherits Window {
                         HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"전역 단축키":"Hotkey";}LineEdit{text<=>root.hotkey;horizontal-stretch:1;}}
                         CheckBox{text:root.ko?"Windows 시작 시 트레이 자동 실행":"Start in tray at sign-in";checked<=>root.startup;}
                         CheckBox{text:root.ko?"시작 시 창 숨기기":"Start hidden";checked<=>root.hidden-start;}
+                        CheckBox{text:root.ko?"탐색기 우클릭 메뉴 추가":"Add File Explorer context menu";checked<=>root.explorer-search-menu;}
                         CheckBox{text:root.ko?"닫으면 트레이로":"Close to tray";checked<=>root.close-tray;}
                         CheckBox{text:root.ko?"Esc로 트레이 이동":"Esc to tray";checked<=>root.esc-tray;}
                         CheckBox{text:root.ko?"항상 위에":"Always on top";checked<=>root.top;}

@@ -16,6 +16,7 @@ UninstallDisplayIcon={app}\RSeekLite.exe
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+ChangesAssociations=yes
 LicenseFile=..\LICENSE
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -31,4 +32,5 @@ Name: "{group}\RSeekLite"; Filename: "{app}\RSeekLite.exe"
 Filename: "{app}\RSeekLite.exe"; Parameters: "--quit"; Flags: runhidden waituntilterminated
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "RSeekLite"; Flags: dontcreatekey uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\RSeekLite.Search"; Flags: dontcreatekey uninsdeletekey
 

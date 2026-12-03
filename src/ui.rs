@@ -433,6 +433,10 @@ fn localized_error(w: &MainWindow, e: &anyhow::Error) -> String {
         ),
         ("Index path must be absolute", "색인 저장 폴더는 절대 경로를 사용하세요"),
         ("Index folder does not exist", "색인 저장 폴더를 찾을 수 없습니다"),
+        (
+            "Could not update the File Explorer context menu",
+            "탐색기 우클릭 메뉴를 변경할 수 없습니다",
+        ),
         ("Index unavailable", "인덱스를 준비하고 있습니다"),
         ("Invalid shortcut", "단축키 형식을 확인하세요"),
         (
@@ -1549,6 +1553,7 @@ fn setup(w: &MainWindow, c: &Config) {
     });
     w.set_startup(c.autostart);
     w.set_hidden_start(c.start_hidden);
+    w.set_explorer_search_menu(shell::explorer_search_menu_enabled());
     w.set_close_tray(c.close_to_tray);
     w.set_esc_tray(c.escape_to_tray);
     w.set_top(c.topmost);
@@ -1658,6 +1663,13 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
     let reindex = index::signature(&old)? != index::signature(&c)? || old.index_store != c.index_store;
     let cache_mode_changed = old.mode != c.mode;
     drop(old);
+    let explorer_menu = w.get_explorer_search_menu();
+    if explorer_menu || shell::explorer_search_menu_enabled() {
+        shell::set_explorer_search_menu(
+            explorer_menu,
+            config::korean(&c.language, config::windows_korean()),
+        )?;
+    }
     c.save()?;
     *s.config.borrow_mut() = c.clone();
     setup(w, &c);
@@ -1756,6 +1768,13 @@ fn set_search_folder(s: &State, w: &MainWindow, folder: Option<PathBuf>) {
         .map_or_else(SharedString::default, |path| path.to_string_lossy().as_ref().into());
     w.set_search_folder(label);
     s.search_folder.replace(folder);
+}
+
+fn apply_explorer_folder(s: &State, w: &MainWindow, folder: PathBuf) {
+    w.set_settings(false);
+    w.set_query("".into());
+    w.set_body_query("".into());
+    set_search_folder(s, w, Some(folder));
 }
 
 fn saved_filter_label(filter: &SavedFilter, ko: bool) -> String {
@@ -2403,6 +2422,11 @@ fn window(
     } else {
         observe(&w, bench, start, pass);
     }
+    if bench.is_none()
+        && let Some(folder) = tray::take_folder(&index::scratch()?)?
+    {
+        apply_explorer_folder(&s, &w, folder);
+    }
     w.invoke_focus_query();
     warm_index(&s);
     search(&s, &w);
@@ -2548,6 +2572,35 @@ fn hide(s: &State, w: &MainWindow) -> Result<()> {
     );
     Ok(())
 }
+
+fn show_search(s: &State, w: &MainWindow) -> Result<()> {
+    let folder = tray::take_folder(&index::scratch()?)?;
+    let from_explorer = folder.is_some();
+    s.idle.stop();
+    s.release.stop();
+    let was_hidden = s.hidden.replace(false);
+    if let Some(folder) = folder {
+        apply_explorer_folder(s, w, folder);
+    } else if was_hidden {
+        w.set_query("".into());
+        w.set_body_query("".into());
+    }
+    if was_hidden {
+        warm_index(s);
+        w.show()?;
+    }
+    if was_hidden || from_explorer {
+        search(s, w);
+    }
+    w.window().set_minimized(false);
+    if from_explorer {
+        use slint::winit_030::WinitWindowAccessor;
+        w.window().with_winit_window(|native| native.focus_window());
+    }
+    w.invoke_focus_query();
+    Ok(())
+}
+
 fn listen() -> Result<std::thread::JoinHandle<()>> {
     use std::os::windows::io::AsRawHandle;
     let events = ["ui-show", "ui-hide", "ui-quit"]
@@ -2560,7 +2613,7 @@ fn listen() -> Result<std::thread::JoinHandle<()>> {
             .map(AsRawHandle::as_raw_handle)
             .collect::<Vec<_>>();
         loop {
-            // Auto-reset events have owner-only DACLs. No paths or command strings cross the process boundary.
+            // Auto-reset events have owner-only DACLs and carry no message payload.
             let i = unsafe {
                 windows_sys::Win32::System::Threading::WaitForMultipleObjects(
                     3,
@@ -2574,19 +2627,7 @@ fn listen() -> Result<std::thread::JoinHandle<()>> {
             }
             if slint::invoke_from_event_loop(move || {
                 state(|s, w| match i {
-                    0 => {
-                        s.idle.stop();
-                        s.release.stop();
-                        if s.hidden.replace(false) {
-                            w.set_query("".into());
-                            w.set_body_query("".into());
-                            warm_index(s);
-                            let _ = w.show();
-                            search(s, w);
-                        }
-                        w.window().set_minimized(false);
-                        w.invoke_focus_query();
-                    }
+                    0 => error(show_search(s, w)),
                     1 => error(hide(s, w)),
                     _ => {
                         let _ = slint::quit_event_loop();

@@ -13,6 +13,7 @@ use std::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
+    path::{Path, PathBuf},
     process::{Child, Command},
     ptr,
     time::{Duration, Instant},
@@ -64,6 +65,47 @@ pub fn signal(cmd: &str) -> Result<bool> {
         ensure!(SetEvent(h.as_raw_handle()) != 0, "SetEvent failed");
     }
     Ok(true)
+}
+
+const FOLDER_REQUEST: &str = "search-folder.json";
+
+pub fn queue_folder(scratch: &Path, folder: &Path) -> Result<()> {
+    config::atomic_write(
+        &scratch.join(FOLDER_REQUEST),
+        &serde_json::to_vec(&config::SavedFolder::from(folder))?,
+    )
+}
+
+pub fn take_folder(scratch: &Path) -> Result<Option<PathBuf>> {
+    let pending = scratch.join(FOLDER_REQUEST);
+    if !pending.try_exists()? {
+        return Ok(None);
+    }
+    // Claim the request before reading it so a newer request remains available.
+    let claim = tempfile::tempdir_in(scratch)?;
+    let path = claim.path().join(FOLDER_REQUEST);
+    match fs::rename(pending, &path) {
+        Ok(()) => {
+            let folder: config::SavedFolder = serde_json::from_slice(&fs::read(path)?)?;
+            let folder = PathBuf::from(&folder);
+            ensure!(folder.is_absolute(), "Search folder must be absolute");
+            Ok(Some(folder))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[test]
+fn folder_request_keeps_the_latest_path_and_is_consumed_once() {
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path();
+    let folder = scratch.join("한글 검색 % 폴더");
+    assert_eq!(take_folder(scratch).unwrap(), None);
+    queue_folder(scratch, &scratch.join("Previous folder")).unwrap();
+    queue_folder(scratch, &folder).unwrap();
+    assert_eq!(take_folder(scratch).unwrap(), Some(folder));
+    assert_eq!(take_folder(scratch).unwrap(), None);
 }
 
 pub fn quit() -> Result<()> {

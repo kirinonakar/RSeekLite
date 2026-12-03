@@ -25,6 +25,7 @@ use std::{
 use windows_sys::Win32::{System::Console::*, UI::WindowsAndMessaging::*};
 const HELP:&str="RSeekLite — Fast file search. Minimal memory. Powered by Rust.
 RSeekLite [--tray | --ui] [--data-dir DIRECTORY]
+RSeekLite --search-folder DIRECTORY  Open the search window scoped to a folder
 RSeekLite --search QUERY [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date] [--desc]
 RSeekLite --reindex [--root PATH ...] | --compact-index | --indexer | --status | --quit
 RSeekLite --content TEXT [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
@@ -114,11 +115,19 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             };
             result?;
         }
-        "" | "--tray" | "--ui" => {
+        "" | "--tray" | "--ui" | "--search-folder" => {
             ensure!(
                 !ntfs::service::elevated()?,
                 "Start the search UI as a standard user."
             );
+            if cmd == "--search-folder" {
+                let [_, folder] = args.as_slice() else {
+                    bail!("--search-folder requires one directory");
+                };
+                let folder = std::path::absolute(folder)?;
+                tray::queue_folder(&index::scratch()?, &folder)?;
+                return tray::run(true);
+            }
             let c = config::Config::load()?;
             tray::run(cmd == "--ui" || (cmd.is_empty() && !c.start_hidden))?
         }
@@ -338,7 +347,7 @@ fn main() {
     let gui = args.is_empty()
         || args
             .iter()
-            .any(|a| a == "--ui" || a == "--ui-child" || a == "--tray");
+            .any(|a| a == "--ui" || a == "--ui-child" || a == "--tray" || a == "--search-folder");
     if !gui {
         unsafe {
             AttachConsole(ATTACH_PARENT_PROCESS);

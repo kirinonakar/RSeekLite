@@ -1,5 +1,5 @@
-use crate::tray::wide;
-use anyhow::{Result, ensure};
+use crate::{config, tray::wide};
+use anyhow::{Context, Result, ensure};
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -22,8 +22,191 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
+    System::Registry::*,
     UI::{Controls::Dialogs::*, Shell::*, WindowsAndMessaging::*},
 };
+
+const EXPLORER_SEARCH_MENU: &str = r"Software\Classes\Directory\shell\RSeekLite.Search";
+
+pub fn explorer_search_menu_enabled() -> bool {
+    let key = wide(format!(r"{EXPLORER_SEARCH_MENU}\command"));
+    let mut bytes = 0;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            ptr::null(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut bytes,
+        ) == ERROR_SUCCESS
+    }
+}
+
+fn explorer_search_command(exe: &Path, home: Option<&Path>) -> OsString {
+    let mut command = OsString::from("\"");
+    command.push(exe);
+    command.push("\" --search-folder \"%1\"");
+    if let Some(home) = home {
+        command.push(" --data-dir \"");
+        command.push(home);
+        // A backslash before the closing quote must be doubled in a Windows argument.
+        for _ in home
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+        {
+            command.push("\\");
+        }
+        command.push("\"");
+    }
+    command
+}
+
+pub fn set_explorer_search_menu(enabled: bool, ko: bool) -> Result<()> {
+    let exe = enabled.then(std::env::current_exe).transpose()?;
+    let home = if enabled && std::env::var_os("RSEEKLITE_HOME").is_some() {
+        Some(config::home()?)
+    } else {
+        None
+    };
+    let label = if ko {
+        "RSeekLite로 검색"
+    } else {
+        "Search with RSeekLite"
+    };
+    write_explorer_search_menu(EXPLORER_SEARCH_MENU, exe.as_deref(), home.as_deref(), label)
+        .context("Could not update the File Explorer context menu")?;
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST,
+            ptr::null(),
+            ptr::null(),
+        )
+    };
+    Ok(())
+}
+
+fn write_explorer_search_menu(
+    key: &str,
+    exe: Option<&Path>,
+    home: Option<&Path>,
+    label: &str,
+) -> io::Result<()> {
+    let wide_key = wide(key);
+    let Some(exe) = exe else {
+        let result = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide_key.as_ptr()) };
+        return match result {
+            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
+            error => Err(io::Error::from_raw_os_error(error as i32)),
+        };
+    };
+    let command = explorer_search_command(exe, home);
+    let mut icon = OsString::from("\"");
+    icon.push(exe);
+    icon.push("\",-101");
+    let command_key = wide(format!(r"{key}\command"));
+    for (subkey, name, value) in [
+        (&wide_key, Some("MUIVerb"), OsStr::new(label)),
+        (&wide_key, Some("Icon"), icon.as_os_str()),
+        (&wide_key, Some("MultiSelectModel"), OsStr::new("Single")),
+        (&command_key, None, command.as_os_str()),
+    ] {
+        let name = name.map(wide);
+        let value = wide(value);
+        let result = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                name.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
+                REG_SZ,
+                value.as_ptr().cast(),
+                (value.len() * size_of::<u16>()) as u32,
+            )
+        };
+        if result != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn explorer_search_verb_registers_a_quoted_windows_command_and_removes_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let name = temp.path().file_name().unwrap().to_str().unwrap();
+    let key = format!(r"Software\RSeekLite.Tests-{name}");
+    struct Cleanup<'a>(&'a str);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = write_explorer_search_menu(self.0, None, None, "");
+        }
+    }
+    let _cleanup = Cleanup(&key);
+    let read = |key: &str, name: Option<&str>| {
+        let key = wide(key);
+        let name = name.map(wide);
+        let mut data = [0u16; 512];
+        let mut bytes = size_of_val(&data) as u32;
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
+                RRF_RT_REG_SZ,
+                ptr::null_mut(),
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        (result == ERROR_SUCCESS).then(|| OsString::from_wide(&data[..bytes as usize / 2 - 1]))
+    };
+    let exe = Path::new(r"C:\Program Files\RSeekLite\RSeekLite.exe");
+    let home = Path::new(r"C:\검색 자료\");
+    let folder = r"\\서버\공유\한글 검색 % 폴더";
+    let command = explorer_search_command(exe, Some(home));
+    let label = "RSeekLite로 검색";
+    let command_key = format!(r"{key}\command");
+    write_explorer_search_menu(&key, Some(exe), Some(home), label).unwrap();
+    assert_eq!(read(&key, Some("MUIVerb")), Some(label.into()));
+    assert_eq!(
+        read(&key, Some("Icon")),
+        Some(r#""C:\Program Files\RSeekLite\RSeekLite.exe",-101"#.into())
+    );
+    assert_eq!(read(&key, Some("MultiSelectModel")), Some("Single".into()));
+    let stored = read(&command_key, None).unwrap();
+    assert_eq!(stored, command);
+
+    let line = wide(stored.to_str().unwrap().replace("%1", folder));
+    let mut argc = 0;
+    let argv = unsafe { CommandLineToArgvW(line.as_ptr(), &mut argc) };
+    assert!(!argv.is_null());
+    let args: Vec<_> = unsafe {
+        let args = std::slice::from_raw_parts(argv, argc as usize)
+            .iter()
+            .map(|&arg| OsString::from_wide(PCWSTR(arg).as_wide()))
+            .collect();
+        LocalFree(argv.cast());
+        args
+    };
+    assert_eq!(
+        args,
+        [
+            exe.as_os_str(),
+            OsStr::new("--search-folder"),
+            OsStr::new(folder),
+            OsStr::new("--data-dir"),
+            home.as_os_str(),
+        ]
+    );
+    write_explorer_search_menu(&key, None, None, "").unwrap();
+    assert_eq!(read(&command_key, None), None);
+    assert_eq!(read(&key, Some("Icon")), None);
+}
 
 pub fn exec(verb: &str, p: &OsStr, args: Option<&OsStr>) -> Result<()> {
     let arg = args.map(wide);
