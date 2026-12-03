@@ -4042,6 +4042,7 @@ dependencies = [
  "memmap2",
  "notify",
  "regex",
+ "regex-syntax",
  "roxmltree",
  "rusqlite",
  "serde",

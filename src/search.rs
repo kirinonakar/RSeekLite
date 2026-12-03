@@ -5,6 +5,7 @@ use regex::RegexBuilder;
 use rusqlite::{Connection, functions::FunctionFlags, params_from_iter, types::Value};
 use serde::Serialize;
 use std::{
+    collections::{HashMap, hash_map::Entry},
     ffi::OsString,
     path::PathBuf,
     sync::{
@@ -57,13 +58,14 @@ impl FileTypes {
                     continue;
                 }
             };
-            types.extensions.extend(preset.split_whitespace().map(str::to_owned));
+            types
+                .extensions
+                .extend(preset.split_whitespace().map(str::to_owned));
         }
         Ok(types)
     }
 
-    pub fn restrict_extensions(&mut self, value: &str) {
-        let extensions = query_extensions(value).collect::<Vec<_>>();
+    pub fn restrict_extensions(&mut self, extensions: Vec<String>) {
         if self.files {
             self.extensions = extensions;
         } else {
@@ -74,8 +76,10 @@ impl FileTypes {
     }
 }
 
-fn query_extensions(value: &str) -> impl Iterator<Item = String> {
-    value.split(';').map(|s| s.trim_start_matches('.').to_lowercase())
+pub(crate) fn query_extensions(value: &str) -> impl Iterator<Item = String> {
+    value
+        .split(';')
+        .map(|s| s.trim_start_matches('.').to_lowercase())
 }
 
 #[derive(Clone)]
@@ -129,7 +133,75 @@ pub(crate) fn words(s: &str) -> Result<Vec<String>> {
     }
     Ok(words)
 }
-fn comparison(s: &str) -> (&str, &str) {
+
+pub(crate) fn clauses(query: &str, options: &Options) -> Result<Vec<Vec<(String, bool)>>> {
+    ensure!(query.len() <= 16384, "Query too long");
+    if options.regex {
+        return Ok(if query.is_empty() {
+            vec![]
+        } else {
+            vec![vec![(query.into(), false)]]
+        });
+    }
+    let tokens = words(query)?;
+    ensure!(tokens.len() <= 128, "Too many search terms");
+    let mut groups = Vec::new();
+    let mut group = Vec::new();
+    let mut negated = false;
+    for token in tokens {
+        if token == "|" || token.eq_ignore_ascii_case("or") {
+            ensure!(!group.is_empty() && !negated, "Missing OR operand");
+            groups.push(std::mem::take(&mut group));
+        } else if token.eq_ignore_ascii_case("not") {
+            negated = !negated;
+        } else if !token.eq_ignore_ascii_case("and") {
+            if let Some(value) = token.strip_prefix('!') {
+                group.push((value.to_owned(), !negated));
+            } else {
+                group.push((token, negated));
+            }
+            negated = false;
+        }
+    }
+    ensure!(
+        !negated && (groups.is_empty() || !group.is_empty()),
+        "Missing operand"
+    );
+    if !group.is_empty() {
+        groups.push(group);
+    }
+    Ok(groups)
+}
+
+pub(crate) fn text_pattern(value: &str, options: &Options) -> Result<Option<regex::Regex>> {
+    let pattern = if options.regex {
+        value.to_owned()
+    } else if value.contains(['*', '?']) {
+        format!(
+            "(?s)^{}$",
+            regex::escape(value)
+                .replace(r"\*", ".*")
+                .replace(r"\?", ".")
+        )
+    } else if options.word {
+        format!(r"\b{}\b", regex::escape(value))
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(
+        RegexBuilder::new(&pattern)
+            .case_insensitive(!options.case)
+            .size_limit(4 << 20)
+            .build()?,
+    ))
+}
+
+pub(crate) fn wildcard_extension(value: &str) -> Option<&str> {
+    value
+        .strip_prefix("*.")
+        .filter(|ext| !ext.is_empty() && !ext.contains(['*', '?', '.']))
+}
+pub(crate) fn comparison(s: &str) -> (&str, &str) {
     for op in [">=", "<=", ">", "<", "="] {
         if let Some(v) = s.strip_prefix(op) {
             return (op, v);
@@ -137,7 +209,7 @@ fn comparison(s: &str) -> (&str, &str) {
     }
     ("=", s)
 }
-fn size(s: &str) -> Result<i64> {
+pub(crate) fn size(s: &str) -> Result<i64> {
     let split = s
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(s.len());
@@ -168,6 +240,30 @@ fn day(s: &str) -> Result<(i64, i64)> {
             .context("Invalid local date")
     };
     Ok((start(d)?, start(d.succ_opt().context("Date overflow")?)?))
+}
+
+pub(crate) fn date_bounds(value: &str) -> Result<(Option<i64>, Option<i64>)> {
+    let (op, value) = comparison(value);
+    let (start, end) = day(value)?;
+    Ok(match op {
+        "=" => (Some(start), Some(end)),
+        ">" => (Some(end), None),
+        ">=" => (Some(start), None),
+        "<=" => (None, Some(end)),
+        _ => (None, Some(start)),
+    })
+}
+
+pub(crate) fn attribute_enabled(value: &str) -> Result<bool> {
+    match value {
+        "1" | "yes" | "true" | "" => Ok(true),
+        "0" | "no" | "false" => Ok(false),
+        _ => bail!("Invalid attribute filter"),
+    }
+}
+
+pub(crate) fn drive_prefix(value: &str) -> String {
+    format!("{}:", value.trim_end_matches(['\\', ':']).to_lowercase())
 }
 struct Compiler<'a> {
     db: &'a Connection,
@@ -215,10 +311,7 @@ impl Compiler<'_> {
             "path" => return self.text(v, true),
             "drive" => {
                 self.path = true;
-                let a = self.arg(format!(
-                    "{}:",
-                    v.trim_end_matches(['\\', ':']).to_lowercase()
-                ));
+                let a = self.arg(drive_prefix(v));
                 return Ok(format!("lower(substr(t.path,1,2))={a}"));
             }
             "size" => {
@@ -228,22 +321,18 @@ impl Compiler<'_> {
             }
             "dm" | "dc" => {
                 let col = if key == "dm" { "f.mtime" } else { "f.ctime" };
-                let (op, val) = comparison(v);
-                let (lo, hi) = day(val)?;
-                let a = self.arg(if op == ">" || op == "<=" { hi } else { lo });
-                return Ok(match op {
-                    "=" => format!("({col}>={a} AND {col}<{})", self.arg(hi)),
-                    ">" | ">=" => format!("{col}>={a}"),
-                    _ => format!("{col}<{a}"),
+                return Ok(match date_bounds(v)? {
+                    (Some(lo), Some(hi)) => {
+                        format!("({col}>={} AND {col}<{})", self.arg(lo), self.arg(hi))
+                    }
+                    (Some(lo), None) => format!("{col}>={}", self.arg(lo)),
+                    (None, Some(hi)) => format!("{col}<{}", self.arg(hi)),
+                    (None, None) => unreachable!(),
                 });
             }
             "hidden" | "system" => {
                 let bit = if key == "hidden" { 2 } else { 4 };
-                let op = match v {
-                    "1" | "yes" | "true" | "" => "!=",
-                    "0" | "no" | "false" => "=",
-                    _ => bail!("Invalid attribute filter"),
-                };
+                let op = if attribute_enabled(v)? { "!=" } else { "=" };
                 return Ok(format!("(f.attr & {bit}){op}0"));
             }
             _ => {}
@@ -257,22 +346,7 @@ impl Compiler<'_> {
         } else {
             "f.name"
         };
-        let wild = v.contains(['*', '?']);
-        if self.opt.regex || wild || self.opt.word {
-            let pat = if self.opt.regex {
-                v.to_owned()
-            } else if wild {
-                format!(
-                    "(?s)^{}$",
-                    regex::escape(v).replace(r"\*", ".*").replace(r"\?", ".")
-                )
-            } else {
-                format!(r"\b{}\b", regex::escape(v))
-            };
-            let re = RegexBuilder::new(&pat)
-                .case_insensitive(!self.opt.case)
-                .size_limit(4 << 20)
-                .build()?;
+        if let Some(re) = text_pattern(v, self.opt)? {
             self.functions += 1;
             let fun = format!("test_{}", self.functions);
             self.db.create_scalar_function(
@@ -284,9 +358,7 @@ impl Compiler<'_> {
             // A plain extension wildcard can use the extension B-tree before regex verification.
             if !path
                 && !self.opt.regex
-                && let Some(ext) = v.strip_prefix("*.")
-                && !ext.contains(['*', '?', '.'])
-                && !ext.is_empty()
+                && let Some(ext) = wildcard_extension(v)
             {
                 let a = self.arg(ext.to_lowercase());
                 return Ok(format!("(f.ext={a} AND {fun}({field}))"));
@@ -294,7 +366,11 @@ impl Compiler<'_> {
             return Ok(format!("{fun}({field})"));
         }
         let folded = v.to_lowercase();
-        let indexed = !path && self.tri && folded.chars().count() >= 3 && !folded.contains('\0');
+        let indexed = !path
+            && self.tri
+            && (!self.opt.case || v.is_ascii())
+            && folded.chars().count() >= 3
+            && !folded.contains('\0');
         let mut terms = Vec::new();
         if indexed {
             let chars: Vec<_> = folded.chars().collect();
@@ -407,55 +483,29 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
         path: false,
         functions: 0,
     };
-    let mut groups = vec![];
-    let mut group = vec![];
-    let mut neg = false;
-    let tokens = if opt.regex && !query.is_empty() {
-        vec![query.into()]
-    } else {
-        words(query)?
-    };
-    ensure!(tokens.len() <= 128, "Too many search terms");
-    for w in tokens {
-        if !opt.regex && (w == "|" || w.eq_ignore_ascii_case("or")) {
-            ensure!(!group.is_empty() && !neg, "Missing OR operand");
-            groups.push(group.join(" AND "));
-            group.clear();
-            continue;
+    let mut groups = Vec::new();
+    for terms in clauses(query, opt)? {
+        let mut group = Vec::new();
+        for (value, invert) in terms {
+            let term = if opt.regex {
+                c.text(&value, opt.path)?
+            } else {
+                c.term(&value)?
+            };
+            group.push(format!("{}({term})", if invert { "NOT " } else { "" }));
         }
-        if !opt.regex && w.eq_ignore_ascii_case("and") {
-            continue;
-        }
-        if !opt.regex && w.eq_ignore_ascii_case("not") {
-            neg = !neg;
-            continue;
-        }
-        let (s, invert) = if !opt.regex {
-            w.strip_prefix('!').map_or((w.as_str(), neg), |s| (s, !neg))
-        } else {
-            (w.as_str(), false)
-        };
-        neg = false;
-        let term = if opt.regex {
-            c.text(s, opt.path)?
-        } else {
-            c.term(s)?
-        };
-        group.push(format!("{}({term})", if invert { "NOT " } else { "" }));
-    }
-    ensure!(
-        !neg && (groups.is_empty() || !group.is_empty()),
-        "Missing operand"
-    );
-    if !group.is_empty() {
-        groups.push(group.join(" AND "))
+        groups.push(group.join(" AND "));
     }
     let mut cond = if groups.is_empty() {
         "1".into()
     } else {
         groups.join(" OR ")
     };
-    let FileTypes { files, folders, mut extensions } = FileTypes::from_filters(&opt.files)?;
+    let FileTypes {
+        files,
+        folders,
+        mut extensions,
+    } = FileTypes::from_filters(&opt.files)?;
     let body = match &opt.content {
         Some(ContentSearch::SelectedTypes(text)) => {
             if files {
@@ -664,20 +714,53 @@ pub struct Hit {
     pub native: OsString,
 }
 pub fn hit(db: &Connection, id: i64) -> Result<Hit> {
-    let path = index::path(db, id)?;
-    let native = path.as_os_str().to_owned();
-    let mut st = db.prepare_cached("SELECT name,attr,size,mtime FROM files WHERE id=?")?;
-    Ok(st.query_row([id], |r| {
-        Ok(Hit {
-            id,
-            name: r.get(0)?,
-            path,
-            directory: r.get::<_, u32>(1)? & 16 != 0,
-            size: r.get(2)?,
-            modified: r.get(3)?,
-            native,
+    hit_with_parent(db, id, |parent| index::path(db, parent))
+}
+
+pub(crate) fn page_hit(
+    db: &Connection,
+    id: i64,
+    parents: &mut HashMap<i64, PathBuf>,
+) -> Result<Hit> {
+    hit_with_parent(db, id, |parent| {
+        Ok(match parents.entry(parent) {
+            Entry::Occupied(path) => path.get().clone(),
+            Entry::Vacant(path) => path.insert(index::path(db, parent)?).clone(),
         })
-    })?)
+    })
+}
+
+fn hit_with_parent(
+    db: &Connection,
+    id: i64,
+    parent_path: impl FnOnce(i64) -> Result<PathBuf>,
+) -> Result<Hit> {
+    let mut st = db.prepare_cached(
+        "SELECT f.name,f.attr,f.size,f.mtime,n.parent,n.raw
+         FROM files f JOIN lookup_names n ON n.id=f.id WHERE f.id=?",
+    )?;
+    let mut rows = st.query([id])?;
+    let r = rows.next()?.context("File no longer in the index")?;
+    let parent: i64 = r.get(4)?;
+    let name = index::unpack(r.get_ref(5)?.as_blob()?)?;
+    let path = if parent == 0 {
+        name.into()
+    } else {
+        index::validate_component(&name)?;
+        let mut path = parent_path(parent)?;
+        path.push(name);
+        path
+    };
+    let native = path.as_os_str().to_owned();
+    Ok(Hit {
+        id,
+        name: r.get(0)?,
+        path,
+        directory: r.get::<_, u32>(1)? & 16 != 0,
+        size: r.get(2)?,
+        modified: r.get(3)?,
+        native,
+    })
 }
 
 impl Hit {
@@ -781,10 +864,7 @@ mod tests {
             results(r"\\?\C:\work\équipe\", "ext:txt", "path"),
             [direct, nested]
         );
-        assert_eq!(
-            results(r"C:\Work\Équipe", "", "id"),
-            [sub, direct, nested]
-        );
+        assert_eq!(results(r"C:\Work\Équipe", "", "id"), [sub, direct, nested]);
         assert!(results(r"C:\Work\Unindexed", "ext:txt", "id").is_empty());
         assert_eq!(results(r"C:\Other", "", "id"), [independent, other]);
         assert_eq!(results(r"C:\Other\Indexed", "", "id"), [other]);

@@ -3,7 +3,7 @@ use crate::{
     config::{self, Config, SavedFilter, SearchPreset, TRAY_RELEASE_SECONDS},
     index, mcp,
     search::{self, ContentSearch, FileFilter, Hit, Options},
-    search_cache::{Cache, Names, View},
+    search_cache::{Cache, Names, Query, View},
     shell, tray,
 };
 use anyhow::{Context, Result, ensure};
@@ -315,7 +315,7 @@ struct State {
     config: RefCell<Config>,
     search_folder: RefCell<Option<PathBuf>>,
     cache: RefCell<Option<Arc<Cache>>>,
-    result_view: RefCell<Option<(PathBuf, View)>>,
+    result_view: RefCell<Option<ResultView>>,
     generation: Cell<u64>,
     cancel: RefCell<Arc<AtomicBool>>,
     debounce: slint::Timer,
@@ -458,13 +458,18 @@ fn error(res: Result<()>) {
 }
 fn id_at(file: &File, i: usize) -> Result<i64> {
     let mut bytes = [0; 8];
+    read_result_bytes(file, i, &mut bytes)?;
+    Ok(i64::from_le_bytes(bytes))
+}
+
+fn read_result_bytes(file: &File, start: usize, bytes: &mut [u8]) -> Result<()> {
     let mut pos = 0;
-    while pos < 8 {
-        let n = file.seek_read(&mut bytes[pos..], (i as u64) * 8 + pos as u64)?;
+    while pos < bytes.len() {
+        let n = file.seek_read(&mut bytes[pos..], (start as u64) * 8 + pos as u64)?;
         ensure!(n > 0, "Incomplete result page");
         pos += n;
     }
-    Ok(i64::from_le_bytes(bytes))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -516,6 +521,10 @@ fn reading_result_pages_does_not_move_the_writer() {
     for row in 0..PAGE * 8 {
         assert_eq!(id_at(&reader, row).unwrap(), row as i64);
     }
+    let mut bytes = [0; PAGE * 8];
+    read_result_bytes(&reader, PAGE + 3, &mut bytes).unwrap();
+    let ids: Vec<_> = bytes.as_chunks::<8>().0.iter().map(|&id| i64::from_le_bytes(id)).collect();
+    assert_eq!(ids, (PAGE as i64 + 3..2 * PAGE as i64 + 3).collect::<Vec<_>>());
 }
 struct Icons {
     map: HashMap<(String, bool), Option<Arc<Vec<u8>>>>,
@@ -528,9 +537,14 @@ fn load_page(
     n: usize,
     icons: &mut Icons,
 ) -> Result<Vec<Data>> {
-    let mut data = Vec::new();
-    for i in start..(start + PAGE).min(n) {
-        let hit = search::hit(db, id_at(file, i)?)?;
+    let count = n.saturating_sub(start).min(PAGE);
+    let mut data = Vec::with_capacity(count);
+    let mut bytes = [0; PAGE * 8];
+    let bytes = &mut bytes[..count * 8];
+    read_result_bytes(file, start, bytes)?;
+    let mut parents = HashMap::new();
+    for &encoded in bytes.as_chunks::<8>().0 {
+        let hit = search::page_hit(db, i64::from_le_bytes(encoded), &mut parents)?;
         let key = (
             hit.path
                 .extension()
@@ -636,7 +650,14 @@ fn task(
 struct Refresh {
     sender: Sender<Req>,
     cached: Vec<(usize, Vec<Hit>)>,
-    previous: Option<(PathBuf, View)>,
+    previous: Option<ResultView>,
+}
+
+#[derive(Clone)]
+struct ResultView {
+    path: PathBuf,
+    view: View,
+    date_anchor: Option<chrono::NaiveDate>,
 }
 
 enum ResultUpdate {
@@ -875,16 +896,20 @@ fn search_ids(
     options: &Options,
     cancel: &Arc<AtomicBool>,
     cache: Option<&Arc<Cache>>,
+    parsed: Option<&Query>,
     mut emit: impl FnMut(i64) -> Result<()>,
-) -> Result<(u64, Option<View>)> {
-    let parsed = Names::query(query, options);
-    let eligible = cache.zip(parsed.as_ref());
+) -> Result<(u64, Option<ResultView>)> {
+    let eligible = cache.zip(parsed);
     let mut ready = None;
     if let Some((cache, parsed)) = eligible {
         let publication = cache.publication();
         if let Some(view) = cache.begin(db)? {
             if view.stream(parsed, options, cancel, PAGE, None, &mut emit)? {
-                return Ok((0, Some(view)));
+                return Ok((0, Some(ResultView {
+                    path: cache.path.clone(),
+                    view,
+                    date_anchor: parsed.date_anchor,
+                })));
             }
         } else {
             let cache = cache.clone();
@@ -912,7 +937,11 @@ fn search_ids(
             if let Some(view) = cache.begin(db)?
                 && view.stream(parsed, options, cancel, PAGE, None, &mut emit)?
             {
-                return Ok((0, Some(view)));
+                return Ok((0, Some(ResultView {
+                    path: cache.path.clone(),
+                    view,
+                    date_anchor: parsed.date_anchor,
+                })));
             }
             let plan = search::plan(db, query, options, None)?;
             let (_, _, _, skipped) = search::stream(db, &plan, cancel.clone(), emit)?;
@@ -937,18 +966,25 @@ fn worker(
     let path = index::active(&c)?;
     let db = index::reader_at(&c, &path)?;
     let cache = cache.filter(|cache| cache.path == path);
+    let parsed = cache.as_ref().and_then(|_| Names::query(&q, &opt));
     if let ResultUpdate::Refresh(refresh) = &update
-        && let Some((previous_path, previous)) = &refresh.previous
-        && previous_path == &path
+        && let Some(previous) = &refresh.previous
+        && previous.path == path
         && let Some(cache) = &cache
-        && let Some(parsed) = Names::query(&q, &opt)
+        && let Some(parsed) = parsed.as_ref()
+        && previous.date_anchor == parsed.date_anchor
     {
         if let Some(view) = cache.begin(&db)?
-            && !view.affects_results(previous, &db, &parsed, &opt)?
+            && !view.affects_results(&previous.view, &db, parsed, &opt)?
         {
+            let current = ResultView {
+                path,
+                view,
+                date_anchor: parsed.date_anchor,
+            };
             post(generation, move |s, _| {
                 if !cancel.load(Ordering::Relaxed) {
-                    s.result_view.replace(Some((path, view)));
+                    s.result_view.replace(Some(current));
                     s.refreshing.take();
                     if s.refresh_again.replace(false) {
                         schedule_refresh(s);
@@ -975,7 +1011,7 @@ fn worker(
         ResultUpdate::Filter(sender) => (None, Some(sender)),
         ResultUpdate::Refresh(refresh) => (Some(refresh), None),
     };
-    let (skipped, view) = search_ids(&db, &q, &opt, &cancel, cache.as_ref(), |id| {
+    let emit = |id: i64| {
         id.hash(&mut hasher);
         out.write_all(&id.to_le_bytes())?;
         n += 1;
@@ -1007,7 +1043,9 @@ fn worker(
             last = Instant::now();
         }
         Ok(())
-    })?;
+    };
+    let (skipped, view) =
+        search_ids(&db, &q, &opt, &cancel, cache.as_ref(), parsed.as_ref(), emit)?;
     drop(cache);
     out.flush()?;
     drop(out);
@@ -1074,7 +1112,7 @@ fn worker(
             s.rows.size(n);
         }
         s.rows.fingerprint.set(Some(fingerprint));
-        s.result_view.replace(view.map(|view| (path, view)));
+        s.result_view.replace(view);
         s.searching.set(false);
         if s.refresh_again.replace(false) {
             schedule_refresh(s);
@@ -1350,7 +1388,7 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
         }
         .into(),
     );
-    let delay = if cache.is_some() && Names::query(&q, &opt).is_some() { 18 } else { 35 };
+    let delay = if cache.is_some() && opt.content.is_none() && opt.folder.is_none() { 18 } else { 35 };
     let pending = RefCell::new(Some((c, q, opt, cancel, rx, update, cache)));
     let spawn = move || {
         if let Some((c, q, opt, cancel, rx, update, cache)) = pending.take() {

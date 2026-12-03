@@ -41,7 +41,8 @@ pub fn active(c: &Config) -> Result<PathBuf> {
 }
 fn tune(db: &Connection, c: &Config) -> Result<()> {
     db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch(&format!("PRAGMA temp_store=FILE; PRAGMA cache_size=-{}; PRAGMA mmap_size={MMAP_BYTES}; PRAGMA trusted_schema=OFF; PRAGMA threads={}; PRAGMA wal_autocheckpoint={};",c.cache()*1024,c.threads.clamp(1,8),c.checkpoint_pages.clamp(32,16384)))?;
+    let mmap = if c.mode == "low" { MMAP_BYTES } else { MMAP_BYTES * 2 };
+    db.execute_batch(&format!("PRAGMA temp_store=FILE; PRAGMA cache_size=-{}; PRAGMA mmap_size={mmap}; PRAGMA trusted_schema=OFF; PRAGMA threads={}; PRAGMA wal_autocheckpoint={};",c.cache()*1024,c.threads.clamp(1,8),c.checkpoint_pages.clamp(32,16384)))?;
     Ok(())
 }
 
@@ -72,6 +73,23 @@ pub fn reader_at(c: &Config, path: &Path) -> Result<Connection> {
     }
     Ok(db)
 }
+
+#[cfg(test)]
+#[test]
+fn reader_mapping_respects_memory_modes() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("index.db");
+    let db = Connection::open(&path).unwrap();
+    schema(&db).unwrap();
+    drop(db);
+    for (mode, expected) in [("low", MMAP_BYTES), ("balanced", 2 * MMAP_BYTES)] {
+        let config = Config { mode: mode.into(), ..Default::default() };
+        let reader = reader_at(&config, &path).unwrap();
+        let mapped: usize = reader.pragma_query_value(None, "mmap_size", |r| r.get(0)).unwrap();
+        assert_eq!(mapped, expected);
+    }
+}
+
 pub fn writer(c: &Config) -> Result<Connection> {
     let db = Connection::open_with_flags(active(c)?, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     tune(&db, c)?;
@@ -89,7 +107,7 @@ pub(crate) const SEARCH_CHANGE_WINDOW: i64 = 100_000;
 
 pub(crate) fn enable_search_changes(db: &Connection) -> Result<()> {
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='search_change_update')",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='search_change_created')",
         [],
         |row| row.get::<_, bool>(0),
     )? {
@@ -118,6 +136,14 @@ pub(crate) fn enable_search_changes(db: &Connection) -> Result<()> {
                  (old.parent IS NOT new.parent OR old.raw IS NOT new.raw OR
                   old.display IS NOT new.display OR (old.attr&16)!=(new.attr&16))));
          END;
+         CREATE TRIGGER IF NOT EXISTS search_change_created
+         AFTER UPDATE OF created_delta ON files
+         WHEN old.ctime IS NOT new.ctime
+              AND old.mtime IS new.mtime
+         BEGIN
+             INSERT OR REPLACE INTO search_changes(id,subtree) VALUES(new.id,
+                 coalesce((SELECT subtree FROM search_changes WHERE id=new.id),0));
+         END;
          RELEASE search_tracking;",
     )?;
     Ok(())
@@ -125,7 +151,7 @@ pub(crate) fn enable_search_changes(db: &Connection) -> Result<()> {
 
 pub(crate) fn search_revision(db: &Connection) -> Result<Option<i64>> {
     if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='search_changes')",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='search_change_created')",
         [],
         |row| row.get::<_, bool>(0),
     )? {
@@ -464,11 +490,7 @@ pub fn path(db: &Connection, id: i64) -> Result<PathBuf> {
         let (parent, b): (i64, Vec<u8>) = st.query_row([cur], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let name = unpack(&b)?;
         if parent != 0 {
-            ensure!(
-                Path::new(&name).components().count() == 1
-                    && Path::new(&name).file_name() == Some(&name),
-                "Invalid file component"
-            );
+            validate_component(&name)?;
         }
         parts.push(name);
         cur = parent;
@@ -478,6 +500,15 @@ pub fn path(db: &Connection, id: i64) -> Result<PathBuf> {
         p.push(part)
     }
     Ok(p)
+}
+
+pub(crate) fn validate_component(name: &OsStr) -> Result<()> {
+    let part = Path::new(name);
+    ensure!(
+        part.components().count() == 1 && part.file_name() == Some(name),
+        "Invalid file component"
+    );
+    Ok(())
 }
 pub fn find(db: &Connection, c: &Config, p: &Path) -> Result<Option<i64>> {
     let Some(root) = c
@@ -829,6 +860,9 @@ pub fn compact(c: &Config) -> Result<(PathBuf, u64, u64)> {
             [destination.to_str().context("Invalid index path")?],
         )?;
         let compacted = Connection::open_with_flags(&destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        if compacted.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))? == VERSION {
+            enable_search_changes(&compacted)?;
+        }
         compacted.execute_batch("PRAGMA journal_mode=WAL")?;
         drop(compacted);
         let size = fs::metadata(&destination)?.len();
@@ -864,7 +898,7 @@ fn generation_file(name: &str) -> Option<(&str, &str)> {
     (pid.parse::<u32>().is_ok()
         && timestamp.parse::<u128>().is_ok()
         && (matches!(suffix, "" | "-wal" | "-shm" | "-journal" | ".search-lock")
-            || [".search-", ".search-v2-"].iter().any(|prefix|
+            || [".search-", ".search-v2-", ".search-v3-"].iter().any(|prefix|
                 suffix.strip_prefix(prefix).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())))))
     .then_some((stem, suffix))
 }

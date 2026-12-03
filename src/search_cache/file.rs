@@ -1,4 +1,4 @@
-use super::{AlternateName, Directory, Entry, Extensions, Names};
+use super::{Directory, Entry, Extensions, Names, extension_bytes};
 use crate::{config, index};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
@@ -25,12 +25,12 @@ use windows_sys::Win32::{
 #[repr(C)]
 struct Header {
     magic: [u8; 8],
-    lengths: [u64; 8],
+    lengths: [u64; 9],
     attributes: u64,
 }
 
-const MAGIC: [u8; 8] = *b"RSLNAME2";
-const SUFFIX: &str = ".search-v2-";
+const MAGIC: [u8; 8] = *b"RSLNAME3";
+const SUFFIX: &str = ".search-v3-";
 
 pub(super) struct MappedFile {
     bytes: Mmap,
@@ -145,70 +145,94 @@ fn read(file: File) -> Result<Names> {
         name_bytes,
         directory_count,
         prefix_bytes,
-        alternates,
-        alternate_bytes,
+        original_name_bytes,
+        original_prefix_bytes,
+        folded_prefix_bytes,
         order_count,
-        extension_bytes,
+        extension_bytes_len,
     ] = header.lengths;
     let entries = section::<Entry>(&map, &mut offset, entry_count)?;
     let names = section::<u8>(&map, &mut offset, name_bytes)?;
     let directories = section::<Directory>(&map, &mut offset, directory_count)?;
     let prefixes = section::<u8>(&map, &mut offset, prefix_bytes)?;
-    let path_names = section::<AlternateName>(&map, &mut offset, alternates)?;
-    let path_bytes = section::<u8>(&map, &mut offset, alternate_bytes)?;
+    let original_names = section::<u8>(&map, &mut offset, original_name_bytes)?;
+    let original_prefixes = section::<u8>(&map, &mut offset, original_prefix_bytes)?;
+    let folded_prefixes = section::<u8>(&map, &mut offset, folded_prefix_bytes)?;
     let order = section::<u32>(&map, &mut offset, order_count)?;
-    let encoded = section::<u8>(&map, &mut offset, extension_bytes)?;
-    let mut remaining: &[u8] = &encoded;
-    let mut extensions = Extensions::default();
-    while !remaining.is_empty() {
-        let (length, rest) = remaining
+    let encoded = section::<u8>(&map, &mut offset, extension_bytes_len)?;
+    let mut ranges = Vec::new();
+    let mut pos = 0usize;
+    while pos < encoded.len() {
+        let (length, rest) = encoded[pos..]
             .split_first_chunk::<4>()
             .context("Truncated extension length")?;
-        let (name, rest) = rest
+        let (name, _) = rest
             .split_at_checked(u32::from_le_bytes(*length) as usize)
             .context("Truncated extension name")?;
-        let expected = extensions.names.len() + 1;
-        let id = extensions.intern(Some(std::str::from_utf8(name)?))?;
-        ensure!(id as usize == expected, "Invalid extension ID");
-        remaining = rest;
+        std::str::from_utf8(name)?;
+        let start = pos + 4;
+        pos = start + name.len();
+        ranges.push((u32::try_from(start)?, u32::try_from(pos)?));
     }
+    ensure!(
+        ranges.len() <= 32 * 1024 * 1024 / 64,
+        "Extension dictionary exceeds memory budget"
+    );
+    let bytes = |id| extension_bytes(&encoded, &ranges, id);
+    let mut extension_order: Vec<u32> = (1..=ranges.len() as u32).collect();
+    extension_order.sort_unstable_by(|&a, &b| bytes(a).cmp(bytes(b)));
+    ensure!(
+        extension_order
+            .windows(2)
+            .all(|pair| bytes(pair[0]) != bytes(pair[1])),
+        "Duplicate extension"
+    );
+    let extensions = Extensions::Mapped {
+        data: encoded,
+        ranges,
+        order: extension_order,
+    };
     ensure!(
         offset <= map.bytes.len() && !directories.is_empty() && order.len() == entries.len(),
         "Invalid search cache lengths"
     );
     let mut last_id = None;
     let mut last_end = 0;
-    let mut alternate = path_names.iter();
+    let mut last_original = 0;
     for entry in entries.iter() {
         ensure!(
             last_id.is_none_or(|last| entry.id > last)
                 && entry.end >= last_end
                 && entry.end as usize <= names.len()
+                && entry.original_end >= last_original
+                && entry.original_end as usize <= original_names.len()
                 && (entry.directory as usize) < directories.len()
-                && entry.extension() as usize <= extensions.names.len(),
+                && entry.extension() as usize <= extensions.len(),
             "Invalid search cache entry"
         );
         last_id = Some(entry.id);
         last_end = entry.end;
-        if entry.flag(super::ALT_NAME) {
-            ensure!(
-                alternate.next().is_some_and(|name| name.id == entry.id
-                    && name.start <= name.end
-                    && name.end as usize <= path_bytes.len()),
-                "Invalid alternate name"
-            );
-        }
+        last_original = entry.original_end;
     }
     let mut last_end = 0;
+    let mut last_original = 0;
+    let mut last_folded = 0;
     for dir in directories.iter() {
         ensure!(
-            dir.end >= last_end && dir.end as usize <= prefixes.len(),
+            dir.end >= last_end
+                && dir.end as usize <= prefixes.len()
+                && dir.original_end >= last_original
+                && dir.original_end as usize <= original_prefixes.len()
+                && dir.folded_end >= last_folded
+                && dir.folded_end as usize <= folded_prefixes.len(),
             "Invalid directory prefix"
         );
         last_end = dir.end;
+        last_original = dir.original_end;
+        last_folded = dir.folded_end;
     }
     ensure!(
-        alternate.next().is_none() && order.iter().all(|&i| (i as usize) < entries.len()),
+        order.iter().all(|&i| (i as usize) < entries.len()),
         "Invalid search cache order"
     );
     Ok(Names {
@@ -216,8 +240,9 @@ fn read(file: File) -> Result<Names> {
         names,
         directories,
         prefixes,
-        path_names,
-        path_bytes,
+        original_names,
+        original_prefixes,
+        folded_prefixes,
         extensions,
         stored_attributes: header.attributes == 1,
         path_order: OnceLock::from(order),
@@ -243,7 +268,8 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
     // keep the same file layout and use ordinary uncompressed writes.
     enable_compression(temp.as_file());
     let mut extensions = Vec::new();
-    for ext in &names.extensions.names {
+    for id in 1..=u32::try_from(names.extensions.len())? {
+        let ext = names.extensions.name(id).context("Invalid extension")?;
         extensions.extend_from_slice(&u32::try_from(ext.len())?.to_le_bytes());
         extensions.extend_from_slice(ext.as_bytes());
     }
@@ -256,8 +282,9 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
                 names.names.len(),
                 names.directories.len(),
                 names.prefixes.len(),
-                names.path_names.len(),
-                names.path_bytes.len(),
+                names.original_names.len(),
+                names.original_prefixes.len(),
+                names.folded_prefixes.len(),
                 order.len(),
                 extensions.len(),
             ]
@@ -270,8 +297,9 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
             &names.names,
             bytemuck::cast_slice::<_, u8>(&names.directories),
             &names.prefixes,
-            bytemuck::cast_slice::<_, u8>(&names.path_names),
-            &names.path_bytes,
+            &names.original_names,
+            &names.original_prefixes,
+            &names.folded_prefixes,
             bytemuck::cast_slice::<_, u8>(&order[..]),
             &extensions,
         ];
@@ -295,8 +323,10 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
             let _ = fs::remove_file(file);
         }
     }
-    for (_, file) in files(db, ".search-") {
-        let _ = fs::remove_file(file);
+    for prefix in [".search-", ".search-v2-"] {
+        for (_, file) in files(db, prefix) {
+            let _ = fs::remove_file(file);
+        }
     }
     Ok(())
 }

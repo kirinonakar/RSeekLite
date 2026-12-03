@@ -137,6 +137,7 @@ impl View {
             return Ok(true);
         };
         let filter = Predicate::new(query, options);
+        let mut path = MatchScratch::default();
         Ok(ids.into_iter().any(|id| {
             [old.find(id), self.find(id)]
                 .into_iter()
@@ -152,7 +153,7 @@ impl View {
                                 types.extensions.iter().any(|selected| selected == ext)
                             })
                     };
-                    allowed && filter.matches(names, i)
+                    allowed && filter.matches(names, i, &mut path)
                 })
         }))
     }
@@ -188,12 +189,13 @@ impl View {
         } else {
             Vec::new()
         };
-        if query.words.is_empty()
+        if query.narrow.is_none()
             && options.sort == "path"
             && let Some(order) = self.base.path_order.get()
         {
             let types = SelectedTypes::new(&query.types, &self.base.extensions);
             let mut excluded = Vec::new();
+            let mut path = MatchScratch::default();
             if !shadowed.is_empty() {
                 excluded.resize(self.base.entries.len(), false);
                 for &i in shadowed {
@@ -210,7 +212,7 @@ impl View {
                 |i| {
                     excluded.get(i).copied() != Some(true)
                         && types.matches(&self.base.entries[i])
-                        && filter.matches(&self.base, i)
+                        && filter.matches(&self.base, i, &mut path)
                 },
                 send,
             )?;
@@ -322,48 +324,183 @@ impl View {
 struct Predicate<'a> {
     options: &'a Options,
     types: &'a FileTypes,
-    finders: Vec<Finder<'a>>,
+    groups: Vec<Vec<CompiledTerm<'a>>>,
+    narrow: Option<Finder<'a>>,
+}
+
+struct CompiledTerm<'a> {
+    term: &'a Term,
+    matcher: Option<Matcher<'a>>,
+}
+
+enum Matcher<'a> {
+    Literal(Finder<'a>),
+    Pattern(&'a regex::Regex),
 }
 
 impl<'a> Predicate<'a> {
     fn new(query: &'a Query, options: &'a Options) -> Self {
+        let groups = query
+            .groups
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|term| {
+                        let matcher = match &term.test {
+                            Test::Text(Pattern::Literal(text)) => {
+                                Some(Matcher::Literal(Finder::new(text.as_bytes())))
+                            }
+                            Test::Text(Pattern::Regex(regex)) => Some(Matcher::Pattern(regex)),
+                            _ => None,
+                        };
+                        CompiledTerm { term, matcher }
+                    })
+                    .collect()
+            })
+            .collect();
         Self {
             options,
             types: &query.types,
-            finders: query
-                .words
-                .iter()
-                .map(|term| Finder::new(term.as_bytes()))
-                .collect(),
+            groups,
+            narrow: query
+                .narrow
+                .as_ref()
+                .map(|text| Finder::new(text.as_bytes())),
         }
     }
 
-    fn matches(&self, names: &Names, i: usize) -> bool {
+    fn matches(&self, names: &Names, i: usize, scratch: &mut MatchScratch) -> bool {
         let entry = &names.entries[i];
         let folder = entry.attributes & 16 != 0;
         (!self.options.exclude_hidden || entry.attributes & 2 == 0)
-            && self
-                .finders
-                .iter()
-                .all(|finder| finder.find(names.name(i)).is_some())
             && (!self.options.exclude_dev
                 || (names.directories[entry.directory as usize].excluded == 0
                     && (!folder || !std::str::from_utf8(names.name(i)).is_ok_and(dev_path))))
+            && (self.groups.is_empty()
+                || self.groups.iter().any(|group| {
+                    group.iter().all(|condition| {
+                        self.test(condition, names, i, scratch) == Some(!condition.term.invert)
+                    })
+                }))
+    }
+
+    fn test(
+        &self,
+        condition: &CompiledTerm<'_>,
+        names: &Names,
+        i: usize,
+        scratch: &mut MatchScratch,
+    ) -> Option<bool> {
+        let term = condition.term;
+        let entry = &names.entries[i];
+        if term
+            .directory
+            .is_some_and(|directory| directory != (entry.attributes & 16 != 0))
+        {
+            return Some(false);
+        }
+        let extension = match &term.extensions {
+            Some(extensions) => names
+                .extensions
+                .name(entry.extension())
+                .map(|ext| extensions.iter().any(|wanted| wanted == ext)),
+            None => Some(true),
+        };
+        if extension == Some(false) {
+            return Some(false);
+        }
+        let value = match (&term.test, &condition.matcher) {
+            (Test::Any, _) => Some(true),
+            (Test::Text(_), Some(matcher)) => {
+                Some(self.text(matcher, term.path, names, i, scratch))
+            }
+            (Test::Size(op, size), _) => {
+                entry.flag(HAS_SIZE).then(|| op.matches(entry.size, *size))
+            }
+            (
+                Test::Date {
+                    created,
+                    start,
+                    end,
+                    ..
+                },
+                _,
+            ) => {
+                let (flag, stamp) = if *created {
+                    (HAS_CREATED, entry.created)
+                } else {
+                    (HAS_DATE, entry.modified)
+                };
+                entry
+                    .flag(flag)
+                    .then(|| start.is_none_or(|lo| stamp >= lo) && end.is_none_or(|hi| stamp < hi))
+            }
+            (Test::Attribute(bit, enabled), _) => Some((entry.attributes & bit != 0) == *enabled),
+            (Test::Drive(drive), _) => {
+                let prefix = if entry.directory == 0 {
+                    names.original_name(i)
+                } else {
+                    names.prefix(entry.directory)
+                };
+                Some(matches_drive(prefix, drive))
+            }
+            (Test::Text(_), None) => unreachable!(),
+        };
+        if value == Some(false) {
+            value
+        } else {
+            extension.and(value)
+        }
+    }
+
+    fn text(
+        &self,
+        matcher: &Matcher<'_>,
+        path: bool,
+        names: &Names,
+        i: usize,
+        scratch: &mut MatchScratch,
+    ) -> bool {
+        let directory = names.entries[i].directory;
+        match matcher {
+            Matcher::Literal(finder) => {
+                let (name, prefix) = if self.options.case {
+                    (
+                        names.original_name(i),
+                        path.then(|| names.original_prefix(directory)),
+                    )
+                } else {
+                    (names.name(i), path.then(|| names.folded_prefix(directory)))
+                };
+                finder.find(name).is_some()
+                    || prefix.is_some_and(|prefix| {
+                        finder.find(prefix).is_some()
+                            || matches_boundary(finder, prefix, name, &mut scratch.boundary)
+                    })
+            }
+            Matcher::Pattern(regex) => {
+                let name = names.original_name(i);
+                let value = if path {
+                    scratch.full_path(names.original_prefix(directory), name)
+                } else {
+                    name
+                };
+                std::str::from_utf8(value).is_ok_and(|value| regex.is_match(value))
+            }
+        }
     }
 
     fn collect(&self, names: &Names, shadowed: &[usize], cancel: &AtomicBool) -> Result<Vec<u32>> {
         let types = SelectedTypes::new(self.types, &names.extensions);
         let mut found = Vec::new();
+        let mut path = MatchScratch::default();
         if types.empty() {
             return Ok(found);
         }
         let mut start = 0;
         if names.entries.len() >= 4096
-            && let Some(finder) = self
-                .finders
-                .iter()
-                .max_by_key(|finder| finder.needle().len())
-            && finder.needle().len() >= 3
+            && let Some(finder) = &self.narrow
         {
             // Scan contiguous name bytes for selective terms. Verify the hit fits
             // inside one filename, then skip to the next filename.
@@ -383,7 +520,7 @@ impl<'a> Predicate<'a> {
                 if hit + finder.needle().len() <= offset
                     && shadowed.binary_search(&i).is_err()
                     && types.matches(&names.entries[i])
-                    && self.matches(names, i)
+                    && self.matches(names, i, &mut path)
                 {
                     found.push(i as u32);
                 }
@@ -399,7 +536,7 @@ impl<'a> Predicate<'a> {
             }
             if shadowed.next_if_eq(&i).is_none()
                 && types.matches(&names.entries[i])
-                && self.matches(names, i)
+                && self.matches(names, i, &mut path)
             {
                 found.push(i as u32);
             }
@@ -408,9 +545,247 @@ impl<'a> Predicate<'a> {
     }
 }
 
+#[derive(Default)]
+struct MatchScratch {
+    path: Vec<u8>,
+    prefix: Option<(*const u8, usize)>,
+    boundary: Vec<u8>,
+}
+
+impl MatchScratch {
+    fn full_path(&mut self, prefix: &[u8], name: &[u8]) -> &[u8] {
+        let key = (prefix.as_ptr(), prefix.len());
+        if self.prefix == Some(key) {
+            self.path.truncate(prefix.len());
+        } else {
+            self.path.clear();
+            self.path.extend_from_slice(prefix);
+            self.prefix = Some(key);
+        }
+        self.path.extend_from_slice(name);
+        &self.path
+    }
+}
+
+fn matches_boundary(finder: &Finder<'_>, prefix: &[u8], name: &[u8], path: &mut Vec<u8>) -> bool {
+    let needle = finder.needle();
+    if !needle.contains(&b'\\') || prefix.is_empty() {
+        return false;
+    }
+    // The prefix ends in a backslash. Only the bytes next to that join can
+    // match across it, after both complete segments have been checked.
+    let overlap = needle.len() - 1;
+    path.clear();
+    path.extend_from_slice(&prefix[prefix.len().saturating_sub(overlap)..]);
+    path.extend_from_slice(&name[..name.len().min(overlap)]);
+    finder.find(path).is_some()
+}
+
+fn matches_drive(prefix: &[u8], drive: &str) -> bool {
+    if drive.len() == 2 && drive.is_ascii() {
+        return prefix
+            .get(..2)
+            .is_some_and(|p| p.eq_ignore_ascii_case(drive.as_bytes()));
+    }
+    std::str::from_utf8(prefix).is_ok_and(|path| {
+        let end = path.char_indices().nth(2).map_or(path.len(), |(i, _)| i);
+        path[..end].eq_ignore_ascii_case(drive)
+    })
+}
+
 pub(crate) struct Query {
-    words: Vec<String>,
+    groups: Vec<Vec<Term>>,
+    narrow: Option<String>,
     types: FileTypes,
+    pub date_anchor: Option<chrono::NaiveDate>,
+}
+
+struct Term {
+    invert: bool,
+    directory: Option<bool>,
+    extensions: Option<Vec<String>>,
+    path: bool,
+    test: Test,
+}
+
+enum Test {
+    Any,
+    Text(Pattern),
+    Size(Comparison, i64),
+    Date {
+        created: bool,
+        start: Option<i64>,
+        end: Option<i64>,
+        relative: bool,
+    },
+    Attribute(u32, bool),
+    Drive(String),
+}
+
+enum Pattern {
+    Literal(String),
+    Regex(regex::Regex),
+}
+
+fn regex_prefilter(regex: &regex::Regex, case: bool) -> Option<String> {
+    use regex_syntax::hir::literal::{ExtractKind, Extractor};
+    let hir = regex_syntax::ParserBuilder::new()
+        .case_insensitive(!case)
+        .build()
+        .parse(regex.as_str())
+        .ok()?;
+    [ExtractKind::Prefix, ExtractKind::Suffix]
+        .into_iter()
+        .filter_map(|kind| {
+            // Only a prefix or suffix shared by every regex alternative is
+            // mandatory. Non-ASCII case folding is left to the regex itself.
+            let prefix = kind.is_prefix();
+            let candidates = Extractor::new().kind(kind).limit_total(128).extract(&hir);
+            let (first, rest) = candidates.literals()?.split_first()?;
+            let first = first.as_bytes();
+            let mut len = first.len();
+            for literal in rest {
+                let other = literal.as_bytes();
+                let equal = |(a, b): &(&u8, &u8)| a.is_ascii() && a.eq_ignore_ascii_case(b);
+                len = if prefix {
+                    first.iter().zip(other).take(len).take_while(equal).count()
+                } else {
+                    first
+                        .iter()
+                        .rev()
+                        .zip(other.iter().rev())
+                        .take(len)
+                        .take_while(equal)
+                        .count()
+                };
+                if len < 3 {
+                    return None;
+                }
+            }
+            let literal = if prefix {
+                &first[..len]
+            } else {
+                &first[first.len() - len..]
+            };
+            (literal.len() >= 3 && literal.is_ascii()).then(|| {
+                literal
+                    .iter()
+                    .map(|byte| byte.to_ascii_lowercase() as char)
+                    .collect()
+            })
+        })
+        .max_by_key(String::len)
+}
+
+enum Comparison {
+    Equal,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+impl Comparison {
+    fn from_symbol(symbol: &str) -> Self {
+        match symbol {
+            "<" => Self::Less,
+            "<=" => Self::LessOrEqual,
+            ">" => Self::Greater,
+            ">=" => Self::GreaterOrEqual,
+            _ => Self::Equal,
+        }
+    }
+
+    fn matches(&self, value: i64, expected: i64) -> bool {
+        match self {
+            Self::Equal => value == expected,
+            Self::Less => value < expected,
+            Self::LessOrEqual => value <= expected,
+            Self::Greater => value > expected,
+            Self::GreaterOrEqual => value >= expected,
+        }
+    }
+}
+
+impl Term {
+    fn compile(token: &str, invert: bool, options: &Options) -> Result<Self> {
+        let mut term = Self {
+            invert,
+            directory: None,
+            extensions: None,
+            path: options.path,
+            test: Test::Any,
+        };
+        let mut value = token;
+        if !options.regex
+            && let Some((key, argument)) = token.split_once(':')
+        {
+            match key.to_ascii_lowercase().as_str() {
+                "ext" => {
+                    term.directory = Some(false);
+                    term.extensions = Some(search::query_extensions(argument).collect());
+                    return Ok(term);
+                }
+                "file" | "folder" => {
+                    term.directory = Some(key.eq_ignore_ascii_case("folder"));
+                    if argument.is_empty() {
+                        return Ok(term);
+                    }
+                    term.path = false;
+                    value = argument;
+                }
+                "path" => {
+                    term.path = true;
+                    value = argument;
+                }
+                "drive" => {
+                    term.test = Test::Drive(search::drive_prefix(argument));
+                    return Ok(term);
+                }
+                "size" => {
+                    let (symbol, value) = search::comparison(argument);
+                    term.test = Test::Size(Comparison::from_symbol(symbol), search::size(value)?);
+                    return Ok(term);
+                }
+                "dm" | "dc" => {
+                    let (start, end) = search::date_bounds(argument)?;
+                    term.test = Test::Date {
+                        created: key.eq_ignore_ascii_case("dc"),
+                        start,
+                        end,
+                        relative: matches!(search::comparison(argument).1, "today" | "yesterday"),
+                    };
+                    return Ok(term);
+                }
+                "hidden" | "system" => {
+                    let bit = if key.eq_ignore_ascii_case("hidden") {
+                        2
+                    } else {
+                        4
+                    };
+                    term.test = Test::Attribute(bit, search::attribute_enabled(argument)?);
+                    return Ok(term);
+                }
+                _ => {}
+            }
+        }
+        term.test = Test::Text(if let Some(regex) = search::text_pattern(value, options)? {
+            if !term.path
+                && !options.regex
+                && let Some(ext) = search::wildcard_extension(value)
+            {
+                term.extensions = Some(vec![ext.to_lowercase()]);
+            }
+            Pattern::Regex(regex)
+        } else {
+            Pattern::Literal(if options.case {
+                value.to_owned()
+            } else {
+                value.to_lowercase()
+            })
+        });
+        Ok(term)
+    }
 }
 
 struct SelectedTypes {
@@ -424,7 +799,7 @@ impl SelectedTypes {
         let mut extensions = Vec::new();
         if !types.files {
             for ext in &types.extensions {
-                if let Some(&id) = dictionary.ids.get(ext.as_str()) {
+                if let Some(id) = dictionary.id(ext) {
                     let id = id as usize;
                     if id >= extensions.len() {
                         extensions.resize(id + 1, false);
@@ -749,10 +1124,13 @@ struct Entry {
     id: i64,
     size: i64,
     modified: i64,
+    created: i64,
     end: u32,
+    original_end: u32,
     directory: u32,
     attributes: u32,
     flags: u32,
+    reserved: u32,
 }
 
 impl Entry {
@@ -772,57 +1150,103 @@ impl Entry {
 const ALT_NAME: u32 = 1;
 const HAS_SIZE: u32 = 2;
 const HAS_DATE: u32 = 4;
-const EXTENSION_SHIFT: u32 = 3;
+const HAS_CREATED: u32 = 8;
+const EXTENSION_SHIFT: u32 = 4;
 
-#[derive(Default)]
-struct Extensions {
-    ids: HashMap<Arc<str>, u32>,
-    names: Vec<Arc<str>>,
-    bytes: usize,
+enum Extensions {
+    Owned {
+        ids: HashMap<Arc<str>, u32>,
+        names: Vec<Arc<str>>,
+        bytes: usize,
+    },
+    Mapped {
+        data: Data<u8>,
+        ranges: Vec<(u32, u32)>,
+        order: Vec<u32>,
+    },
+}
+
+impl Default for Extensions {
+    fn default() -> Self {
+        Self::Owned {
+            ids: HashMap::new(),
+            names: Vec::new(),
+            bytes: 0,
+        }
+    }
 }
 
 impl Extensions {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned { names, .. } => names.len(),
+            Self::Mapped { ranges, .. } => ranges.len(),
+        }
+    }
+
     fn intern(&mut self, value: Option<&str>) -> Result<u32> {
         let Some(value) = value else { return Ok(0) };
-        if let Some(&id) = self.ids.get(value) {
+        let Self::Owned { ids, names, bytes } = self else {
+            unreachable!("Mapped extensions are immutable")
+        };
+        if let Some(&id) = ids.get(value) {
             return Ok(id);
         }
-        let id = u32::try_from(self.names.len() + 1)?;
+        let id = u32::try_from(names.len() + 1)?;
         ensure!(
             id <= u32::MAX >> EXTENSION_SHIFT,
             "Too many extensions in search cache"
         );
-        self.bytes += value.len() + 64;
+        *bytes += value.len() + 64;
         ensure!(
-            self.bytes <= 32 * 1024 * 1024,
+            *bytes <= 32 * 1024 * 1024,
             "Extension dictionary exceeds memory budget"
         );
         let value = Arc::<str>::from(value);
-        self.ids.insert(value.clone(), id);
-        self.names.push(value);
+        ids.insert(value.clone(), id);
+        names.push(value);
         Ok(id)
     }
 
-    fn name(&self, id: u32) -> Option<&str> {
-        self.names
-            .get(id.checked_sub(1)? as usize)
-            .map(AsRef::as_ref)
+    fn id(&self, ext: &str) -> Option<u32> {
+        match self {
+            Self::Owned { ids, .. } => ids.get(ext).copied(),
+            Self::Mapped {
+                data,
+                ranges,
+                order,
+            } => order
+                .binary_search_by(|id| extension_bytes(data, ranges, *id).cmp(ext.as_bytes()))
+                .ok()
+                .map(|i| order[i]),
+        }
     }
+
+    fn name(&self, id: u32) -> Option<&str> {
+        if id == 0 || id as usize > self.len() {
+            return None;
+        }
+        match self {
+            Self::Owned { names, .. } => Some(&names[id as usize - 1]),
+            Self::Mapped { data, ranges, .. } => {
+                std::str::from_utf8(extension_bytes(data, ranges, id)).ok()
+            }
+        }
+    }
+}
+
+fn extension_bytes<'a>(data: &'a [u8], ranges: &[(u32, u32)], id: u32) -> &'a [u8] {
+    let (start, end) = ranges[id as usize - 1];
+    &data[start as usize..end as usize]
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct Directory {
     end: u32,
+    original_end: u32,
+    folded_end: u32,
     excluded: u32,
-}
-
-#[derive(Clone, Copy, Pod, Zeroable)]
-#[repr(C)]
-struct AlternateName {
-    id: i64,
-    end: u32,
-    start: u32,
 }
 
 pub(crate) struct Names {
@@ -830,8 +1254,9 @@ pub(crate) struct Names {
     names: Data<u8>,
     directories: Data<Directory>,
     prefixes: Data<u8>,
-    path_names: Data<AlternateName>,
-    path_bytes: Data<u8>,
+    original_names: Data<u8>,
+    original_prefixes: Data<u8>,
+    folded_prefixes: Data<u8>,
     extensions: Extensions,
     stored_attributes: bool,
     path_order: OnceLock<Data<u32>>,
@@ -846,19 +1271,15 @@ impl Names {
         );
         let entry_bytes = count.saturating_mul(size_of::<Entry>() + size_of::<u32>());
         ensure!(entry_bytes < budget, "Search cache exceeds memory budget");
-        let mut directories = vec![Directory {
-            end: 0,
-            excluded: 0,
-        }];
-        let mut prefixes = Vec::new();
+        let mut cache = Self::new(index::has_stored_attributes(db)?);
         let mut slots = HashMap::from([(0, 0)]);
         let mut directory_bytes = 0usize;
         let mut dirs = db.prepare(
             "WITH RECURSIVE dirs(id,path) AS (
                  SELECT 0,''
                  UNION ALL
-                 SELECT f.id, CASE WHEN f.parent=0 THEN lower(f.name)
-                                   ELSE rtrim(d.path, '\\') || '\\' || lower(f.name) END
+                 SELECT f.id, CASE WHEN f.parent=0 THEN f.name
+                                   ELSE rtrim(d.path, '\\') || '\\' || f.name END
                  FROM dirs d JOIN files f ON f.parent=d.id WHERE (f.attr&16)!=0
              )
              SELECT id, path FROM dirs WHERE id!=0",
@@ -868,26 +1289,20 @@ impl Names {
             ensure!(!cancel.load(Relaxed), "Cancelled");
             let id: i64 = row.get(0)?;
             let path = row.get_ref(1)?.as_str()?;
-            let prefix = path.trim_end_matches('\\');
-            directory_bytes += prefix.len() + 1 + std::mem::size_of::<Directory>() * 2 + 48;
+            let slot = cache.push_directory(path)?;
+            directory_bytes = cache.prefixes.len()
+                + cache.original_prefixes.len()
+                + cache.folded_prefixes.len()
+                + cache.directories.len() * (size_of::<Directory>() + 48);
             ensure!(
                 directory_bytes < budget - entry_bytes,
                 "Search cache exceeds memory budget"
             );
-            slots.insert(id, u32::try_from(directories.len())?);
-            prefixes.extend_from_slice(prefix.as_bytes());
-            prefixes.push(b'\\');
-            directories.push(Directory {
-                end: u32::try_from(prefixes.len())?,
-                excluded: dev_path(path).into(),
-            });
+            slots.insert(id, slot);
         }
         drop(rows);
         drop(dirs);
 
-        let mut cache = Self::new(index::has_stored_attributes(db)?);
-        cache.directories = directories.into();
-        cache.prefixes = prefixes.into();
         cache.entries.vec().try_reserve_exact(count)?;
         let name_budget = (budget - entry_bytes - directory_bytes).min(u32::MAX as usize);
         cache
@@ -895,10 +1310,9 @@ impl Names {
             .vec()
             .try_reserve_exact(count.saturating_mul(18).min(name_budget))?;
         let mut stmt = db.prepare(
-            "SELECT id,parent,attr,raw,display,norm,size,mtime,ext FROM files ORDER BY id",
+            "SELECT id,parent,attr,raw,display,norm,size,mtime,ext,ctime FROM files ORDER BY id",
         )?;
         let mut rows = stmt.query([])?;
-        let mut alternate_bytes = 0usize;
         while let Some(row) = rows.next()? {
             if cache.entries.len() % 4096 == 0 {
                 ensure!(!cancel.load(Relaxed), "Cancelled");
@@ -907,7 +1321,7 @@ impl Names {
             let directory = *slots
                 .get(&parent)
                 .ok_or_else(|| anyhow::anyhow!("Missing parent"))?;
-            cache.push_row(row, directory, name_budget, &mut alternate_bytes)?;
+            cache.push_row(row, directory, name_budget)?;
         }
         Ok(cache)
     }
@@ -916,14 +1330,11 @@ impl Names {
         Self {
             entries: Vec::new().into(),
             names: Vec::new().into(),
-            directories: vec![Directory {
-                end: 0,
-                excluded: 0,
-            }]
-            .into(),
+            directories: vec![Directory::zeroed()].into(),
             prefixes: Vec::new().into(),
-            path_names: Vec::new().into(),
-            path_bytes: Vec::new().into(),
+            original_names: Vec::new().into(),
+            original_prefixes: Vec::new().into(),
+            folded_prefixes: Vec::new().into(),
             extensions: Extensions::default(),
             stored_attributes,
             path_order: OnceLock::new(),
@@ -940,11 +1351,10 @@ impl Names {
         let mut names = Self::new(stored_attributes);
         let mut slots = HashMap::from([(0, 0)]);
         let mut stmt = db.prepare(
-            "SELECT id,parent,attr,raw,display,norm,size,mtime,ext FROM files WHERE id=?",
+            "SELECT id,parent,attr,raw,display,norm,size,mtime,ext,ctime FROM files WHERE id=?",
         )?;
         let mut ancestors =
-            db.prepare("SELECT parent,lower(name) FROM files WHERE id=? AND (attr&16)!=0")?;
-        let mut alternate_bytes = 0;
+            db.prepare("SELECT parent,name FROM files WHERE id=? AND (attr&16)!=0")?;
         let mut old_directories = HashMap::from([(0, 0)]);
         let mut updates = updates.iter().copied().peekable();
         for &id in ids {
@@ -960,7 +1370,7 @@ impl Names {
             let Some(row) = rows.next()? else { continue };
             let parent: i64 = row.get(1)?;
             let directory = names.directory(parent, &mut slots, &mut ancestors)?;
-            names.push_row(row, directory, 128 * 1024 * 1024, &mut alternate_bytes)?;
+            names.push_row(row, directory, 128 * 1024 * 1024)?;
         }
         Ok(names)
     }
@@ -980,26 +1390,17 @@ impl Names {
             std::collections::hash_map::Entry::Occupied(slot) => *slot.get(),
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let previous = *slot.key();
-                self.prefixes.vec().extend_from_slice(old.prefix(previous));
-                let next = u32::try_from(self.directories.len())?;
-                self.directories.vec().push(Directory {
-                    end: u32::try_from(self.prefixes.len())?,
-                    excluded: old.directories[previous as usize].excluded,
-                });
+                let next =
+                    self.push_directory(std::str::from_utf8(old.original_prefix(previous))?)?;
                 *slot.insert(next)
             }
         };
         self.names.vec().extend_from_slice(old.name(i));
         entry.end = u32::try_from(self.names.len())?;
-        if entry.flag(ALT_NAME) {
-            let start = u32::try_from(self.path_bytes.len())?;
-            self.path_bytes.vec().extend_from_slice(old.path_name(i));
-            self.path_names.vec().push(AlternateName {
-                id: entry.id,
-                start,
-                end: u32::try_from(self.path_bytes.len())?,
-            });
-        }
+        self.original_names
+            .vec()
+            .extend_from_slice(old.original_override(i));
+        entry.original_end = u32::try_from(self.original_names.len())?;
         self.entries.vec().push(entry);
         Ok(())
     }
@@ -1020,19 +1421,47 @@ impl Names {
             current = parent;
         }
         let mut slot = known[&current];
-        let mut prefix = self.prefix(slot).to_vec();
+        let mut prefix = self.original_prefix(slot).to_vec();
         while let Some((id, name)) = parents.pop() {
             prefix.extend_from_slice(name.trim_end_matches('\\').as_bytes());
-            let excluded = dev_path(std::str::from_utf8(&prefix)?).into();
+            slot = self.push_directory(std::str::from_utf8(&prefix)?)?;
             prefix.push(b'\\');
-            self.prefixes.vec().extend_from_slice(&prefix);
-            slot = u32::try_from(self.directories.len())?;
-            self.directories.vec().push(Directory {
-                end: u32::try_from(self.prefixes.len())?,
-                excluded,
-            });
             known.insert(id, slot);
         }
+        Ok(slot)
+    }
+
+    fn push_directory(&mut self, path: &str) -> Result<u32> {
+        let path = path.trim_end_matches('\\');
+        let start = self.prefixes.len();
+        let ascii = self.prefixes.vec();
+        ascii.extend_from_slice(path.as_bytes());
+        ascii.push(b'\\');
+        ascii[start..].make_ascii_lowercase();
+        let lower = &ascii[start..ascii.len() - 1];
+        if lower != path.as_bytes() {
+            self.original_prefixes
+                .vec()
+                .extend_from_slice(path.as_bytes());
+            self.original_prefixes.vec().push(b'\\');
+        }
+        if !path.is_ascii() {
+            let folded = path.to_lowercase();
+            if folded.as_bytes() != lower {
+                self.folded_prefixes
+                    .vec()
+                    .extend_from_slice(folded.as_bytes());
+                self.folded_prefixes.vec().push(b'\\');
+            }
+        }
+        let entry = Directory {
+            end: u32::try_from(ascii.len())?,
+            original_end: u32::try_from(self.original_prefixes.len())?,
+            folded_end: u32::try_from(self.folded_prefixes.len())?,
+            excluded: dev_path(std::str::from_utf8(lower)?).into(),
+        };
+        let slot = u32::try_from(self.directories.len())?;
+        self.directories.vec().push(entry);
         Ok(slot)
     }
 
@@ -1064,12 +1493,37 @@ impl Names {
         &self.prefixes[start..self.directories[slot].end as usize]
     }
 
+    fn original_prefix(&self, slot: u32) -> &[u8] {
+        let i = slot as usize;
+        let start = i
+            .checked_sub(1)
+            .map_or(0, |p| self.directories[p].original_end);
+        let end = self.directories[i].original_end;
+        if start == end {
+            self.prefix(slot)
+        } else {
+            &self.original_prefixes[start as usize..end as usize]
+        }
+    }
+
+    fn folded_prefix(&self, slot: u32) -> &[u8] {
+        let i = slot as usize;
+        let start = i
+            .checked_sub(1)
+            .map_or(0, |p| self.directories[p].folded_end);
+        let end = self.directories[i].folded_end;
+        if start == end {
+            self.prefix(slot)
+        } else {
+            &self.folded_prefixes[start as usize..end as usize]
+        }
+    }
+
     fn push_row(
         &mut self,
         row: &rusqlite::Row<'_>,
         directory: u32,
         name_budget: usize,
-        alternate_bytes: &mut usize,
     ) -> Result<()> {
         let name = match row.get_ref(4)? {
             ValueRef::Text(display) => display,
@@ -1087,31 +1541,25 @@ impl Names {
         if end > names.capacity() {
             let capacity = (names.capacity() + (names.capacity() / 4).max(1024 * 1024))
                 .max(end)
-                .min(name_budget.saturating_sub(*alternate_bytes));
+                .min(name_budget.saturating_sub(self.original_names.len()));
             ensure!(capacity >= end, "Search cache exceeds memory budget");
             names.try_reserve_exact(capacity - names.len())?;
         }
         names.extend_from_slice(folded);
         if normalized.is_none() {
             names[start..end].make_ascii_lowercase();
-        } else {
-            // Name sort uses Unicode folding. SQLite's path collation only folds ASCII.
-            *alternate_bytes += name.len() + 40;
-            ensure!(
-                *alternate_bytes <= name_budget - names.capacity(),
-                "Search cache exceeds memory budget"
-            );
-            let start = self.path_bytes.len();
-            self.path_bytes.vec().extend_from_slice(name);
-            self.path_bytes.vec()[start..].make_ascii_lowercase();
-            self.path_names.vec().push(AlternateName {
-                id,
-                start: u32::try_from(start)?,
-                end: u32::try_from(self.path_bytes.len())?,
-            });
+        }
+        let differs = names[start..end] != *name;
+        ensure!(
+            self.original_names.len() + if differs { name.len() } else { 0 } <= name_budget - end,
+            "Search cache exceeds memory budget"
+        );
+        if differs {
+            self.original_names.vec().extend_from_slice(name);
         }
         let size: Option<i64> = row.get(6)?;
         let modified: Option<i64> = row.get(7)?;
+        let created: Option<i64> = row.get(9)?;
         let extension = match row.get_ref(8)? {
             ValueRef::Null => None,
             value => Some(value.as_str()?),
@@ -1120,65 +1568,98 @@ impl Names {
             id,
             size: size.unwrap_or_default(),
             modified: modified.unwrap_or_default(),
+            created: created.unwrap_or_default(),
             end: u32::try_from(end)?,
+            original_end: u32::try_from(self.original_names.len())?,
             directory,
             attributes: row.get(2)?,
             flags: u32::from(normalized.is_some()) * ALT_NAME
                 | u32::from(size.is_some()) * HAS_SIZE
-                | u32::from(modified.is_some()) * HAS_DATE,
+                | u32::from(modified.is_some()) * HAS_DATE
+                | u32::from(created.is_some()) * HAS_CREATED,
+            reserved: 0,
         };
         entry.set_extension(self.extensions.intern(extension)?);
         self.entries.vec().push(entry);
         Ok(())
     }
 
-    fn supports(query: &str, options: &Options) -> bool {
-        !options.case
-            && !options.word
-            && !options.path
-            && !options.regex
-            && options.content.is_none()
-            && options.folder.is_none()
-            && matches!(
+    pub fn query(query: &str, options: &Options) -> Option<Query> {
+        if options.content.is_some()
+            || options.folder.is_some()
+            || !matches!(
                 options.sort.as_str(),
                 "" | "name" | "path" | "size" | "date"
             )
-            && query.len() <= 16384
-    }
-
-    // A simple literal query uses the same tokenization and fold as the SQL
-    // planner. Operators and advanced options continue through that planner.
-    pub fn query(query: &str, options: &Options) -> Option<Query> {
-        if !Self::supports(query, options) {
+        {
             return None;
         }
-        let terms = search::words(query).ok()?;
-        if terms.len() > 128 {
-            return None;
-        }
+        let clauses = search::clauses(query, options).ok()?;
+        let one_group = clauses.len() == 1;
         let mut types = FileTypes::from_filters(&options.files).ok()?;
-        let mut words = Vec::new();
-        for term in terms {
-            if term.eq_ignore_ascii_case("and") {
-                continue;
+        let mut groups = Vec::new();
+        let mut narrow: Option<String> = None;
+        for group in clauses {
+            let mut prepared = Vec::new();
+            for (value, invert) in group {
+                let mut term = Term::compile(&value, invert, options).ok()?;
+                if one_group && !invert {
+                    if let Some(directory) = term.directory.take() {
+                        if directory {
+                            types.files = false;
+                            types.extensions.clear();
+                        } else {
+                            types.folders = false;
+                        }
+                    }
+                    if let Some(extensions) = term.extensions.take() {
+                        types.restrict_extensions(extensions);
+                    }
+                    if !term.path {
+                        let candidate = match &term.test {
+                            Test::Text(Pattern::Literal(text))
+                                if text.len() >= 3 && (!options.case || text.is_ascii()) =>
+                            {
+                                // A case-sensitive ASCII substring also occurs in the
+                                // folded name. Verify matches against the original.
+                                Some(if options.case {
+                                    text.to_ascii_lowercase()
+                                } else {
+                                    text.clone()
+                                })
+                            }
+                            Test::Text(Pattern::Regex(regex)) => {
+                                regex_prefilter(regex, options.case)
+                            }
+                            _ => None,
+                        };
+                        if let Some(candidate) = candidate
+                            && narrow
+                                .as_ref()
+                                .is_none_or(|current| candidate.len() > current.len())
+                        {
+                            narrow = Some(candidate);
+                        }
+                    }
+                    if matches!(term.test, Test::Any) {
+                        continue;
+                    }
+                }
+                prepared.push(term);
             }
-            if let Some((key, value)) = term.split_once(':')
-                && key.eq_ignore_ascii_case("ext")
-            {
-                types.restrict_extensions(value);
-            } else if term.contains([':', '*', '?', '\0'])
-                || term.starts_with('!')
-                || term == "|"
-                || ["or", "not"]
-                    .iter()
-                    .any(|word| term.eq_ignore_ascii_case(word))
-            {
-                return None;
-            } else {
-                words.push(term.to_lowercase());
-            }
+            groups.push(prepared);
         }
-        Some(Query { words, types })
+        let date_anchor = groups
+            .iter()
+            .flatten()
+            .any(|term| matches!(term.test, Test::Date { relative: true, .. }))
+            .then(|| chrono::Local::now().date_naive());
+        Some(Query {
+            groups,
+            narrow,
+            types,
+            date_anchor,
+        })
     }
 
     fn name(&self, i: usize) -> &[u8] {
@@ -1190,36 +1671,55 @@ impl Names {
         &self.names[start..self.entries[i].end as usize]
     }
 
-    fn path_name(&self, i: usize) -> &[u8] {
-        let entry = &self.entries[i];
-        if entry.flag(ALT_NAME) {
-            let pos = self
-                .path_names
-                .binary_search_by_key(&entry.id, |name| name.id)
-                .unwrap();
-            let range = self.path_names[pos];
-            &self.path_bytes[range.start as usize..range.end as usize]
-        } else {
+    fn original_override(&self, i: usize) -> &[u8] {
+        let start = i.checked_sub(1).map_or(0, |p| self.entries[p].original_end);
+        &self.original_names[start as usize..self.entries[i].original_end as usize]
+    }
+
+    fn original_name(&self, i: usize) -> &[u8] {
+        let original = self.original_override(i);
+        if original.is_empty() {
             self.name(i)
+        } else {
+            original
         }
     }
 
     fn compare_path(&self, a: usize, other: &Self, b: usize) -> Ordering {
         let left = self.entries[a].directory;
         let right = other.entries[b].directory;
-        let an = self.path_name(a);
-        let bn = other.path_name(b);
+        let alternate = self.entries[a].flag(ALT_NAME) || other.entries[b].flag(ALT_NAME);
+        let an = if alternate {
+            self.original_name(a)
+        } else {
+            self.name(a)
+        };
+        let bn = if alternate {
+            other.original_name(b)
+        } else {
+            other.name(b)
+        };
         if left == right && std::ptr::eq(self, other) {
-            return an.cmp(bn);
+            return if alternate {
+                an.iter()
+                    .map(u8::to_ascii_lowercase)
+                    .cmp(bn.iter().map(u8::to_ascii_lowercase))
+            } else {
+                an.cmp(bn)
+            };
         }
         let ap = self.prefix(left);
         let bp = other.prefix(right);
         let common = ap.len().min(bp.len());
         ap[..common].cmp(&bp[..common]).then_with(|| {
-            ap[common..]
-                .iter()
-                .chain(an)
-                .cmp(bp[common..].iter().chain(bn))
+            let left = ap[common..].iter().chain(an);
+            let right = bp[common..].iter().chain(bn);
+            if alternate {
+                left.map(u8::to_ascii_lowercase)
+                    .cmp(right.map(u8::to_ascii_lowercase))
+            } else {
+                left.cmp(right)
+            }
         })
     }
 }
@@ -1237,6 +1737,202 @@ mod tests {
 
     fn add(db: &Connection, parent: i64, name: &str, attr: u32) -> i64 {
         index::put(db, parent, OsStr::new(name), attr, None, None, None).unwrap()
+    }
+
+    #[test]
+    fn option_and_metadata_searches_match_sql() {
+        let db = Connection::open_in_memory().unwrap();
+        index::schema(&db).unwrap();
+        let root = add(&db, 0, r"C:\Workspace\", 16);
+        let mixed = add(&db, root, "MiXeD", 16);
+        let greek = add(&db, mixed, "ΟΣ", 16);
+        let (start, end) = search::date_bounds("2025-06-10").unwrap();
+        let (start, end) = (start.unwrap(), end.unwrap());
+        index::put(
+            &db,
+            mixed,
+            OsStr::new("Report.TXT"),
+            0,
+            Some(2048),
+            Some(end),
+            Some(start),
+        )
+        .unwrap();
+        index::put(
+            &db,
+            mixed,
+            OsStr::new("report-final.txt"),
+            2,
+            Some(512),
+            Some(start),
+            Some(end),
+        )
+        .unwrap();
+        index::put(
+            &db,
+            greek,
+            OsStr::new("ΟΣA.σ"),
+            4,
+            Some(99),
+            Some(start - 1),
+            Some(start - 1),
+        )
+        .unwrap();
+        add(&db, greek, "NoExtension", 0);
+        add(&db, root, "İSTANBUL.pdf", 0);
+        add(&db, root, "LongſExample.txt", 0);
+        index::finish(&db, true).unwrap();
+        let count = db
+            .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        let names = Names::load(&db, count, &Default::default(), 32 * 1024 * 1024).unwrap();
+        names.prepare_path_order(&Default::default());
+        let view = View {
+            base: Arc::new(names),
+            overlay: None,
+            revision: 0,
+        };
+        let cases = [
+            (
+                "Report",
+                Options {
+                    case: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "REPORT",
+                Options {
+                    case: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "Report",
+                Options {
+                    word: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "Report",
+                Options {
+                    word: true,
+                    case: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "*.TXT",
+                Options {
+                    case: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                r"^(report|longs).*\.txt$",
+                Options {
+                    regex: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                r"^C:\\Workspace\\MiXeD\\Report\.TXT$",
+                Options {
+                    regex: true,
+                    case: true,
+                    path: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                r"MiXeD\Report",
+                Options {
+                    path: true,
+                    case: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                r"mixed\report",
+                Options {
+                    path: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                r"ος\οσa",
+                Options {
+                    path: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "file:Report path:MiXeD",
+                Options {
+                    path: true,
+                    case: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "dc:2025-06-10 dm:>=2025-06-10",
+                Options {
+                    files: vec![FileFilter::Text],
+                    ..Default::default()
+                },
+            ),
+            ("dm:2025-06-10 | dc:>2025-06-10", Options::default()),
+            ("dm:<=2025-06-10", Options::default()),
+            ("dc:<2025-06-10 OR system:yes", Options::default()),
+            ("NOT dc:2025-06-10", Options::default()),
+            ("drive:C size:>=1kb hidden:no", Options::default()),
+            ("NOT size:>1", Options::default()),
+            ("NOT ext:pdf OR folder:MiXeD", Options::default()),
+            ("NOT *.txt", Options::default()),
+            (
+                "ext:pdf OR hidden:yes",
+                Options {
+                    files: vec![FileFilter::Text, FileFilter::Pdf],
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (query, options) in cases {
+            for (sort, desc) in [("name", false), ("path", false), ("path", true)] {
+                let options = Options {
+                    sort: sort.into(),
+                    desc,
+                    ..options.clone()
+                };
+                let parsed = Names::query(query, &options).unwrap();
+                let mut cached = Vec::new();
+                view.stream(&parsed, &options, &Default::default(), 48, None, |id| {
+                    cached.push(id);
+                    Ok(())
+                })
+                .unwrap();
+                let plan = search::plan(&db, query, &options, None).unwrap();
+                let mut sqlite = Vec::new();
+                search::stream(&db, &plan, Default::default(), |id| {
+                    sqlite.push(id);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(cached, sqlite, "{query:?} sorted by {sort}, desc={desc}");
+            }
+        }
+        let opts = Options {
+            regex: true,
+            ..Default::default()
+        };
+        assert!(
+            Names::query(r"^report.*\.txt$", &opts)
+                .unwrap()
+                .narrow
+                .is_some()
+        );
+        assert!(Names::query(r"report|.*", &opts).unwrap().narrow.is_none());
     }
 
     #[test]
@@ -1413,6 +2109,17 @@ mod tests {
         let reader = index::reader_at(&config, &path).unwrap();
         let mapped = reopened.begin(&reader).unwrap().unwrap();
         assert!(matches!(mapped.base.entries, Data::Mapped(..)));
+        if let Extensions::Mapped { data, .. } = &mapped.base.extensions {
+            let extension = mapped
+                .base
+                .extensions
+                .name(mapped.base.extensions.id("txt").unwrap())
+                .unwrap();
+            let base = data.as_ptr() as usize;
+            assert!((base..base + data.len()).contains(&(extension.as_ptr() as usize)));
+        } else {
+            panic!("Reopened cache copied the extension text");
+        }
         assert_eq!(mapped.count(), 4);
         assert!(mapped.find(removed).is_none());
         assert!(mapped.find(added).is_some());
@@ -1460,6 +2167,28 @@ mod tests {
                 affects
             );
         }
+
+        let date = search::date_bounds("2025-06-10").unwrap().0.unwrap();
+        let previous_revision = mapped.revision;
+        writer
+            .execute("UPDATE files SET created_delta=? WHERE id=?", (date, kept))
+            .unwrap();
+        let fresh = index::reader_at(&config, &path).unwrap();
+        let view = reopened.begin(&fresh).unwrap().unwrap();
+        assert_eq!(view.revision, previous_revision + 1);
+        let options = Options::default();
+        let parsed = Names::query("dc:2025-06-10", &options).unwrap();
+        assert!(
+            view.affects_results(&mapped, &fresh, &parsed, &options)
+                .unwrap()
+        );
+        let mut hits = Vec::new();
+        view.stream(&parsed, &options, &Default::default(), 48, None, |id| {
+            hits.push(id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(hits, [kept]);
     }
 
     #[test]
