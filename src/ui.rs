@@ -11,7 +11,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::Connection;
 use slint::{
     ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, Rgba8Pixel,
-    SharedPixelBuffer, SharedString, VecModel,
+    SharedPixelBuffer, SharedString, StyledText, VecModel,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -2106,6 +2106,16 @@ pub fn run(bench: Option<String>) -> Result<()> {
     }
     Ok(())
 }
+fn filter_tooltip(items: &[&str], prefix: &str) -> StyledText {
+    let separator = format!(", {prefix}");
+    let text = items
+        .chunks(3)
+        .map(|line| format!("{prefix}{}", line.join(&separator)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    StyledText::from_plain_text(&text)
+}
+
 fn window(
     c: &Config,
     bench: Option<&str>,
@@ -2116,6 +2126,9 @@ fn window(
     let w = MainWindow::new()?;
     w.set_app_version(env!("CARGO_PKG_VERSION").into());
     w.set_repository_url(env!("CARGO_PKG_REPOSITORY").into());
+    let office_extensions = crate::content::OFFICE.split_whitespace().collect::<Vec<_>>();
+    w.set_office_extensions(filter_tooltip(&office_extensions, "."));
+    w.set_development_folders(filter_tooltip(config::DEVELOPMENT_FOLDERS, ""));
     let rows = Rc::new(Rows::new());
     w.set_rows(rows.clone().into());
     setup(&w, &c);

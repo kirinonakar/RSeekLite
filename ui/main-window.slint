@@ -109,12 +109,14 @@ export component MainWindow inherits Window {
     in-out property <bool> filter-folders;
     in-out property <bool> filter-text;
     in-out property <bool> filter-office;
+    in property <styled-text> office-extensions;
     in-out property <bool> filter-pdf;
     in-out property <bool> filter-custom;
     private property <bool> has-type-filters: filter-files || filter-folders || filter-text || filter-office || filter-pdf || filter-custom;
     changed has-type-filters => { all-types.checked = !root.has-type-filters; }
     in-out property <string> filter-extensions;
     in-out property <bool> exclude-dev;
+    in property <styled-text> development-folders;
     in-out property <bool> exclude-hidden;
     in property <[FileRow]> rows;
     in-out property <[Column]> columns;
@@ -250,7 +252,12 @@ export component MainWindow inherits Window {
                                 cross-axis-alignment: start;
                                 spacing-horizontal: 9px;
                                 FilterOption { text: root.ko ? "본문 검색" : "File contents"; checked <=> root.body-enabled; toggled => { root.filter-search(false); } }
-                                FilterOption { text: root.ko ? "개발 폴더 제외" : "Skip dev folders"; checked <=> root.exclude-dev; toggled => { root.filter-search(false); } }
+                                FilterOption {
+                                    text: root.ko ? "개발 폴더 제외" : "Skip dev folders";
+                                    checked <=> root.exclude-dev;
+                                    toggled => { root.filter-search(false); }
+                                    Tooltip { text: root.development-folders; }
+                                }
                                 FilterOption { text: root.ko ? "숨김 파일 제외" : "Skip hidden"; checked <=> root.exclude-hidden; toggled => { root.filter-search(false); } }
                             }
                             FlexboxLayout {
@@ -290,7 +297,12 @@ export component MainWindow inherits Window {
                             spacing: 4px;
                             Row {
                                 FilterChip { text: root.ko ? "텍스트" : "Text"; checked <=> root.filter-text; toggled => { root.filter-search(false); } }
-                                FilterChip { text: root.ko ? "오피스" : "Office"; checked <=> root.filter-office; toggled => { root.filter-search(false); } }
+                                FilterChip {
+                                    text: root.ko ? "오피스" : "Office";
+                                    checked <=> root.filter-office;
+                                    toggled => { root.filter-search(false); }
+                                    Tooltip { text: root.office-extensions; }
+                                }
                             }
                             Row {
                                 FilterChip { text: "PDF"; checked <=> root.filter-pdf; toggled => { root.filter-search(false); } }
