@@ -13,6 +13,17 @@ use std::{
     time::Instant,
 };
 
+const SEARCH_INSTRUCTIONS: &str = concat!(
+    "Always use an absolute Windows path in a path: filter. ",
+    "For a workspace or folder search, include its path: filter in the query argument ",
+    "of every search_files and search_content call.\n",
+    "Use one backslash per separator in the decoded query. ",
+    r#"For example, path:"D:\Projects\My Workspace\*" includes files in that folder and its subfolders."#,
+    "\nFor structured arguments, pass the decoded query string and let the client serialize it. ",
+    "When writing raw JSON, escape each backslash and each quote in the query once. ",
+    r#"For example, pass {"query":"path:\"D:\\Projects\\My Workspace\\*\""}."#
+);
+
 pub fn client_config(executable: &Path, data_dir: Option<&Path>) -> Result<String> {
     let command = executable
         .to_str()
@@ -54,7 +65,18 @@ fn client_config_preserves_windows_paths() {
 }
 
 fn definitions() -> Value {
-    let mut props = json!({"query":{"type":"string","description":"Filename expression, e.g. ext:pdf path:Documents"},"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0},"sort":{"enum":["name","path","size","date"]},"descending":{"type":"boolean"},"case_sensitive":{"type":"boolean"},"whole_word":{"type":"boolean"}});
+    let mut props = json!({
+        "query": {
+            "type": "string",
+            "description": format!("Filter candidate files by name, extension, path, or other metadata. {SEARCH_INSTRUCTIONS}")
+        },
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        "offset": {"type": "integer", "minimum": 0},
+        "sort": {"enum": ["name", "path", "size", "date"]},
+        "descending": {"type": "boolean"},
+        "case_sensitive": {"type": "boolean"},
+        "whole_word": {"type": "boolean"}
+    });
     let tool = |name: &str, description: &str, properties: Value, required: Value| json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}});
     let names = tool(
         "search_files",
@@ -208,7 +230,12 @@ pub fn run() -> Result<()> {
                     "2025-06-18" | "2025-03-26" | "2024-11-05" => requested,
                     _ => "2025-11-25",
                 };
-                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"rseeklite","version":env!("CARGO_PKG_VERSION")}})
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "rseeklite", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": SEARCH_INSTRUCTIONS
+                })
             }
             "ping" => json!({}),
             "server/discover" => {

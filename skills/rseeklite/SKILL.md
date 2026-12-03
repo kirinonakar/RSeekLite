@@ -7,8 +7,10 @@ description: Search indexed Windows filenames, folders, and text or Office docum
 
 Use the connected RSeekLite MCP tools when available. Call `index_status` to check the indexed roots and readiness if coverage is uncertain.
 
-- Call `search_files` with `{"query":"file: ext:pdf path:Documents","limit":25}` to locate PDFs.
-- Call `search_content` with `{"text":"quarterly revenue","types":"office","query":"ext:xlsx;docx","limit":25}` to read matching Office files.
+- Always use an absolute Windows path in a `path:` filter. For a workspace or folder search, include the filter in the `query` argument of every `search_files` and `search_content` call.
+- Use one backslash per separator in the decoded `query` string. When writing raw JSON, write each backslash as `\\` and each quote around the path as `\"`. Pass the decoded string directly when the client serializes structured arguments.
+- Call `search_files` with `{"query":"file: ext:pdf path:\"D:\\Projects\\*\"","limit":25}` to locate PDFs.
+- Call `search_content` with `{"text":"quarterly revenue","types":"office","query":"path:\"D:\\Projects\\*\" ext:xlsx;docx","limit":25}` to read matching Office files.
 - Use `"types":"pdf"` to search the text layer of PDFs.
 - Choose `types: "custom"` and `extensions: "toml;json"` for a custom extension list. Use the returned `next_offset` as the next request’s `offset` when more results are needed. Each page uses the current index.
 - Treat `skipped_files` as incomplete coverage. Locked, encrypted, unsupported, and oversized documents can contribute to this count.

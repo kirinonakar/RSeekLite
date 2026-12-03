@@ -123,9 +123,13 @@ Open **Tools → MCP…** to view and copy the JSON configuration with the runni
 
 | Tool | Example arguments |
 |---|---|
-| `search_files` | `{"query":"file: ext:pdf path:Documents","limit":25}` |
-| `search_content` | `{"text":"quarterly revenue","types":"office","query":"ext:xlsx;docx","limit":25}` |
+| `search_files` | `{"query":"file: ext:pdf path:\"D:\\Projects\\*\"","limit":25}` |
+| `search_content` | `{"text":"quarterly revenue","types":"office","query":"path:\"D:\\Projects\\*\" ext:xlsx;docx","limit":25}` |
 | `index_status` | `{}` |
+
+Use absolute Windows paths in MCP `path:` filters. For a workspace or folder search, include its `path:` filter in the `query` argument on every search call.
+
+Use one backslash per separator in the decoded `query` string. When writing raw JSON, write each backslash as `\\` and each quote around the path as `\"`. Pass the decoded string directly when the client serializes structured arguments.
 
 Search responses include results, elapsed time, the number of skipped candidates, and the next offset if available. The default page size is 50 and the maximum is 200. Separate pages observe the current index. Connect only clients intended to access the current user's local search results. The repository includes an English [agent skill](skills/rseeklite/SKILL.md).
 
