@@ -1,10 +1,78 @@
-{"tool": "Everything", "run": 0, "cli_wall_ms": 37.819799999851966, "returned_paths": 176, "files": 1024}
-{"tool": "Everything", "run": 1, "cli_wall_ms": 37.03349999705097, "returned_paths": 176, "files": 1024}
-{"tool": "Everything", "run": 2, "cli_wall_ms": 37.970100001984974, "returned_paths": 176, "files": 1024}
-{"tool": "Everything", "run": 3, "cli_wall_ms": 38.16240000014659, "returned_paths": 176, "files": 1024}
-{"tool": "Everything", "run": 4, "cli_wall_ms": 42.01170000305865, "returned_paths": 176, "files": 1024}
-{"tool": "RSeekLite", "run": 0, "cli_wall_ms": 73.290199998155, "returned_paths": 176, "files": 1024}
-{"tool": "RSeekLite", "run": 1, "cli_wall_ms": 79.9936000003072, "returned_paths": 176, "files": 1024}
-{"tool": "RSeekLite", "run": 2, "cli_wall_ms": 78.06400000117719, "returned_paths": 176, "files": 1024}
-{"tool": "RSeekLite", "run": 3, "cli_wall_ms": 78.85289999831002, "returned_paths": 176, "files": 1024}
-{"tool": "RSeekLite", "run": 4, "cli_wall_ms": 78.6593000011635, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 1, "cli_wall_ms": 34.5277000014903, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 1, "cli_wall_ms": 68.75380000565201, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 2, "cli_wall_ms": 77.59570000052918, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 2, "cli_wall_ms": 36.289099996793084, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 3, "cli_wall_ms": 35.73520001373254, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 3, "cli_wall_ms": 70.24810000439174, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 4, "cli_wall_ms": 83.41739999013953, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 4, "cli_wall_ms": 39.985499999602325, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 5, "cli_wall_ms": 33.898499998031184, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 5, "cli_wall_ms": 79.05909999681171, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 6, "cli_wall_ms": 78.44850000401493, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 6, "cli_wall_ms": 40.86829999869224, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 7, "cli_wall_ms": 37.257099989801645, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 7, "cli_wall_ms": 83.12409999780357, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 8, "cli_wall_ms": 73.67490000615362, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 8, "cli_wall_ms": 37.527399996179156, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 9, "cli_wall_ms": 34.19500000018161, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 9, "cli_wall_ms": 70.44700000551529, "returned_paths": 176, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 1, "cli_wall_ms": 40.38320000108797, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 1, "cli_wall_ms": 74.81810000899713, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 2, "cli_wall_ms": 77.7306999952998, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 2, "cli_wall_ms": 44.60920000565238, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 3, "cli_wall_ms": 40.6562000134727, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 3, "cli_wall_ms": 71.36289999471046, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 4, "cli_wall_ms": 80.62260001315735, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 4, "cli_wall_ms": 37.60110000439454, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 5, "cli_wall_ms": 36.97960000135936, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 5, "cli_wall_ms": 77.75739999487996, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 6, "cli_wall_ms": 93.35960001044441, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 6, "cli_wall_ms": 37.549000000581145, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 7, "cli_wall_ms": 35.56590000516735, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 7, "cli_wall_ms": 81.0362000047462, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 8, "cli_wall_ms": 80.24460000160616, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 8, "cli_wall_ms": 41.98940000787843, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 9, "cli_wall_ms": 35.708099996554665, "returned_paths": 1024, "files": 1024}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 9, "cli_wall_ms": 73.60019999032374, "returned_paths": 1024, "files": 1024}
+{"stage": "database", "tool": "Everything", "files": 1024, "index_bytes": 47243}
+{"stage": "database", "tool": "RSeekLite", "files": 1024, "index_bytes": 102400}
+{"stage": "versions", "files": 1024, "everything": "1.4.1.1032", "es": "1.1.1.40", "rseeklite": "RSeekLite 1.0.0"}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 1, "cli_wall_ms": 41.49129999859724, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 1, "cli_wall_ms": 81.26330000231974, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 2, "cli_wall_ms": 94.54710000136402, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 2, "cli_wall_ms": 49.295100005110726, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 3, "cli_wall_ms": 40.35039999871515, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 3, "cli_wall_ms": 84.31469999777619, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 4, "cli_wall_ms": 90.64439999929164, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 4, "cli_wall_ms": 45.59809999773279, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 5, "cli_wall_ms": 42.34559999895282, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 5, "cli_wall_ms": 84.34880001004785, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 6, "cli_wall_ms": 92.95550000388175, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 6, "cli_wall_ms": 42.66989999450743, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 7, "cli_wall_ms": 40.49240000313148, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 7, "cli_wall_ms": 95.59050000098068, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 8, "cli_wall_ms": 88.74690000084229, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 8, "cli_wall_ms": 45.68309999012854, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report-5", "run": 9, "cli_wall_ms": 38.27889999956824, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report-5", "run": 9, "cli_wall_ms": 89.09230001154356, "returned_paths": 2750, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 1, "cli_wall_ms": 126.96400001004804, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 1, "cli_wall_ms": 200.92800000566058, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 2, "cli_wall_ms": 188.1917999999132, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 2, "cli_wall_ms": 127.62659999134485, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 3, "cli_wall_ms": 128.8219999987632, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 3, "cli_wall_ms": 189.64920000871643, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 4, "cli_wall_ms": 184.02729999797884, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 4, "cli_wall_ms": 127.0255000126781, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 5, "cli_wall_ms": 127.09340000583325, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 5, "cli_wall_ms": 191.39320000249427, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 6, "cli_wall_ms": 182.32639999769162, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 6, "cli_wall_ms": 128.22430000232998, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 7, "cli_wall_ms": 125.73300000804011, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 7, "cli_wall_ms": 192.7838999981759, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 8, "cli_wall_ms": 186.83120000059716, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 8, "cli_wall_ms": 133.56930000009015, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "Everything", "query": "report", "run": 9, "cli_wall_ms": 157.8730000037467, "returned_paths": 50000, "files": 50000}
+{"stage": "search", "tool": "RSeekLite", "query": "report", "run": 9, "cli_wall_ms": 188.48630000138655, "returned_paths": 50000, "files": 50000}
+{"stage": "database", "tool": "Everything", "files": 50000, "index_bytes": 2260171}
+{"stage": "database", "tool": "RSeekLite", "files": 50000, "index_bytes": 2641920}
+{"stage": "versions", "files": 50000, "everything": "1.4.1.1032", "es": "1.1.1.40", "rseeklite": "RSeekLite 1.0.0"}

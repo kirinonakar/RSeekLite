@@ -135,25 +135,41 @@ Search responses include results, elapsed time, the number of skipped candidates
 
 ## Measurements
 
-On this machine, converting a copy of an existing 3,380,344-entry index to the compact format reduced the database from 415.1 MB to 234.5 MB. The new generation became available in 6.1 seconds, followed by offline reconciliation. On a separate 50,101-entry NTFS folder tree with matching metadata settings, two reindex runs took 461–466 ms with the previous release and 223–224 ms with the new compact default. The optional elevated service was absent from both measurements.
+Measured on December 3, 2026 with the RSeekLite 1.0.0 x64 release build from source revision `102a26f`. The machine ran Windows 11 Pro x64 (build 26300) with an Intel Core i5-13600K, 64 GiB of RAM, and a Samsung SSD 980 NVMe drive.
 
-These measurements are from one Windows 11 Pro x64 machine with an Intel Core i5-13600K and approximately 64 GiB of RAM. The scale benchmark generated synthetic entries and used the production schema and search planner. The query was `report`, sorted by name. Timings below measure the first matching ID and completion of ID iteration. They exclude path formatting and display.
+### RSeekLite search engine
 
-| Files | Cold first / complete (ms) | Warm first / complete (ms) |
+`RSeekLite.exe --benchmark COUNT` generated a synthetic SQLite index with the optional acceleration indexes enabled. Each scale ran once. The benchmark searches for `report` sorted by name and measures time to the first matching ID and to completion of ID iteration.
+
+| Synthetic files | Matches | Index build (s) | Database (MB) | Cold first / complete (ms) | Warm first / complete (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 100,000 | 204 | 0.23 | 11.2 | 5.44 / 5.47 | 0.26 / 0.28 |
+| 1,000,000 | 2,037 | 2.64 | 114.3 | 75.92 / 76.09 | 1.79 / 1.94 |
+| 5,000,000 | 10,184 | 15.50 | 570.5 | 346.13 / 347.25 | 8.63 / 9.32 |
+| 10,000,000 | 20,367 | 31.89 | 1,144.1 | 982.87 / 984.11 | 39.72 / 40.93 |
+| 30,000,000 | 61,100 | 101.21 | 3,481.6 | 3,638.76 / 3,642.64 | 199.64 / 203.78 |
+
+The cold trial used a fresh database copy written with Windows unbuffered I/O. The warm trial immediately repeated the query on the same connection. The tests ran with normal background activity and storage-controller caching. [100K records](benchmarks/100000.jsonl) · [1M](benchmarks/1000000.jsonl) · [5M](benchmarks/5000000.jsonl) · [10M](benchmarks/10000000.jsonl) · [30M](benchmarks/30000000.jsonl)
+
+### Everything comparison
+
+RSeekLite used its default compact index. Everything 1.4.1.1032 x64 used an isolated portable instance queried through ES 1.1.1.40. Both indexed the same two NTFS folder trees with file sizes, creation dates, modification dates, and attributes enabled. Each query asked for every matching path in ascending name order. [Everything downloads](https://www.voidtools.com/downloads/) · [Benchmark script](scripts/compare-everything.py)
+
+The comparison measured end-to-end CLI time, including process launch and text output. ES queries a running Everything process, and each RSeekLite invocation opens the saved index directly. The script checked every returned path against the fixture and alternated tool order across nine timed runs after one warm-up per tool and query.
+
+| Files | Query | Matching paths | RSeekLite median (ms) | Everything / ES median (ms) |
+|---:|---|---:|---:|---:|
+| 1,024 | `report-5` | 176 | 77.60 | 36.29 |
+| 1,024 | `report` | 1,024 | 77.76 | 37.60 |
+| 50,000 | `report-5` | 2,750 | 89.09 | 42.35 |
+| 50,000 | `report` | 50,000 | 188.49 | 127.63 |
+
+| Files | RSeekLite saved database (KiB) | Everything saved database (KiB) |
 |---:|---:|---:|
-| 100,000 | 15.13 / 15.16 | 0.49 / 0.52 |
-| 1,000,000 | 126.25 / 126.44 | 1.55 / 1.69 |
-| 5,000,000 | 645.64 / 646.25 | 20.17 / 20.76 |
-| 10,000,000 | 1,370.87 / 1,372.21 | 57.65 / 58.84 |
-| 30,000,000 | 5,768.18 / 5,775.80 | 453.14 / 459.66 |
+| 1,024 | 100.0 | 46.1 |
+| 50,000 | 2,580.0 | 2,207.2 |
 
-The cold trial used a fresh copy populated with Windows unbuffered I/O. Storage-controller caching and background OS activity were uncontrolled. The warm trial immediately repeated the query. Raw results include build time, index size, process memory, I/O counters, one- and two-character searches, regular expressions, paths, and large result sorts. [Benchmark records](benchmarks) · [Windows unbuffered copy](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfileexa)
-
-A separate test used a real folder tree with 1,024 files. Four tray activations displayed the empty window in 69–131 ms. A file creation became searchable in 229 ms, including the observation CLI invocation. At 120 seconds after closing the UI, the tray process used 2.60 MiB of private working set, 3.38 MiB of private bytes and 15.78 MiB of total working set. The service was absent. These numbers describe that folder scope. Service memory, an all-drive workload and extended soak behavior require separate measurements. Total working sets across processes can double-count shared pages.
-
-For the same small fixture, the hidden software-rendered UI retained about 16.8 MiB of private bytes. The hidden OpenGL UI retained about 118.3 MiB. Twenty requested redraws took approximately 311–323 ms across these trials, including event-loop and refresh pacing. New profiles default to GPU (OpenGL) rendering with UI-process exit on hide. The logs also include object destruction and recreation. [Windows lifecycle measurements](benchmarks/windows.jsonl)
-
-An isolated Everything 1.4.1.1027 instance and RSeekLite each indexed the same 1,024 files with sizes, creation dates, modification dates and attributes enabled. Both CLIs returned 176 paths for `report-5`. Median end-to-end CLI time was approximately 38 ms for Everything/ES and 79 ms for RSeekLite across five runs. These include launching the CLI and formatting output. [Comparison data](benchmarks/everything.jsonl)
+RSeekLite took 1.48–2.14 times as long as Everything across these CLI searches. At 50,000 files its main database was 16.9% larger. These figures describe folder indexes, CLI filename searches, and the saved main database files. [Comparison records](benchmarks/everything.jsonl)
 
 ## Build, test and distribute
 
