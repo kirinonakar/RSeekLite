@@ -166,11 +166,6 @@ export component MainWindow inherits Window {
             Button { text:root.ko?"폴더 내 검색…":"Search in folder…"; clicked=>{root.action("pick-folder");} }
             Button { text:root.ko?"필터 저장":"Save filter"; clicked=>{root.action("bookmark");} }
         }
-        HorizontalLayout { padding-left:8px; padding-right:6px; spacing:12px; alignment:start;
-            CheckBox { text:root.ko?"본문 검색":"File contents";checked<=>root.body-enabled;toggled=>{root.filter-search(false);} }
-            CheckBox { text:root.ko?"개발 폴더 제외":"Exclude dev folders";checked<=>root.exclude-dev;toggled=>{root.filter-search(false);} }
-            CheckBox { text:root.ko?"숨김 파일 제외":"Exclude hidden files";checked<=>root.exclude-hidden;toggled=>{root.filter-search(false);} }
-        }
         if root.search-folder != "": HorizontalLayout {
             padding-left: 8px; padding-right: 6px; spacing: 8px;
             Text { text: root.ko ? "검색 폴더" : "Search folder"; color: Palette.foreground; vertical-alignment: center; }
@@ -178,6 +173,14 @@ export component MainWindow inherits Window {
             Button { text: root.ko ? "해제" : "Clear"; clicked => { root.action("clear-folder"); } }
         }
         HorizontalLayout { padding-left:8px; padding-right:6px; spacing:12px; alignment:start;
+            CheckBox { text:root.ko?"본문 검색":"File contents";checked<=>root.body-enabled;toggled=>{root.filter-search(false);} }
+            CheckBox { text:root.ko?"개발 폴더 제외":"Exclude dev folders";checked<=>root.exclude-dev;toggled=>{root.filter-search(false);} }
+            CheckBox { text:root.ko?"숨김 파일 제외":"Exclude hidden files";checked<=>root.exclude-hidden;toggled=>{root.filter-search(false);} }
+        }
+        if root.body-enabled: HorizontalLayout {padding-left:6px;padding-right:6px;spacing:6px;
+            LineEdit {text<=>root.body-query;placeholder-text:root.ko?"파일 내용에서 찾을 텍스트":"Text to find inside files";horizontal-stretch:1;edited=>{root.search();}}
+        }
+        HorizontalLayout { padding-left:8px; padding-right:6px; spacing:12px; height:32px; alignment:start;
             all-types := CheckBox {
                 text:root.ko?"모두":"All"; checked:true; enabled:root.has-type-filters;
                 toggled=>{
@@ -201,9 +204,6 @@ export component MainWindow inherits Window {
                 placeholder-text:"txt;md;log";
                 edited=>{root.filter-search(true);}
             }
-        }
-        if root.body-enabled: HorizontalLayout {padding-left:6px;padding-right:6px;spacing:6px;
-            LineEdit {text<=>root.body-query;placeholder-text:root.ko?"파일 내용에서 찾을 텍스트":"Text to find inside files";horizontal-stretch:1;edited=>{root.search();}}
         }
         if !root.settings: HorizontalLayout { padding-left:8px; padding-right:6px; spacing:12px; height:32px; alignment:start;
             CheckBox { text:root.ko?"대소문자":"Match case";checked<=>root.sensitive;toggled=>{root.filter-search(false);} }
