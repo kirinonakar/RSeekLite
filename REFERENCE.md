@@ -104,7 +104,7 @@ The application uses an application-specific SQLite schema with a statically lin
 
 Rebuilds create a new database and atomically replace the generation pointer after committing it. Live writes update individual entries and index terms in a transaction. Search results are spooled as 64-bit IDs. A custom Slint model requests visible pages and uses separate read and write handles for the result spool. Background refresh keeps unchanged rows and selection visible. Selecting all uses a compact selection representation.
 
-The `.db` file is the SQLite index. The `.db.search-*` file is a disposable filename search cache. New cache files use transparent compression on volumes that support it, and Windows shows the reduction under **Size on disk**. Use `RSeekLite.exe --compact-index` to reclaim unused SQLite space after many deletions and prepare a fresh search cache from the stored records. The operation keeps the existing index available while it writes the compacted copy, so the index volume needs free space for that copy.
+The `.db` file is the SQLite index. The `.db.search-*` file is a disposable filename search cache. The cache refers to the directory entries already stored in it and assembles full paths in memory when a search needs path text. New database and cache files use transparent compression on volumes that support it. Windows shows the reduction under **Size on disk**. Use `RSeekLite.exe --compact-index` to reclaim unused SQLite space after many deletions, apply compression to an existing index, and regenerate its search cache from the stored records. The operation keeps the existing index available while it writes the compacted copy, so the index volume needs free space for that copy.
 
 ## MCP and agent skill
 

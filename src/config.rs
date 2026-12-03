@@ -29,6 +29,30 @@ pub const TRAY_RELEASE_SECONDS: u32 = 10;
 // Increment the filename version when document extraction or cache encoding changes.
 pub(crate) const DOCUMENT_CACHE_FILE: &str = "document-text-v1.db";
 
+pub(crate) fn enable_compression(file: &std::fs::File) {
+    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+    use windows_sys::Win32::{
+        Storage::FileSystem::COMPRESSION_FORMAT_DEFAULT,
+        System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_COMPRESSION},
+    };
+
+    let format = COMPRESSION_FORMAT_DEFAULT;
+    let mut returned = 0;
+    // The handle and buffers remain valid for this synchronous call.
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_COMPRESSION,
+            (&format as *const u16).cast(),
+            size_of::<u16>() as u32,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        );
+    }
+}
+
 pub const TEMP_PREFIX: &str = ".rseeklite-tmp-";
 pub const TEMP_RANDOM_LEN: usize = 6;
 

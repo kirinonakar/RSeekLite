@@ -824,6 +824,7 @@ pub fn build_generation(
     let name = generation_name()?;
     let dest = dir.join(&name);
     let build = (|| -> Result<(u64, bool)> {
+        create_database_file(&dest)?;
         let mut db = Connection::open(&dest)?;
         tune(&db, c)?;
         schema(&db)?;
@@ -917,6 +918,7 @@ pub fn compact(c: &Config) -> Result<(PathBuf, u64, u64)> {
     let page_size: u64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
     let pages: u64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
     let result = (|| -> Result<u64> {
+        create_database_file(&destination)?;
         db.execute(
             "VACUUM INTO ?",
             [destination.to_str().context("Invalid index path")?],
@@ -944,6 +946,14 @@ pub fn compact(c: &Config) -> Result<(PathBuf, u64, u64)> {
     }
 }
 
+fn create_database_file(path: &Path) -> Result<()> {
+    let file = fs::OpenOptions::new().write(true).read(true).create_new(true).open(path)?;
+    // SQLite sees ordinary pages. Volumes without transparent compression
+    // keep the file uncompressed. WAL and shared memory are created by SQLite.
+    crate::config::enable_compression(&file);
+    Ok(())
+}
+
 fn generation_name() -> Result<String> {
     Ok(format!(
         "files-{}-{}.db",
@@ -960,7 +970,7 @@ fn generation_file(name: &str) -> Option<(&str, &str)> {
     (pid.parse::<u32>().is_ok()
         && timestamp.parse::<u128>().is_ok()
         && (matches!(suffix, "" | "-wal" | "-shm" | "-journal" | ".search-lock")
-            || [".search-", ".search-v2-", ".search-v3-"].iter().any(|prefix|
+            || [".search-", ".search-v2-", ".search-v3-", ".search-v4-"].iter().any(|prefix|
                 suffix.strip_prefix(prefix).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())))))
     .then_some((stem, suffix))
 }

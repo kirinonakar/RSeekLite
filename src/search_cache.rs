@@ -3,7 +3,7 @@ use crate::{
     index,
     search::{self, FileTypes, Options},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use memchr::memmem::Finder;
 use rusqlite::{Connection, types::ValueRef};
@@ -133,6 +133,11 @@ impl View {
         if options.exclude_hidden && !self.base.stored_attributes {
             return Ok(true);
         }
+        if !self.base.prepare_query_paths(query, options)
+            || !old.base.prepare_query_paths(query, options)
+        {
+            return Ok(true);
+        }
         let Some(ids) = changed_ids(db, old.revision, self.revision)? else {
             return Ok(true);
         };
@@ -173,6 +178,9 @@ impl View {
         if limit == Some(0) {
             return Ok(true);
         }
+        if !self.base.prepare_query_paths(query, options) {
+            return Ok(false);
+        }
         let mut remaining = limit.unwrap_or(u64::MAX);
         let mut send = |id| {
             emit(id)?;
@@ -193,6 +201,9 @@ impl View {
             && options.sort == "path"
             && let Some(order) = self.base.path_order.get()
         {
+            if !delta.is_empty() && !self.base.prepare_prefixes() {
+                return Ok(false);
+            }
             let types = SelectedTypes::new(&query.types, &self.base.extensions);
             let mut excluded = Vec::new();
             let mut path = MatchScratch::default();
@@ -219,10 +230,16 @@ impl View {
             return Ok(true);
         }
         let base = filter.collect(&self.base, shadowed, cancel)?;
+        if base.is_empty() && delta.is_empty() {
+            return Ok(true);
+        }
         if options.sort == "path"
-            && base.len() > 16_384
+            && (base.len() > 16_384 || (delta.is_empty() && self.base.prefixes.get().is_none()))
             && let Some(order) = self.base.path_order.get()
         {
+            if !delta.is_empty() && !self.base.prepare_prefixes() {
+                return Ok(false);
+            }
             let mut matched = vec![false; self.base.entries.len()];
             for index in base {
                 matched[index as usize] = true;
@@ -244,6 +261,9 @@ impl View {
             .map(|i| (i, false))
             .chain(delta.into_iter().map(|i| (i, true)))
             .collect();
+        if options.sort == "path" && matches.len() > 1 && !self.base.prepare_prefixes() {
+            return Ok(false);
+        }
         let compare_matches = |&a: &(u32, bool), &b: &(u32, bool)| {
             let (left, a) = decode(a);
             let (right, b) = decode(b);
@@ -375,7 +395,7 @@ impl<'a> Predicate<'a> {
         let folder = entry.attributes & 16 != 0;
         (!self.options.exclude_hidden || entry.attributes & 2 == 0)
             && (!self.options.exclude_dev
-                || (names.directories[entry.directory as usize].excluded == 0
+                || (names.directories[entry.directory as usize].flags & DIR_EXCLUDED == 0
                     && (!folder || !std::str::from_utf8(names.name(i)).is_ok_and(dev_path))))
             && (self.groups.is_empty()
                 || self.groups.iter().any(|group| {
@@ -438,12 +458,18 @@ impl<'a> Predicate<'a> {
             }
             (Test::Attribute(bit, enabled), _) => Some((entry.attributes & bit != 0) == *enabled),
             (Test::Drive(drive), _) => {
-                let prefix = if entry.directory == 0 {
-                    names.original_name(i)
+                if entry.directory != 0
+                    && let Some(pair) = ascii_drive(drive)
+                {
+                    Some(names.directories[entry.directory as usize].flags >> DIR_DRIVE_SHIFT == pair)
                 } else {
-                    names.prefix(entry.directory)
-                };
-                Some(matches_drive(prefix, drive))
+                    let prefix = if entry.directory == 0 {
+                        names.original_name(i)
+                    } else {
+                        names.prefix(entry.directory)
+                    };
+                    Some(matches_drive(prefix, drive))
+                }
             }
             (Test::Text(_), None) => unreachable!(),
         };
@@ -591,6 +617,11 @@ fn matches_drive(prefix: &[u8], drive: &str) -> bool {
         let end = path.char_indices().nth(2).map_or(path.len(), |(i, _)| i);
         path[..end].eq_ignore_ascii_case(drive)
     })
+}
+
+fn ascii_drive(drive: &str) -> Option<u32> {
+    let pair: [u8; 2] = drive.as_bytes().try_into().ok()?;
+    pair.is_ascii().then(|| u16::from_le_bytes(pair).into())
 }
 
 pub(crate) struct Query {
@@ -1246,17 +1277,26 @@ struct Directory {
     end: u32,
     original_end: u32,
     folded_end: u32,
-    excluded: u32,
+    flags: u32,
+}
+
+const DIR_EXCLUDED: u32 = 1;
+const DIR_DRIVE_SHIFT: u32 = 8;
+
+#[derive(Default)]
+struct Prefixes {
+    ascii: Vec<u8>,
+    folded: Vec<u8>,
 }
 
 pub(crate) struct Names {
     entries: Data<Entry>,
     names: Data<u8>,
     directories: Data<Directory>,
-    prefixes: Data<u8>,
+    directory_entries: Data<u32>,
+    prefixes: OnceLock<Option<Prefixes>>,
+    original_prefixes: OnceLock<Vec<u8>>,
     original_names: Data<u8>,
-    original_prefixes: Data<u8>,
-    folded_prefixes: Data<u8>,
     extensions: Extensions,
     stored_attributes: bool,
     path_order: OnceLock<Data<u32>>,
@@ -1290,10 +1330,11 @@ impl Names {
             let id: i64 = row.get(0)?;
             let path = row.get_ref(1)?.as_str()?;
             let slot = cache.push_directory(path)?;
-            directory_bytes = cache.prefixes.len()
-                + cache.original_prefixes.len()
-                + cache.folded_prefixes.len()
-                + cache.directories.len() * (size_of::<Directory>() + 48);
+            let prefixes = cache.prefixes();
+            directory_bytes = prefixes.ascii.len()
+                + cache.original_prefixes.get().unwrap().len()
+                + prefixes.folded.len()
+                + cache.directories.len() * (size_of::<Directory>() + size_of::<u32>() + 48);
             ensure!(
                 directory_bytes < budget - entry_bytes,
                 "Search cache exceeds memory budget"
@@ -1303,6 +1344,7 @@ impl Names {
         drop(rows);
         drop(dirs);
 
+        cache.directory_entries.vec().resize(cache.directories.len(), 0);
         cache.entries.vec().try_reserve_exact(count)?;
         let name_budget = (budget - entry_bytes - directory_bytes).min(u32::MAX as usize);
         cache
@@ -1316,6 +1358,12 @@ impl Names {
         while let Some(row) = rows.next()? {
             if cache.entries.len() % 4096 == 0 {
                 ensure!(!cancel.load(Relaxed), "Cancelled");
+            }
+            if row.get::<_, u32>(2)? & 16 != 0 {
+                let id: i64 = row.get(0)?;
+                let slot = *slots.get(&id).context("Missing directory")?;
+                cache.directory_entries.vec()[slot as usize] =
+                    u32::try_from(cache.entries.len())?;
             }
             let parent: i64 = row.get(1)?;
             let directory = *slots
@@ -1331,10 +1379,10 @@ impl Names {
             entries: Vec::new().into(),
             names: Vec::new().into(),
             directories: vec![Directory::zeroed()].into(),
-            prefixes: Vec::new().into(),
+            directory_entries: Vec::new().into(),
+            prefixes: OnceLock::from(Some(Prefixes::default())),
+            original_prefixes: OnceLock::from(Vec::new()),
             original_names: Vec::new().into(),
-            original_prefixes: Vec::new().into(),
-            folded_prefixes: Vec::new().into(),
             extensions: Extensions::default(),
             stored_attributes,
             path_order: OnceLock::new(),
@@ -1433,32 +1481,34 @@ impl Names {
 
     fn push_directory(&mut self, path: &str) -> Result<u32> {
         let path = path.trim_end_matches('\\');
-        let start = self.prefixes.len();
-        let ascii = self.prefixes.vec();
+        let prefixes = self.prefixes.get_mut().unwrap().as_mut().unwrap();
+        let original = self.original_prefixes.get_mut().unwrap();
+        let ascii = &mut prefixes.ascii;
+        let start = ascii.len();
         ascii.extend_from_slice(path.as_bytes());
         ascii.push(b'\\');
         ascii[start..].make_ascii_lowercase();
         let lower = &ascii[start..ascii.len() - 1];
         if lower != path.as_bytes() {
-            self.original_prefixes
-                .vec()
-                .extend_from_slice(path.as_bytes());
-            self.original_prefixes.vec().push(b'\\');
+            original.extend_from_slice(path.as_bytes());
+            original.push(b'\\');
         }
         if !path.is_ascii() {
             let folded = path.to_lowercase();
             if folded.as_bytes() != lower {
-                self.folded_prefixes
-                    .vec()
-                    .extend_from_slice(folded.as_bytes());
-                self.folded_prefixes.vec().push(b'\\');
+                prefixes.folded.extend_from_slice(folded.as_bytes());
+                prefixes.folded.push(b'\\');
             }
         }
+        let drive = ascii[start..]
+            .first_chunk::<2>()
+            .map_or(0, |pair| u16::from_le_bytes(*pair));
         let entry = Directory {
             end: u32::try_from(ascii.len())?,
-            original_end: u32::try_from(self.original_prefixes.len())?,
-            folded_end: u32::try_from(self.folded_prefixes.len())?,
-            excluded: dev_path(std::str::from_utf8(lower)?).into(),
+            original_end: u32::try_from(original.len())?,
+            folded_end: u32::try_from(prefixes.folded.len())?,
+            flags: (u32::from(drive) << DIR_DRIVE_SHIFT)
+                | u32::from(dev_path(std::str::from_utf8(lower)?)),
         };
         let slot = u32::try_from(self.directories.len())?;
         self.directories.vec().push(entry);
@@ -1485,37 +1535,138 @@ impl Names {
         });
     }
 
+    fn prepare_prefixes(&self) -> bool {
+        // A mapped cache stores each directory's filename and parent through its
+        // entry. Expand the shared paths once when a search needs path text.
+        self.prefixes
+            .get_or_init(|| self.expand_prefixes())
+            .is_some()
+    }
+
+    fn prepare_query_paths(&self, query: &Query, options: &Options) -> bool {
+        for term in query.groups.iter().flatten() {
+            match &term.test {
+                Test::Drive(drive) if ascii_drive(drive).is_none() => {
+                    if !self.prepare_prefixes() {
+                        return false;
+                    }
+                }
+                Test::Text(pattern) if term.path => {
+                    if !self.prepare_prefixes() {
+                        return false;
+                    }
+                    if options.case || matches!(pattern, Pattern::Regex(_)) {
+                        self.original_prefixes
+                            .get_or_init(|| self.expand_original_prefixes());
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn expand_prefixes(&self) -> Option<Prefixes> {
+        let last = self.directories.last()?;
+        let mut prefixes = Prefixes {
+            ascii: Vec::with_capacity(last.end as usize),
+            folded: Vec::with_capacity(last.folded_end as usize),
+        };
+        for (slot, &entry) in self.directory_entries.iter().enumerate().skip(1) {
+            let i = entry as usize;
+            let entry = self.entries.get(i)?;
+            let parent = entry.directory as usize;
+            if parent >= slot || entry.attributes & 16 == 0 {
+                return None;
+            }
+            let normalized = trim_backslashes(self.name(i));
+            let alternate = entry.flag(ALT_NAME);
+            let name = if alternate {
+                trim_backslashes(self.original_name(i))
+            } else {
+                normalized
+            };
+            let ascii = self.prefix_range(slot, |d| d.end).len();
+            let original = self.prefix_range(slot, |d| d.original_end).len();
+            let folded = self.prefix_range(slot, |d| d.folded_end).len();
+            let parent_ascii = self.prefix_range(parent, |d| d.end);
+            if ascii != parent_ascii.len() + name.len() + 1 || (original != 0 && original != ascii) {
+                return None;
+            }
+            prefixes.ascii.extend_from_within(parent_ascii.clone());
+            let component = prefixes.ascii.len();
+            prefixes.ascii.extend_from_slice(name);
+            if alternate {
+                prefixes.ascii[component..].make_ascii_lowercase();
+            }
+            prefixes.ascii.push(b'\\');
+            if folded != 0 {
+                let parent_folded = self.prefix_range(parent, |d| d.folded_end);
+                let parent_len = if parent_folded.is_empty() {
+                    parent_ascii.len()
+                } else {
+                    parent_folded.len()
+                };
+                if folded != parent_len + normalized.len() + 1 {
+                    return None;
+                }
+                append_prefix(
+                    &mut prefixes.folded,
+                    parent_folded,
+                    &prefixes.ascii[parent_ascii],
+                    normalized,
+                );
+            }
+        }
+        Some(prefixes)
+    }
+
+    fn expand_original_prefixes(&self) -> Vec<u8> {
+        let mut original =
+            Vec::with_capacity(self.directories.last().unwrap().original_end as usize);
+        for (slot, &i) in self.directory_entries.iter().enumerate().skip(1) {
+            if !self.prefix_range(slot, |d| d.original_end).is_empty() {
+                let i = i as usize;
+                let parent = self.entries[i].directory as usize;
+                append_prefix(
+                    &mut original,
+                    self.prefix_range(parent, |d| d.original_end),
+                    &self.prefixes().ascii[self.prefix_range(parent, |d| d.end)],
+                    trim_backslashes(self.original_name(i)),
+                );
+            }
+        }
+        original
+    }
+
+    fn prefixes(&self) -> &Prefixes {
+        self.prefixes.get().and_then(Option::as_ref).unwrap()
+    }
+
+    fn prefix_range(&self, slot: usize, end: impl Fn(&Directory) -> u32) -> std::ops::Range<usize> {
+        let start = slot.checked_sub(1).map_or(0, |i| end(&self.directories[i]));
+        start as usize..end(&self.directories[slot]) as usize
+    }
+
     fn prefix(&self, slot: u32) -> &[u8] {
-        let slot = slot as usize;
-        let start = slot
-            .checked_sub(1)
-            .map_or(0, |prev| self.directories[prev].end as usize);
-        &self.prefixes[start..self.directories[slot].end as usize]
+        &self.prefixes().ascii[self.prefix_range(slot as usize, |d| d.end)]
     }
 
     fn original_prefix(&self, slot: u32) -> &[u8] {
-        let i = slot as usize;
-        let start = i
-            .checked_sub(1)
-            .map_or(0, |p| self.directories[p].original_end);
-        let end = self.directories[i].original_end;
-        if start == end {
+        let range = self.prefix_range(slot as usize, |d| d.original_end);
+        if range.is_empty() {
             self.prefix(slot)
         } else {
-            &self.original_prefixes[start as usize..end as usize]
+            &self.original_prefixes.get().unwrap()[range]
         }
     }
 
     fn folded_prefix(&self, slot: u32) -> &[u8] {
-        let i = slot as usize;
-        let start = i
-            .checked_sub(1)
-            .map_or(0, |p| self.directories[p].folded_end);
-        let end = self.directories[i].folded_end;
-        if start == end {
+        let range = self.prefix_range(slot as usize, |d| d.folded_end);
+        if range.is_empty() {
             self.prefix(slot)
         } else {
-            &self.folded_prefixes[start as usize..end as usize]
+            &self.prefixes().folded[range]
         }
     }
 
@@ -1722,6 +1873,23 @@ impl Names {
             }
         })
     }
+}
+
+fn trim_backslashes(mut name: &[u8]) -> &[u8] {
+    while let Some(prefix) = name.strip_suffix(b"\\") {
+        name = prefix;
+    }
+    name
+}
+
+fn append_prefix(bytes: &mut Vec<u8>, parent: std::ops::Range<usize>, ascii: &[u8], name: &[u8]) {
+    if parent.is_empty() {
+        bytes.extend_from_slice(ascii);
+    } else {
+        bytes.extend_from_within(parent);
+    }
+    bytes.extend_from_slice(name);
+    bytes.push(b'\\');
 }
 
 fn dev_path(path: &str) -> bool {
@@ -2057,6 +2225,61 @@ mod tests {
         };
         assert!(Names::query("report", &invalid).is_none());
         assert!(search::plan(&db, "report", &invalid, None).is_err());
+    }
+
+    #[test]
+    fn saved_directory_paths_share_parent_entries() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("index.db");
+        let db = Connection::open(&path).unwrap();
+        index::schema(&db).unwrap();
+        index::finish(&db, false).unwrap();
+        let root = add(&db, 0, r"C:\", 16);
+        let upper = add(&db, root, "İstanbul", 16);
+        let plain = add(&db, upper, "archive", 16);
+        let nested = add(&db, plain, "ΣΟΣ", 16);
+        let left = add(&db, nested, "README.txt", 0);
+        let right = add(&db, upper, "README.txt", 0);
+
+        let cancel = AtomicBool::default();
+        let budget = 1024 * 1024;
+        let original = Names::load(&db, 6, &cancel, budget).unwrap();
+        original.prepare_path_order(&cancel);
+        file::save(&path, 0, &original, &cancel).unwrap();
+        let (_, mapped) = file::latest(&path, 0, budget).unwrap();
+        assert!(mapped.prefixes.get().is_none());
+        assert_eq!(mapped.directory_entries.len(), 5);
+        let view = View {
+            base: Arc::new(mapped),
+            overlay: None,
+            revision: 0,
+        };
+        let find = |query, sort, case| {
+            let options = Options {
+                sort,
+                case,
+                ..Default::default()
+            };
+            let query = Names::query(query, &options).unwrap();
+            let mut hits = Vec::new();
+            assert!(view
+                .stream(&query, &options, &cancel, 48, None, |id| {
+                    hits.push(id);
+                    Ok(())
+                })
+                .unwrap());
+            hits
+        };
+        assert_eq!(find("README", "path".into(), false), [left, right]);
+        let mapped = &view.base;
+        assert!(mapped.prefixes.get().is_none());
+        assert_eq!(find(r"path:archive\ΣΟΣ\README", "name".into(), true), [left]);
+        for id in [left, right] {
+            let slot = mapped.entries[mapped.position(id).unwrap()].directory;
+            assert_eq!(mapped.prefix(slot), original.prefix(slot));
+            assert_eq!(mapped.original_prefix(slot), original.original_prefix(slot));
+            assert_eq!(mapped.folded_prefix(slot), original.folded_prefix(slot));
+        }
     }
 
     #[test]

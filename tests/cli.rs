@@ -423,7 +423,7 @@ fn compaction_reclaims_pages_and_preserves_search_index() {
             .unwrap(),
         "ok"
     );
-    let cache = compacted.with_extension(format!("db.search-v3-{stamp}"));
+    let cache = compacted.with_extension(format!("db.search-v4-{stamp}"));
     assert!(cache.is_file());
     assert_eq!([ok(&home, &simple), ok(&home, &advanced)], before);
     assert!(!source.exists());

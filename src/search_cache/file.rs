@@ -8,29 +8,25 @@ use std::{
     io::{BufWriter, Write},
     marker::PhantomData,
     ops::{Deref, Range},
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    ptr::null_mut,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
-use windows_sys::Win32::{
-    Storage::FileSystem::{COMPRESSION_FORMAT_DEFAULT, FILE_SHARE_DELETE, FILE_SHARE_READ},
-    System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_COMPRESSION},
-};
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct Header {
     magic: [u8; 8],
-    lengths: [u64; 9],
+    lengths: [u64; 6],
     attributes: u64,
 }
 
-const MAGIC: [u8; 8] = *b"RSLNAME3";
-const SUFFIX: &str = ".search-v3-";
+const MAGIC: [u8; 8] = *b"RSLNAME4";
+const SUFFIX: &str = ".search-v4-";
 
 pub(super) struct MappedFile {
     bytes: Mmap,
@@ -119,10 +115,10 @@ pub(super) fn latest(db: &Path, revision: i64, budget: usize) -> Option<(i64, Na
     if file.metadata().ok()?.len() > budget as u64 {
         return None;
     }
-    read(file).ok().map(|names| (stamp, names))
+    read(file, budget).ok().map(|names| (stamp, names))
 }
 
-fn read(file: File) -> Result<Names> {
+fn read(file: File, budget: usize) -> Result<Names> {
     // Search files are published atomically under immutable, versioned names.
     // The open handle denies concurrent writes for the life of the mapping.
     let map = Arc::new(MappedFile {
@@ -144,20 +140,15 @@ fn read(file: File) -> Result<Names> {
         entry_count,
         name_bytes,
         directory_count,
-        prefix_bytes,
         original_name_bytes,
-        original_prefix_bytes,
-        folded_prefix_bytes,
         order_count,
         extension_bytes_len,
     ] = header.lengths;
     let entries = section::<Entry>(&map, &mut offset, entry_count)?;
     let names = section::<u8>(&map, &mut offset, name_bytes)?;
     let directories = section::<Directory>(&map, &mut offset, directory_count)?;
-    let prefixes = section::<u8>(&map, &mut offset, prefix_bytes)?;
+    let directory_entries = section::<u32>(&map, &mut offset, directory_count)?;
     let original_names = section::<u8>(&map, &mut offset, original_name_bytes)?;
-    let original_prefixes = section::<u8>(&map, &mut offset, original_prefix_bytes)?;
-    let folded_prefixes = section::<u8>(&map, &mut offset, folded_prefix_bytes)?;
     let order = section::<u32>(&map, &mut offset, order_count)?;
     let encoded = section::<u8>(&map, &mut offset, extension_bytes_len)?;
     let mut ranges = Vec::new();
@@ -193,7 +184,7 @@ fn read(file: File) -> Result<Names> {
         order: extension_order,
     };
     ensure!(
-        offset <= map.bytes.len() && !directories.is_empty() && order.len() == entries.len(),
+        offset == map.bytes.len() && !directories.is_empty() && order.len() == entries.len(),
         "Invalid search cache lengths"
     );
     let mut last_id = None;
@@ -214,41 +205,44 @@ fn read(file: File) -> Result<Names> {
         last_end = entry.end;
         last_original = entry.original_end;
     }
-    let mut last_end = 0;
-    let mut last_original = 0;
-    let mut last_folded = 0;
-    for dir in directories.iter() {
-        ensure!(
-            dir.end >= last_end
-                && dir.end as usize <= prefixes.len()
-                && dir.original_end >= last_original
-                && dir.original_end as usize <= original_prefixes.len()
-                && dir.folded_end >= last_folded
-                && dir.folded_end as usize <= folded_prefixes.len(),
-            "Invalid directory prefix"
-        );
-        last_end = dir.end;
-        last_original = dir.original_end;
-        last_folded = dir.folded_end;
-    }
+    let last = directories.last().unwrap();
+    ensure!(
+        (last.end as usize)
+            .saturating_add(last.original_end as usize)
+            .saturating_add(last.folded_end as usize)
+            <= budget.saturating_sub(offset),
+        "Directory prefixes exceed memory budget"
+    );
     ensure!(
         order.iter().all(|&i| (i as usize) < entries.len()),
         "Invalid search cache order"
+    );
+    let root = &directories[0];
+    ensure!(
+        root.end == 0 && root.original_end == 0 && root.folded_end == 0,
+        "Invalid root"
+    );
+    ensure!(
+        directories.windows(2).all(|pair| {
+            pair[0].end <= pair[1].end
+                && pair[0].original_end <= pair[1].original_end
+                && pair[0].folded_end <= pair[1].folded_end
+        }),
+        "Invalid directory prefix"
     );
     Ok(Names {
         entries,
         names,
         directories,
-        prefixes,
+        directory_entries,
+        prefixes: OnceLock::new(),
+        original_prefixes: OnceLock::new(),
         original_names,
-        original_prefixes,
-        folded_prefixes,
         extensions,
         stored_attributes: header.attributes == 1,
         path_order: OnceLock::from(order),
     })
 }
-
 fn section<T: Pod>(map: &Arc<MappedFile>, offset: &mut usize, count: u64) -> Result<Data<T>> {
     let start = offset.next_multiple_of(8);
     let len = usize::try_from(count)?
@@ -266,7 +260,7 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
     let mut temp = config::temp_file(db.parent().context("Missing index directory")?)?;
     // The filesystem decompresses pages as they are mapped. Unsupported volumes
     // keep the same file layout and use ordinary uncompressed writes.
-    enable_compression(temp.as_file());
+    config::enable_compression(temp.as_file());
     let mut extensions = Vec::new();
     for id in 1..=u32::try_from(names.extensions.len())? {
         let ext = names.extensions.name(id).context("Invalid extension")?;
@@ -281,10 +275,7 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
                 names.entries.len(),
                 names.names.len(),
                 names.directories.len(),
-                names.prefixes.len(),
                 names.original_names.len(),
-                names.original_prefixes.len(),
-                names.folded_prefixes.len(),
                 order.len(),
                 extensions.len(),
             ]
@@ -296,10 +287,8 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
             bytemuck::cast_slice::<_, u8>(&names.entries),
             &names.names,
             bytemuck::cast_slice::<_, u8>(&names.directories),
-            &names.prefixes,
+            bytemuck::cast_slice::<_, u8>(&names.directory_entries),
             &names.original_names,
-            &names.original_prefixes,
-            &names.folded_prefixes,
             bytemuck::cast_slice::<_, u8>(&order[..]),
             &extensions,
         ];
@@ -323,28 +312,10 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
             let _ = fs::remove_file(file);
         }
     }
-    for prefix in [".search-", ".search-v2-"] {
+    for prefix in [".search-", ".search-v2-", ".search-v3-"] {
         for (_, file) in files(db, prefix) {
             let _ = fs::remove_file(file);
         }
     }
     Ok(())
-}
-
-fn enable_compression(file: &File) {
-    let format = COMPRESSION_FORMAT_DEFAULT;
-    let mut returned = 0;
-    // The handle and buffers remain valid for the synchronous call.
-    unsafe {
-        DeviceIoControl(
-            file.as_raw_handle(),
-            FSCTL_SET_COMPRESSION,
-            (&format as *const u16).cast(),
-            size_of::<u16>() as u32,
-            null_mut(),
-            0,
-            &mut returned,
-            null_mut(),
-        );
-    }
 }
