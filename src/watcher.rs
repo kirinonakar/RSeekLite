@@ -24,7 +24,20 @@ use std::{
 pub fn status(msg: &str) {
     if let Ok(home) = config::home() {
         let _ = fs::create_dir_all(&home);
-        let _ = config::atomic_write(&home.join("engine.txt"), msg.as_bytes());
+        let file = home.join("engine.txt");
+        if !fs::read(&file).is_ok_and(|v| v == msg.as_bytes()) {
+            let _ = config::atomic_write(&file, msg.as_bytes());
+        }
+    }
+}
+pub fn index_changed() {
+    if let Ok(home) = config::home()
+        && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+    {
+        let _ = config::atomic_write(
+            &home.join("index-update.txt"),
+            now.as_nanos().to_string().as_bytes(),
+        );
     }
 }
 pub fn refresh(db: &Connection, c: &Config, p: &Path) -> Result<()> {
@@ -210,6 +223,7 @@ fn offline(c: &Config, roots: &[std::path::PathBuf]) -> Result<()> {
                 tx.execute_batch("SAVEPOINT recover_volume")?;
                 if ntfs::build(&tx, c, root).ok().flatten().is_some() {
                     tx.execute_batch("RELEASE recover_volume")?;
+                    ntfs::finish_initial(&tx, c, root)?;
                     tx.commit()?;
                     continue;
                 }
@@ -435,6 +449,7 @@ fn session(
     }
     drop(_broker);
     status("Ready");
+    index_changed();
     let mut next = Instant::now() + Duration::from_secs(300);
     loop {
         if stopping() {
@@ -449,6 +464,7 @@ fn session(
             Ok(Msg::Rescan) => {
                 offline(&c, &c.targets)?;
                 status("Ready");
+                index_changed();
             }
             Ok(Msg::Wake) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(false),
@@ -456,6 +472,7 @@ fn session(
                 next = Instant::now() + Duration::from_secs(300);
                 offline(&c, &unsupported)?;
                 status("Ready");
+                index_changed();
             }
         }
         if stopping() {
@@ -467,7 +484,7 @@ fn session(
         }
         let Pending {
             mut paths,
-            mut moves,
+            moves,
             rescan,
         } = std::mem::take(&mut *pending.lock().unwrap());
         if !rescan.is_empty() {
@@ -475,6 +492,7 @@ fn session(
             offline(&c, &roots)?;
             paths.retain(|p| !roots.iter().any(|r| index::within(p, r)));
             status("Ready");
+            index_changed();
         }
         if paths.is_empty() {
             continue;
@@ -482,12 +500,6 @@ fn session(
         let _lock = index::lock(&c)?;
         let mut db = index::writer(&c)?;
         let txn = db.transaction()?;
-        for root in &c.targets {
-            if paths.iter().any(|p| index::within(p, root)) && ntfs::catch_up(&txn, &c, root)? {
-                paths.retain(|p| !index::within(p, root));
-                moves.retain(|(p, _)| !index::within(p, root));
-            }
-        }
         for (old, new) in moves {
             relocate(&txn, &c, &old, &new)?;
         }
@@ -498,6 +510,7 @@ fn session(
         txn.commit()?;
         if changed {
             status("Ready");
+            index_changed();
         }
     }
 }

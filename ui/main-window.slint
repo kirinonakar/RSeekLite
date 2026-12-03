@@ -1,4 +1,4 @@
-import { LineEdit, Button, CheckBox, ComboBox, ListView, Palette, ScrollView } from "std-widgets.slint";
+import { LineEdit, Button, CheckBox, ComboBox, ListView, Palette, TabWidget } from "std-widgets.slint";
 export struct FileRow { name:string, path:string, size:string, date:string, icon:image, selected:bool }
 export struct DriveChoice {path:string,excluded:bool}
 export struct Column { label:string, width:length, shown:bool }
@@ -9,15 +9,47 @@ component Heading inherits Rectangle {
     Rectangle { x:parent.width - 1px; width:1px; background:Palette.border; }
     TouchArea { x:parent.width - 6px; width:6px; mouse-cursor:ew-resize; moved=>{if(self.pressed){root.resize(self.mouse-x - self.pressed-x);}} }
 }
+component SettingLabel inherits Text {
+    width:170px;
+    vertical-alignment:center;
+    color:Palette.foreground;
+    overflow:elide;
+}
+
+component SettingsPage inherits VerticalLayout {
+    padding-left:16px; padding-right:16px;
+    padding-top:12px; padding-bottom:12px;
+    spacing:5px;
+    alignment:start;
+    @children
+}
+
 export component MainWindow inherits Window {
     title:"RSeekLite"; icon:@image-url("../app.png"); preferred-width:980px; preferred-height:620px; min-width:600px; min-height:380px;
-    default-font-family:"Segoe UI"; default-font-size:13px; background:Palette.background;
+    default-font-family:root.font-family; default-font-size:13px; background:Palette.background;
     in-out property <int> language:0;
     in property <bool> system-ko;
     out property <bool> ko: language==1 || (language==0 && system-ko);
     out property <color> canvas-color:Palette.background;
     out property <length> results-top:results.absolute-position.y;
-    out property <length> settings-inset:first-setting.absolute-position.y - pane.absolute-position.y;
+    in property <string> font-family:"Segoe UI";
+    in property <[string]> font-choices;
+    in-out property <int> font-choice;
+    out property <bool> settings-footer-visible:settings-footer.visible && settings-footer.width>0px && settings-footer.absolute-position.y+settings-footer.height<=status-bar.absolute-position.y+1px;
+    out property <bool> settings-actions-aligned:
+        settings-divider.absolute-position.y == settings-footer.absolute-position.y
+        && back-button.absolute-position.y >= settings-divider.absolute-position.y + settings-divider.height
+        && back-button.absolute-position.y == save-button.absolute-position.y
+        && back-button.height == save-button.height
+        && save-button.absolute-position.y + save-button.height <= settings-footer.absolute-position.y + settings-footer.height
+        && back-button.absolute-position.x + back-button.width < save-button.absolute-position.x;
+    in-out property <int> settings-tab <=> settings-tabs.current-index;
+    out property <bool> settings-content-fits:
+        (root.settings-tab == 0 ? index-end.absolute-position.y
+        : root.settings-tab == 1 ? drives-end.absolute-position.y
+        : root.settings-tab == 2 ? appearance-end.absolute-position.y
+        : root.settings-tab == 3 ? behavior-end.absolute-position.y
+        : performance-end.absolute-position.y) <= settings-footer.absolute-position.y;
     callback native-theme(int);
     in-out property <string> query <=> input.text;
     in-out property <bool> body-enabled;
@@ -135,28 +167,146 @@ export component MainWindow inherits Window {
             }}
         }
         }
-        settings-view := ScrollView { visible:root.settings; x:0px;y:0px;width:pane.width;height:pane.height;VerticalLayout { padding:10px;spacing:6px;alignment:start;
-            first-setting := CheckBox {text:root.ko?"연결된 드라이브 전체 색인":"Index connected drives";checked<=>root.all-drives;}
-            Text {text:root.ko?"색인에서 제외할 드라이브":"Drives to exclude from indexing";color:Palette.foreground;}
-            HorizontalLayout { alignment:start;spacing:8px;for d[i] in root.drive-choices: CheckBox{text:d.path;checked:d.excluded;toggled=>{root.drive-choices[i].excluded=self.checked;}} }
-            HorizontalLayout {Text {text:root.ko?"추가 폴더 ( | 로 구분)":"Additional folders (separate with |)";vertical-alignment:center;} LineEdit{text<=>root.roots;horizontal-stretch:1;} }
-            HorizontalLayout {Text {text:root.ko?"제외 경로":"Excluded paths";vertical-alignment:center;}LineEdit{text<=>root.excludes;horizontal-stretch:1;} }
-            HorizontalLayout {Text {text:root.ko?"인덱스 저장 폴더":"Index folder";vertical-alignment:center;}LineEdit{text<=>root.store-path;horizontal-stretch:1;} }
-            HorizontalLayout {Text{text:root.ko?"언어 / 테마":"Language / Theme";vertical-alignment:center;}ComboBox{model:root.ko?["Windows 표시 언어","한국어","English"]:["Windows language","한국어","English"];current-index<=>root.language;}
-                ComboBox{model:root.ko?["시스템 설정 따름","라이트","다크"]:["System","Light","Dark"];current-index<=>root.theme;} ComboBox{model:root.ko?["소프트웨어","GPU (OpenGL)"]:["Software","GPU (OpenGL)"];current-index<=>root.renderer;} }
-            HorizontalLayout {Text{text:root.ko?"성능 모드":"Performance";vertical-alignment:center;}ComboBox{model:root.ko?["저메모리","균형","고성능"]:["Low Memory","Balanced","High Performance"];current-index<=>root.mode;}
-                Text{text:root.ko?"전역 단축키":"Hotkey";vertical-alignment:center;}LineEdit{text<=>root.hotkey;} }
-            HorizontalLayout {CheckBox{text:root.ko?"Windows 시작 시 트레이 실행":"Start in tray at sign-in";checked<=>root.startup;}CheckBox{text:root.ko?"시작 시 창 숨기기":"Start hidden";checked<=>root.hidden-start;} }
-            HorizontalLayout {CheckBox{text:root.ko?"닫으면 트레이로":"Close to tray";checked<=>root.close-tray;}CheckBox{text:root.ko?"Esc로 트레이 이동":"Esc to tray";checked<=>root.esc-tray;}CheckBox{text:root.ko?"항상 위에":"Always on top";checked<=>root.top;} }
-            HorizontalLayout { Text{text:root.ko?"검색 캐시 (MiB)":"Cache (MiB)";} LineEdit{text<=>root.cache-mib;} Text{text:root.ko?"아이콘 캐시 (개)":"Icon cache";}LineEdit{text<=>root.icon-cache;} Text{text:root.ko?"정렬 스레드":"Sort threads";}LineEdit{text<=>root.threads;} }
-            HorizontalLayout {Text{text:root.ko?"UI 유지 (초)":"Keep UI (seconds)";} LineEdit{text<=>root.retention;} CheckBox{text:root.ko?"숨기면 검색 매핑 해제":"Release mappings on hide";checked<=>root.release-maps;} }
-            HorizontalLayout {Text{text:root.ko?"WAL 병합 (페이지)":"WAL checkpoint (pages)";} LineEdit{text<=>root.checkpoint;} }
-            HorizontalLayout {CheckBox{text:root.ko?"트라이그램 역색인":"Trigram index";checked<=>root.grams;}CheckBox{text:root.ko?"크기":"Size";checked<=>root.sizes;}CheckBox{text:root.ko?"수정 날짜":"Modified";checked<=>root.dates;}CheckBox{text:root.ko?"속성":"Attributes";checked<=>root.attrs;} }
-            HorizontalLayout {for col[i] in root.columns: CheckBox{text:col.label;checked:col.shown;enabled:i!=0;toggled=>{root.action("column-"+i);}}}
-            HorizontalLayout { alignment:end;Button{text:root.ko?"돌아가기":"Back";clicked=>{root.action("cancel-settings");}}Button{text:root.ko?"설정 저장":"Save settings";clicked=>{root.save-config();}} }
-        } }
+        Rectangle {
+            visible:root.settings;
+            x:0px; y:0px;
+            width:pane.width; height:pane.height;
+            settings-tabs := TabWidget {
+                x:0px; y:0px;
+                width:parent.width;
+                height:max(0px,parent.height - settings-footer.height);
+
+                index-tab := Tab {
+                    title:root.ko?"색인":"Index";
+                    SettingsPage {
+                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"추가 폴더 ( | 로 구분)":"Additional folders (use |)";}LineEdit{text<=>root.roots;horizontal-stretch:1;}}
+                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"제외 경로":"Excluded paths";}LineEdit{text<=>root.excludes;horizontal-stretch:1;}}
+                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"색인 저장 폴더":"Index folder";}LineEdit{text<=>root.store-path;horizontal-stretch:1;}}
+                        HorizontalLayout {alignment:start;spacing:12px;
+                            CheckBox{text:root.ko?"크기":"Size";checked<=>root.sizes;}
+                            CheckBox{text:root.ko?"수정 날짜":"Modified";checked<=>root.dates;}
+                            CheckBox{text:root.ko?"속성":"Attributes";checked<=>root.attrs;}
+                        }
+                        CheckBox{text:root.ko?"검색 가속 (색인 용량 증가)":"Accelerate search (larger index)";checked<=>root.grams;}
+                        index-end := Rectangle {height:0px;}
+                    }
+                }
+
+                drives-tab := Tab {
+                    title:root.ko?"드라이브":"Drives";
+                    SettingsPage {
+                        CheckBox{text:root.ko?"연결된 드라이브 전체 색인":"Index connected drives";checked<=>root.all-drives;}
+                        Text{text:root.ko?"제외할 드라이브":"Excluded drives";color:Palette.foreground;}
+                        for row in Math.ceil(root.drive-choices.length / 7.0): HorizontalLayout {
+                            alignment:start; spacing:4px;
+                            for col in 7: Rectangle {
+                                width:68px; height:32px;
+                                property <int> drive-index:row * 7 + col;
+                                if self.drive-index < root.drive-choices.length: CheckBox {
+                                    text:root.drive-choices[parent.drive-index].path;
+                                    checked:root.drive-choices[parent.drive-index].excluded;
+                                    toggled=>{root.drive-choices[parent.drive-index].excluded=self.checked;}
+                                }
+                            }
+                        }
+                        drives-end := Rectangle {height:0px;}
+                    }
+                }
+
+                appearance-tab := Tab {
+                    title:root.ko?"화면":"Appearance";
+                    SettingsPage {
+                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"언어":"Language";}
+                            ComboBox{model:root.ko?["Windows 표시 언어","한국어","English"]:["Windows language","한국어","English"];current-index<=>root.language;horizontal-stretch:1;}
+                        }
+                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"테마":"Theme";}
+                            ComboBox{model:root.ko?["시스템 설정 따름","라이트","다크"]:["System","Light","Dark"];current-index<=>root.theme;horizontal-stretch:1;}
+                        }
+                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"폰트":"Font";}
+                            ComboBox{model:root.font-choices;current-index<=>root.font-choice;horizontal-stretch:1;}
+                        }
+                        HorizontalLayout {alignment:start;spacing:12px;
+                            for col[i] in root.columns: CheckBox{text:col.label;checked:col.shown;enabled:i!=0;toggled=>{root.action("column-"+i);}}
+                        }
+                        appearance-end := Rectangle {height:0px;}
+                    }
+                }
+
+                behavior-tab := Tab {
+                    title:root.ko?"동작":"Behavior";
+                    SettingsPage {
+                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"전역 단축키":"Hotkey";}LineEdit{text<=>root.hotkey;horizontal-stretch:1;}}
+                        CheckBox{text:root.ko?"Windows 시작 시 트레이 자동 실행":"Start in tray at sign-in";checked<=>root.startup;}
+                        CheckBox{text:root.ko?"시작 시 창 숨기기":"Start hidden";checked<=>root.hidden-start;}
+                        CheckBox{text:root.ko?"닫으면 트레이로":"Close to tray";checked<=>root.close-tray;}
+                        CheckBox{text:root.ko?"Esc로 트레이 이동":"Esc to tray";checked<=>root.esc-tray;}
+                        CheckBox{text:root.ko?"항상 위에":"Always on top";checked<=>root.top;}
+                        behavior-end := Rectangle {height:0px;}
+                    }
+                }
+
+                performance-tab := Tab {
+                    title:root.ko?"성능":"Performance";
+                    SettingsPage {
+                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"성능 모드":"Performance mode";}
+                            ComboBox{model:root.ko?["저메모리","균형","고성능"]:["Low Memory","Balanced","High Performance"];current-index<=>root.mode;horizontal-stretch:1;}
+                        }
+                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"렌더러":"Renderer";}
+                            ComboBox{model:root.ko?["소프트웨어","GPU (OpenGL)"]:["Software","GPU (OpenGL)"];current-index<=>root.renderer;horizontal-stretch:1;}
+                        }
+                        HorizontalLayout {spacing:8px;
+                            SettingLabel{text:root.ko?"검색 캐시 (MiB)":"Cache (MiB)";}LineEdit{width:80px;text<=>root.cache-mib;}
+                            Rectangle{horizontal-stretch:1;}
+                            SettingLabel{text:root.ko?"아이콘 캐시 (개)":"Icon cache";}LineEdit{width:80px;text<=>root.icon-cache;}
+                        }
+                        HorizontalLayout {spacing:8px;
+                            SettingLabel{text:root.ko?"정렬 스레드":"Sort threads";}LineEdit{width:80px;text<=>root.threads;}
+                            Rectangle{horizontal-stretch:1;}
+                            SettingLabel{text:root.ko?"UI 유지 (초)":"Keep UI (seconds)";}LineEdit{width:80px;text<=>root.retention;}
+                        }
+                        HorizontalLayout {spacing:8px;alignment:start;SettingLabel{text:root.ko?"WAL 병합 (페이지)":"WAL checkpoint (pages)";}LineEdit{width:80px;text<=>root.checkpoint;}}
+                        CheckBox{text:root.ko?"숨기면 검색 매핑 해제":"Release mappings on hide";checked<=>root.release-maps;}
+                        performance-end := Rectangle {height:0px;}
+                    }
+                }
+            }
+
+            settings-footer := Rectangle {
+                x:0px;
+                width:parent.width;
+                height:49px;
+                y:parent.height - self.height;
+                visible:root.settings;
+                background:Palette.alternate-background;
+                VerticalLayout {
+                    settings-divider := Rectangle {
+                        height:1px;
+                        background:Palette.border;
+                    }
+                    HorizontalLayout {
+                        padding-left:16px;
+                        padding-right:16px;
+                        padding-top:8px;
+                        padding-bottom:8px;
+                        spacing:8px;
+                        alignment:end;
+                        back-button := Button {
+                            min-width:88px;
+                            text:root.ko?"돌아가기":"Back";
+                            clicked=>{root.action("cancel-settings");}
+                        }
+                        save-button := Button {
+                            min-width:104px;
+                            primary:true;
+                            text:root.ko?"설정 저장":"Save settings";
+                            clicked=>{root.save-config();}
+                        }
+                    }
+                }
+            }
         }
-        Rectangle {height:25px;background:Palette.alternate-background;
+        }
+        status-bar := Rectangle {height:25px;background:Palette.alternate-background;
             HorizontalLayout {padding-left:8px;padding-right:8px;Text{text:root.status;vertical-alignment:center;overflow:elide;horizontal-stretch:1;}
                 Text{text:root.engine-status;vertical-alignment:center;} }
         }

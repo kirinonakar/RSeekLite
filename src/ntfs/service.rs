@@ -409,7 +409,7 @@ fn reply(pipe: &mut File) -> Result<()> {
 }
 fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> {
     ensure!(
-        &req[..4] == b"RSL1" && req[5].is_ascii_uppercase() && matches!(req[4], b'E' | b'J'),
+        &req[..4] == b"RSL1" && req[5].is_ascii_uppercase() && matches!(req[4], b'E' | b'J' | b'H'),
         "Invalid request"
     );
     let op = req[4];
@@ -496,7 +496,7 @@ fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> 
             })?;
         }
         cursor = j.next;
-    } else {
+    } else if op == b'J' {
         while cursor < j.next {
             let mut args = [0; 40];
             args[..8].copy_from_slice(&cursor.to_le_bytes());
@@ -526,7 +526,7 @@ fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> 
         }
     }
     w.write_all(&[0])?;
-    w.write_all(&cursor.to_le_bytes())?;
+    w.write_all(&if op == b'H' { j.next } else { cursor }.to_le_bytes())?;
     w.flush()?;
     Ok(())
 }
@@ -573,7 +573,7 @@ fn receive(
     );
     let mut req = [0; 30];
     req[..4].copy_from_slice(b"RSL1");
-    req[4] = if state.is_some() { b'J' } else { b'E' };
+    req[4] = if state.is_some() { b'J' } else { b'H' };
     req[5] = letter;
     if let Some((serial, id, cursor)) = state {
         req[6..14].copy_from_slice(&cursor.to_le_bytes());
@@ -648,61 +648,10 @@ fn receive(
         i64::from_le_bytes(tail),
     ))
 }
-pub(super) fn initial(db: &Connection, c: &Config, p: &Path) -> Result<u64> {
-    db.execute_batch(index::PARENT_INDEX)?;
-    let root = index::entry(db, c, p, 0, p.as_os_str(), &fs::metadata(p)?)?;
-    let mut parent = None;
-    let mut count = 0u64;
-    let mut last = Instant::now();
-    let (serial, journal, next) = receive(p, None, |kind, frn, attr, part, data| {
-        if kind == 1 {
-            parent = None;
-            if !index::excluded(c, part)
-                && let Some(id) = ensure_dir(db, c, p, part)?
-            {
-                db.execute(
-                    "INSERT OR IGNORE INTO refs VALUES(?,?,?)",
-                    params![root, frn as i64, id],
-                )?;
-                parent = Some((id, part.to_owned()));
-            }
-        } else if let Some((id, dir)) = &parent
-            && !index::excluded(c, &dir.join(part))
-        {
-            count += 1;
-            if count % 1024 == 0 && last.elapsed() >= Duration::from_millis(450) {
-                crate::watcher::status(&format!("Indexing {} {count}", p.display()));
-                last = Instant::now();
-            }
-            let [size, modified, created] = data.context("Missing entry metadata")?;
-            let child = index::upsert(
-                db,
-                *id,
-                part.as_os_str(),
-                if c.attributes {
-                    attr
-                } else {
-                    attr & (16 | 1024)
-                },
-                (c.sizes && attr & 16 == 0).then_some(size),
-                c.modified.then_some(modified),
-                Some(created),
-            )?;
-            if attr & 16 != 0 {
-                db.execute(
-                    "INSERT OR IGNORE INTO refs VALUES(?,?,?)",
-                    params![root, frn as i64, child],
-                )?;
-            }
-        }
-        Ok(())
-    })?;
-    db.execute(
-        "INSERT INTO volume VALUES(?,?,?,?,?)",
-        params![root, serial, journal, next, volume_guid(p)],
-    )?;
-    changes(db, c, p, root, (serial, journal, next))?;
-    Ok(db.query_row("WITH RECURSIVE tree(id) AS (VALUES(?) UNION ALL SELECT f.id FROM files f JOIN tree t ON f.parent=t.id) SELECT count(*) FROM tree",[root],|r|r.get(0))?)
+pub(super) fn checkpoint(p: &Path) -> Result<(i64, i64, i64)> {
+    receive(p, None, |_, _, _, _, _| {
+        bail!("Unexpected checkpoint payload")
+    })
 }
 pub(super) fn changes(
     db: &Connection,
@@ -721,7 +670,7 @@ pub(super) fn changes(
         Ok(())
     })?;
     db.execute(
-        "UPDATE volume SET next=? WHERE root=?",
+        "UPDATE volume SET next=?1 WHERE root=?2 AND next!=?1",
         params![cursor, root],
     )?;
     Ok(())

@@ -411,7 +411,7 @@ pub fn stream(
     }
     Ok((n, first, start.elapsed(), skipped))
 }
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub id: i64,
     pub name: String,

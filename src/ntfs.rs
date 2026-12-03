@@ -160,106 +160,58 @@ fn directory(f: &File, frn: u64) -> io::Result<PathBuf> {
         return Ok(OsString::from_wide(plain).into());
     }
 }
-fn ensure_dir(db: &Connection, c: &Config, root: &Path, p: &Path) -> Result<Option<i64>> {
-    if let Some(id) = index::find(db, c, p)? {
-        return Ok(Some(id));
-    }
-    if !index::within(p, root) || p == root || index::excluded(c, p) {
-        return Ok(None);
-    }
-    let Some(up) = p.parent() else {
-        return Ok(None);
-    };
-    let Some(parent) = ensure_dir(db, c, root, up)? else {
-        return Ok(None);
-    };
-    // Do not expose descendants reached by ID through an unreadable parent or junction.
-    if fs::read_dir(up).is_err() {
-        return Ok(None);
-    }
-    let Ok(m) = fs::symlink_metadata(p) else {
-        return Ok(None);
-    };
-    if m.file_attributes() & 1024 != 0 {
-        return Ok(None);
-    }
-    Ok(Some(index::entry(
-        db,
-        c,
-        p,
-        parent,
-        p.file_name().unwrap(),
-        &m,
-    )?))
-}
 pub fn build(db: &Connection, c: &Config, p: &Path) -> Result<Option<u64>> {
-    let s = p.as_os_str().to_string_lossy();
-    let bytes = s.as_bytes();
+    let name = p.as_os_str().to_string_lossy();
+    let bytes = name.as_bytes();
     if bytes.len() != 3 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
         return Ok(None);
     }
     let letter = bytes[0].to_ascii_uppercase();
-    let f = VOLUMES
+    let local = VOLUMES
         .with(|v| v.borrow().get(&letter).and_then(|f| f.try_clone().ok()))
         .or_else(|| volume(letter).ok());
-    if f.is_none() && service::available() {
-        return Ok(Some(service::initial(db, c, p)?));
-    }
-    let Some(f) = f else { return Ok(None) };
-    let Ok(j) = journal(&f) else { return Ok(None) };
-    db.execute_batch(index::PARENT_INDEX)?;
-    let root = index::entry(db, c, p, 0, p.as_os_str(), &fs::metadata(p)?)?;
-    let mut cursor = 0u64;
-    let mut buf = vec![0; 256 * 1024];
-    let mut req = [0u8; 24];
-    req[16..24].copy_from_slice(&i64::MAX.to_le_bytes());
-    loop {
-        req[..8].copy_from_slice(&cursor.to_le_bytes());
-        let n = match ioctl(&f, FSCTL_ENUM_USN_DATA, &req, &mut buf) {
-            Ok(n) => n,
-            Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => break,
-            Err(e) => return Err(e.into()),
-        };
-        ensure!(n >= 8 && u64at(&buf, 0) > cursor, "Invalid MFT cursor");
-        cursor = u64at(&buf, 0);
-        records(&buf[8..n], |r| {
-            if r.attr & 16 == 0 || r.attr & 1024 != 0 {
-                return Ok(());
-            }
-            let Ok(dir) = directory(&f, r.frn) else {
-                return Ok(());
-            };
-            if index::excluded(c, &dir) || !index::within(&dir, p) {
-                return Ok(());
-            }
-            let Some(id) = ensure_dir(db, c, p, &dir)? else {
-                return Ok(());
-            };
-            let Ok(entries) = fs::read_dir(&dir) else {
-                return Ok(());
-            };
-            db.execute(
-                "INSERT OR IGNORE INTO refs VALUES(?,?,?)",
-                params![root, r.frn as i64, id],
-            )?;
-            // Enumerating names in their parent also covers hard links and supplies metadata absent from USN.
-            for e in entries.flatten() {
-                let child = e.path();
-                if !index::excluded(c, &child)
-                    && let Ok(m) = e.metadata()
-                {
-                    index::entry(db, c, &child, id, &e.file_name(), &m)?;
-                }
-            }
-            Ok(())
-        })?;
-    }
+    let (serial, journal_id, next) = if let Some(f) = local {
+        let j = journal(&f)?;
+        (j.serial, j.id, j.next)
+    } else if service::available() {
+        service::checkpoint(p)?
+    } else {
+        return Ok(None);
+    };
+    let count = index::walk(db, c, p, 0, &mut |n| {
+        crate::watcher::status(&format!("Indexing {} {n}", p.display()))
+    })?;
+    let root = db.query_row(
+        "SELECT id FROM files WHERE parent=0 ORDER BY id DESC LIMIT 1",
+        [],
+        |r| r.get::<_, i64>(0),
+    )?;
     db.execute(
         "INSERT INTO volume VALUES(?,?,?,?,?)",
-        params![root, j.serial, j.id, j.next, volume_guid(p)],
+        params![root, serial, journal_id, next, volume_guid(p)],
     )?;
-    replay(db, c, p, &f, root)?;
-    Ok(Some(db.query_row("WITH RECURSIVE tree(id) AS (VALUES(?) UNION ALL SELECT f.id FROM files f JOIN tree t ON f.parent=t.id) SELECT count(*) FROM tree",[root],|r|r.get(0))?))
+    Ok(Some(count))
+}
+pub fn finish_initial(db: &Connection, c: &Config, p: &Path) -> Result<()> {
+    db.execute_batch("SAVEPOINT replay_initial")?;
+    match catch_up(db, c, p) {
+        Ok(_) => db.execute_batch("RELEASE replay_initial")?,
+        Err(e) => {
+            db.execute_batch("ROLLBACK TO replay_initial; RELEASE replay_initial")?;
+            crate::watcher::check_stop()?;
+            if let Some(root) = index::find(db, c, p)? {
+                db.execute("DELETE FROM volume WHERE root=?", [root])?;
+            }
+            db.execute(
+                "INSERT OR REPLACE INTO meta VALUES(?,?)",
+                params![
+                    format!("source:{}", p.display()),
+                    format!("Directory fallback: {e:#}")
+                ],
+            )?;
+        }
+    }
+    Ok(())
 }
 fn volume_guid(p: &Path) -> String {
     let mut buf = [0u16; 128];
@@ -339,7 +291,7 @@ fn replay(db: &Connection, c: &Config, p: &Path, f: &File, root: i64) -> Result<
         cursor = u64at(&buf, 0) as i64;
     }
     db.execute(
-        "UPDATE volume SET next=? WHERE root=?",
+        "UPDATE volume SET next=?1 WHERE root=?2 AND next!=?1",
         params![cursor, root],
     )?;
     Ok(())

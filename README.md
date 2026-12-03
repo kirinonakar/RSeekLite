@@ -12,6 +12,8 @@ The window opens with an empty result table. Type a filename or turn on **File c
 
 Double-click the tray icon or press **Ctrl+Alt+Space** to open search. Closing the window or pressing Esc returns to the tray by default. **Start in tray at sign-in** registers the executable under the current user's Windows startup settings. The language follows the user's preferred Windows display language, selecting Korean on Korean Windows and English otherwise. Settings include explicit English and Korean choices, system/light/dark themes, and a themed application menu and title bar.
 
+**Tools → Settings** has five tabs for Index, Drives, Appearance, Behavior, and Performance. The Drives tab displays the exclusion checkboxes in a grid. In **Appearance**, choose an installed font. **Automatic** uses Noto Sans CJK JP when available and falls back to Segoe UI. **Save settings** and **Back** stay visible below every tab.
+
 ## Searching
 
 | Expression | Matches |
@@ -64,9 +66,9 @@ Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Suppl
 
 | Mode | Startup | Changes |
 |---|---|---|
-| Standard user | Enumerate accessible directories | Windows directory notifications, startup reconciliation and a timed fallback for unavailable watches |
-| Service | Discover NTFS directories from the MFT and stream directory entries with file references, metadata and hard-link names | Directory notifications wake journal replay from a committed USN cursor |
-| One-shot elevated indexer | Open NTFS volumes after UAC, then impersonate the linked standard token for index access | Replay changes made during construction before publishing the generation |
+| Standard user | Enumerate accessible names and metadata in batches | Windows directory notifications, startup reconciliation and a timed fallback for unavailable watches |
+| Service | Capture the USN checkpoint, then use the same batched directory scan | Replay changes made during the scan and while the tray was closed |
+| One-shot elevated indexer | Obtain the USN checkpoint through a temporary broker after elevation | Replay changes made during construction before publishing the generation |
 
 ```powershell
 .\RSeekLite.exe --install-service
@@ -78,15 +80,15 @@ Service installation is optional. It copies the binary to **Program Files\RSeekL
 
 The service uses a local-only named pipe. Clients verify the server PID against the SCM. The service opens fixed-format volume device paths and impersonates the requesting client before resolving directories or listing their entries. It accepts a drive letter and journal cursor. The tray owns the on-disk index. The service never starts Slint.
 
-Raw indexing operates on selected NTFS drive roots with an active journal. An unavailable volume handle, unsupported volume or missing journal falls back to directory enumeration. Directory notifications also support folder-only scopes and network shares. Journal continuity is checked against the volume GUID, serial number, journal ID and valid USN range. Live enumeration and journal operations use the documented Windows volume controls. [Microsoft change journal documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-operations)
+Initial builds use FindFirstFileExW with large fetch and reuse the metadata returned with each name. The NTFS option captures a USN checkpoint before scanning a selected drive and replays subsequent changes. While the tray is running it follows directory notifications. Offline reconciliation uses the persisted checkpoint wherever the journal is available. Run **Install NTFS service** from the new version to update an older service binary. Volume identity and journal continuity are checked before replay. [Windows directory enumeration](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfileexw) · [Microsoft change journal documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-operations)
 
 ## Storage and memory
 
 A Win32 tray host owns the hotkey, notification icon, watchers and writer. The Slint search window runs in another process and exits on return to the tray by default. A configurable retention period permits faster reopening. **Release mappings on hide** releases result workers and database mappings during retention.
 
-The application uses an application-specific SQLite schema with a statically linked engine, memory-mapped database pages, WAL transactions, parent IDs, original UTF-16 names and separate normalized search keys. Name and extension B-trees and an optional FTS5 trigram index accelerate eligible queries. Searches with short terms, arbitrary regular expressions or full-path conditions can require scans. [SQLite FTS5](https://www.sqlite.org/fts5.html)
+The application uses an application-specific SQLite schema with a statically linked engine, memory-mapped database pages, WAL transactions, parent IDs, losslessly stored native names and Unicode-aware search keys. The compact default omits the independent extension and trigram indexes. **Accelerate search (larger index)** enables both and can improve eligible queries. Existing indexes can be converted from their stored records when the configured scope and metadata match. [SQLite FTS5](https://www.sqlite.org/fts5.html)
 
-Rebuilds create a new database and atomically replace the generation pointer after committing it. Live writes update individual entries and index terms in a transaction. Search results are spooled as 64-bit IDs. A custom Slint model requests visible pages and bounded type-icon caches. Selecting all uses a compact selection representation.
+Rebuilds create a new database and atomically replace the generation pointer after committing it. Live writes update individual entries and index terms in a transaction. Search results are spooled as 64-bit IDs. A custom Slint model requests visible pages and uses separate read and write handles for the result spool. Background refresh keeps unchanged rows and selection visible. Selecting all uses a compact selection representation.
 
 ## MCP and agent skill
 
@@ -112,6 +114,8 @@ Start **RSeekLite.exe --mcp** as a local stdio server. It implements the MCP ini
 Search responses include results, elapsed time, the number of skipped candidates, and the next offset if available. The default page size is 50 and the maximum is 200. Separate pages observe the current index. Connect only clients intended to access the current user's local search results. The repository includes an English [agent skill](skills/rseeklite/SKILL.md).
 
 ## Measurements
+
+On this machine, converting a copy of an existing 3,380,344-entry index to the compact format reduced the database from 415.1 MB to 234.5 MB. The new generation became available in 6.1 seconds, followed by offline reconciliation. On a separate 50,101-entry NTFS folder tree with matching metadata settings, two reindex runs took 461–466 ms with the previous release and 223–224 ms with the new compact default. The optional elevated service was absent from both measurements.
 
 These measurements are from one Windows 11 Pro x64 machine with an Intel Core i5-13600K and approximately 64 GiB of RAM. The scale benchmark generated synthetic entries and used the production schema and search planner. The query was `report`, sorted by name. Timings below measure the first matching ID and completion of ID iteration. They exclude path formatting and display.
 

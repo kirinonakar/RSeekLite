@@ -84,7 +84,10 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             watcher::status("Indexing NTFS");
             let result = index::rebuild(&c, |n| watcher::status(&format!("Indexing {n}")));
             match &result {
-                Ok(_) => watcher::status("Ready"),
+                Ok(_) => {
+                    watcher::status("Ready");
+                    watcher::index_changed();
+                }
                 Err(e) => watcher::status(&format!("Error: {e:#}")),
             };
             result?;
@@ -152,6 +155,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             }
             let n = index::rebuild(&c, |_| {})?;
             watcher::status("Ready");
+            watcher::index_changed();
             if !args[1..].is_empty() {
                 tray::signal("reload")?;
             }

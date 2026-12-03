@@ -6,6 +6,14 @@ import subprocess
 import tempfile
 import os
 exe=Path("target/x86_64-pc-windows-msvc/release/RSeekLite.exe").resolve()
+
+def check_settings_tabs(settings):
+    assert [tab["tab"] for tab in settings["tabs"]]==list(range(5)),settings
+    assert all(
+        tab["content_fits"] and tab["footer_visible"] and tab["actions_aligned"]
+        for tab in settings["tabs"]
+    ),settings
+
 with tempfile.TemporaryDirectory() as t:
     base=Path(t);root=base/"files";root.mkdir()
     (root/"report.md").write_text("quarterly revenue",encoding="utf8")
@@ -30,13 +38,21 @@ with tempfile.TemporaryDirectory() as t:
     for lang,theme in [("ko","dark"),("en","light"),("system","dark")]:
         cfg.update(language=lang,theme=theme);cfgpath.write_text(json.dumps(cfg),encoding="utf8")
         state=json.loads(subprocess.check_output([exe,"--benchmark-ui","settings"],env=env,timeout=15))
-        assert state["rows"]==0 and 0<=state["inset"]<=20,state
+        check_settings_tabs(state)
+        assert state["rows"]==0,state
+        assert state["font_count"]>1 and state["font"],state
         assert not state["native_menu"] and state["dark_caption"]==(theme=="dark"),state
         assert (state["red"]<128)==(theme=="dark"),state
         if lang!="system":assert state["ko"]==(lang=="ko"),state
         print(lang,theme,state)
 
+    cfg.update(font_family="Segoe UI",geometry=[20,20,600,380])
+    cfgpath.write_text(json.dumps(cfg),encoding="utf8")
+    settings=json.loads(subprocess.check_output([exe,"--benchmark-ui","settings"],env=env,timeout=15))
+    check_settings_tabs(settings)
+    assert settings["font"]=="Segoe UI",settings
+
 
     selection=json.loads(subprocess.check_output([exe,"--benchmark-ui","selection"],env=env,timeout=12))
-    assert selection["rows"] and selection["first_press"]==0 and selection["after_update"]==0,selection
+    assert selection["rows"] and selection["first_press"]==0 and selection["after_update"]==0 and selection["generation"]>=2,selection
     print("Selection on first press, retained after index update",selection)

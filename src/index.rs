@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-pub const VERSION: i32 = 3;
+pub const VERSION: i32 = 4;
 pub fn raw(s: &OsStr) -> Vec<u8> {
     s.encode_wide().flat_map(u16::to_le_bytes).collect()
 }
@@ -50,7 +50,7 @@ pub fn reader(c: &Config) -> Result<Connection> {
     )?;
     tune(&db, c)?;
     let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(matches!(version, 2 | VERSION), "Index version mismatch");
+    ensure!(matches!(version, 2 | 3 | VERSION), "Index version mismatch");
     if version == 2 {
         db.create_scalar_function(
             "pack_old",
@@ -91,12 +91,12 @@ pub fn lock(c: &Config) -> Result<fs::File> {
     }
     Ok(f)
 }
-pub const PARENT_INDEX: &str = "CREATE INDEX IF NOT EXISTS by_parent ON files(parent,namekey)";
+pub const PARENT_INDEX: &str = "CREATE INDEX IF NOT EXISTS by_parent ON files(parent)";
 pub fn schema(db: &Connection) -> Result<()> {
-    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA user_version=3;
-    CREATE TABLE files(id INTEGER PRIMARY KEY,parent INTEGER NOT NULL,namekey INTEGER NOT NULL,raw BLOB NOT NULL,display TEXT,norm TEXT,
+    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA user_version=4;
+    CREATE TABLE files(id INTEGER PRIMARY KEY,parent INTEGER NOT NULL,raw BLOB NOT NULL,display TEXT,norm TEXT,
         name TEXT GENERATED ALWAYS AS (coalesce(display,cast(raw AS TEXT))) VIRTUAL,
-        fold TEXT GENERATED ALWAYS AS (coalesce(norm,name)) VIRTUAL,
+        fold TEXT GENERATED ALWAYS AS (coalesce(norm,lower(name))) VIRTUAL,
         ext TEXT,attr INTEGER NOT NULL,size INTEGER,mtime INTEGER,created_delta INTEGER,
         ctime INTEGER GENERATED ALWAYS AS (created_delta+coalesce(mtime,0)) VIRTUAL);
     CREATE VIEW lookup_names AS SELECT id,parent,raw FROM files;
@@ -109,8 +109,9 @@ pub fn schema(db: &Connection) -> Result<()> {
 }
 pub fn finish(db: &Connection, tri: bool) -> Result<()> {
     db.execute_batch(PARENT_INDEX)?;
-    db.execute_batch("CREATE INDEX by_ext ON files(ext) WHERE ext IS NOT NULL; CREATE INDEX by_dir_parent ON files(parent) WHERE (attr&16)!=0;")?;
+    db.execute_batch("CREATE INDEX by_dir_parent ON files(parent) WHERE (attr&16)!=0;")?;
     if tri {
+        db.execute_batch("CREATE INDEX by_ext ON files(ext) WHERE ext IS NOT NULL; CREATE INDEX by_parent_name ON files(parent,raw);")?;
         db.execute_batch("CREATE VIRTUAL TABLE grams USING fts5(fold,content='files',content_rowid='id',tokenize='trigram case_sensitive 1',detail=none,columnsize=0);
         INSERT INTO grams(grams) VALUES('rebuild');
         CREATE TRIGGER ins AFTER INSERT ON files BEGIN INSERT INTO grams(rowid,fold) VALUES(new.id,new.fold); END;
@@ -134,19 +135,16 @@ pub(crate) fn unpack(b: &[u8]) -> Result<OsString> {
         Ok(std::str::from_utf8(b)?.into())
     }
 }
-fn key(b: &[u8]) -> i32 {
-    b.iter().fold(2166136261u32, |h, c| {
-        (h ^ u32::from(*c)).wrapping_mul(16777619)
-    }) as i32
-}
 fn spell(name: &OsStr) -> (Option<String>, Option<String>, Option<String>) {
     let text = name.to_string_lossy();
-    let folded = text.to_lowercase();
+
     let ext = Path::new(&*text)
         .extension()
         .map(|x| x.to_string_lossy().to_lowercase())
         .filter(|x| !x.is_empty());
-    let norm = (folded != text).then_some(folded);
+    let norm = (!text.is_ascii())
+        .then(|| text.to_lowercase())
+        .filter(|value| *value != text.to_ascii_lowercase());
     (
         name.to_str().is_none().then(|| text.into_owned()),
         norm,
@@ -176,14 +174,14 @@ fn insert(
 ) -> Result<i64> {
     let raw = packed(name);
     let (display, norm, ext) = spell(name);
-    db.prepare_cached("INSERT INTO files(id,parent,namekey,raw,display,norm,ext,attr,size,mtime,created_delta) VALUES(?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![id,parent,key(&raw),raw.as_ref(),display,norm,if attr&16==0{ext}else{None},attr,size,mt,ct.map(|v|v-mt.unwrap_or(0))])?;
+    db.prepare_cached("INSERT INTO files(id,parent,raw,display,norm,ext,attr,size,mtime,created_delta) VALUES(?,?,?,?,?,?,?,?,?,?)")?.execute(params![id,parent,raw.as_ref(),display,norm,if attr&16==0{ext}else{None},attr,size,mt,ct.map(|v|v-mt.unwrap_or(0))])?;
     Ok(db.last_insert_rowid())
 }
 fn child(db: &Connection, parent: i64, name: &OsStr) -> Result<Option<i64>> {
     let raw = packed(name);
     Ok(db
-        .prepare_cached("SELECT id FROM files WHERE parent=? AND namekey=? AND raw=?")?
-        .query_row(params![parent, key(&raw), raw.as_ref()], |r| r.get(0))
+        .prepare_cached("SELECT id FROM files WHERE parent=? AND raw=?")?
+        .query_row(params![parent, raw.as_ref()], |r| r.get(0))
         .optional()?)
 }
 pub fn upsert(
@@ -205,7 +203,7 @@ pub fn upsert(
 pub fn relocate(db: &Connection, id: i64, parent: i64, name: &OsStr) -> Result<()> {
     let raw = packed(name);
     let (display, norm, ext) = spell(name);
-    db.execute("UPDATE files SET parent=?,raw=?,namekey=?,display=?,norm=?,ext=CASE WHEN attr&16=0 THEN ? END WHERE id=?",params![parent,raw.as_ref(),key(&raw),display,norm,ext,id])?;
+    db.execute("UPDATE files SET parent=?,raw=?,display=?,norm=?,ext=CASE WHEN attr&16=0 THEN ? END WHERE id=?",params![parent,raw.as_ref(),display,norm,ext,id])?;
     Ok(())
 }
 pub(crate) fn stamp(t: u64) -> i64 {
@@ -280,33 +278,45 @@ pub fn walk(
     };
     let root = metadata_entry(db, c, parent, name, &meta, true)?;
     let mut count = 1;
-    // Keep only open ancestor enumerators, including for directories with millions of siblings.
+    // Each open ancestor retains one search handle. Windows fetches names and metadata together.
     let mut stack = Vec::new();
     if meta.is_dir() && meta.file_attributes() & 1024 == 0 {
-        stack.push((root, fs::read_dir(path)?));
+        stack.push((root, path.to_owned(), Directory::open(path)?));
     }
-    while let Some((id, it)) = stack.last_mut() {
+    while let Some((id, dir, it)) = stack.last_mut() {
         crate::watcher::check_stop()?;
         let Some(item) = it.next() else {
             stack.pop();
             continue;
         };
-        let Ok(item) = item else { continue };
-        let p = item.path();
+        let p = dir.join(&item.name);
         if excluded(c, &p) {
             continue;
         }
-        let Ok(m) = item.metadata() else { continue };
-        let child = metadata_entry(db, c, *id, &item.file_name(), &m, true)?;
+        let is_dir = item.attr & 16 != 0;
+        let attr = if c.attributes {
+            item.attr
+        } else {
+            item.attr & (16 | 1024)
+        };
+        let child = put(
+            db,
+            *id,
+            &item.name,
+            attr,
+            (c.sizes && !is_dir).then_some(item.size),
+            c.modified.then_some(item.modified),
+            Some(item.created),
+        )?;
         count += 1;
         if count % 8192 == 0 {
-            progress(count)
+            progress(count);
         }
-        if m.is_dir()
-            && m.file_attributes() & 1024 == 0
-            && let Ok(children) = fs::read_dir(&p)
+        if is_dir
+            && attr & 1024 == 0
+            && let Ok(children) = Directory::open(&p)
         {
-            stack.push((child, children));
+            stack.push((child, p, children));
         }
     }
     Ok(count)
@@ -377,16 +387,17 @@ pub fn rebuild(c: &Config, progress: impl FnMut(u64)) -> Result<u64> {
 }
 fn migrate(c: &Config, tx: &Connection, progress: &mut impl FnMut(u64)) -> Result<Option<u64>> {
     let Ok(old) = reader(c) else { return Ok(None) };
-    if old.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? != 2 {
+    let version = old.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?;
+    if !matches!(version, 2 | 3 | VERSION) {
         return Ok(None);
     }
     old.execute_batch("BEGIN")?;
     let sig: String = old.query_row("SELECT value FROM meta WHERE key='signature'", [], |r| {
         r.get(0)
     })?;
-    let mut sig: Vec<serde_json::Value> = serde_json::from_str(&sig)?;
-    sig.truncate(6);
-    if serde_json::to_value(sig)? != serde_json::from_str::<serde_json::Value>(&signature(c)?)? {
+    let sig: Vec<serde_json::Value> = serde_json::from_str(&sig)?;
+    let desired: Vec<serde_json::Value> = serde_json::from_str(&signature(c)?)?;
+    if sig.get(..5) != desired.get(..5) || sig.len() < 6 {
         return Ok(None);
     }
     let mut st =
@@ -394,7 +405,12 @@ fn migrate(c: &Config, tx: &Connection, progress: &mut impl FnMut(u64)) -> Resul
     let mut rows = st.query([])?;
     let mut n = 0;
     while let Some(r) = rows.next()? {
-        let name = os(r.get_ref(2)?.as_blob()?)?;
+        let bytes = r.get_ref(2)?.as_blob()?;
+        let name = if version == 2 {
+            os(bytes)?
+        } else {
+            unpack(bytes)?
+        };
         insert(
             tx,
             Some(r.get(0)?),
@@ -412,6 +428,10 @@ fn migrate(c: &Config, tx: &Connection, progress: &mut impl FnMut(u64)) -> Resul
         }
     }
     for (read, write) in [
+        (
+            "SELECT key,value FROM meta WHERE key LIKE 'source:%'",
+            "INSERT OR REPLACE INTO meta VALUES(?,?)",
+        ),
         (
             "SELECT root,serial,journal,next,guid FROM volume",
             "INSERT INTO volume VALUES(?,?,?,?,?)",
@@ -507,7 +527,7 @@ pub fn build_generation(
             tx.execute_batch("SAVEPOINT mft")?;
             let result = crate::ntfs::build(&tx, c, p);
             let source = match &result {
-                Ok(Some(_)) => "MFT + USN".to_owned(),
+                Ok(Some(_)) => "Directory scan + USN".to_owned(),
                 Ok(None) => "Directory notifications".to_owned(),
                 Err(e) => format!("Directory fallback: {e:#}"),
             };
@@ -534,6 +554,11 @@ pub fn build_generation(
         }
         tx.execute("INSERT INTO meta VALUES('signature',?)", [signature(c)?])?;
         finish(&tx, c.trigram)?;
+        if migrated.is_none() {
+            for root in &done {
+                crate::ntfs::finish_initial(&tx, c, root)?;
+            }
+        }
         tx.commit()?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE);")?;
         drop(db);
@@ -611,4 +636,111 @@ pub fn temp_dir() -> Result<()> {
         unsafe { rusqlite::ffi::sqlite3_win32_set_directory(2, name.as_ptr().cast_mut().cast()) };
     ensure!(rc == 0, "Cannot configure SQLite temporary directory");
     Ok(())
+}
+struct Directory {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    first: Option<windows_sys::Win32::Storage::FileSystem::WIN32_FIND_DATAW>,
+}
+struct Entry {
+    name: OsString,
+    attr: u32,
+    size: i64,
+    created: i64,
+    modified: i64,
+}
+impl Directory {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        use std::path::{Component, Prefix};
+        use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*};
+        let mut pattern = Vec::new();
+        let pattern_path = path.join("*");
+        let name = pattern_path.as_os_str().encode_wide();
+        match path.components().next() {
+            Some(Component::Prefix(p)) => match p.kind() {
+                Prefix::Disk(_) => {
+                    pattern.extend([92, 92, 63, 92]);
+                    pattern.extend(name);
+                }
+                Prefix::UNC(..) => {
+                    pattern.extend([92, 92, 63, 92, 85, 78, 67, 92]);
+                    pattern.extend(name.skip(2));
+                }
+                _ => pattern.extend(name),
+            },
+            _ => pattern.extend(name),
+        }
+        pattern.push(0);
+        let mut data = WIN32_FIND_DATAW::default();
+        // Synchronous Win32 enumeration fills our caller-owned record.
+        let open = |flags, data: &mut WIN32_FIND_DATAW| unsafe {
+            FindFirstFileExW(
+                pattern.as_ptr(),
+                FindExInfoBasic,
+                (data as *mut WIN32_FIND_DATAW).cast(),
+                FindExSearchNameMatch,
+                std::ptr::null(),
+                flags,
+            )
+        };
+        let mut handle = open(FIND_FIRST_EX_LARGE_FETCH, &mut data);
+        if handle == INVALID_HANDLE_VALUE
+            && matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(50 | 87)
+            )
+        {
+            handle = open(0, &mut data);
+        }
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            handle,
+            first: Some(data),
+        })
+    }
+}
+impl Iterator for Directory {
+    type Item = Entry;
+    fn next(&mut self) -> Option<Entry> {
+        use windows_sys::Win32::Storage::FileSystem::*;
+        loop {
+            let data = if let Some(first) = self.first.take() {
+                first
+            } else {
+                let mut data = WIN32_FIND_DATAW::default();
+                if unsafe { FindNextFileW(self.handle, &mut data) } == 0 {
+                    return None;
+                }
+                data
+            };
+            let name = &data.cFileName[..data
+                .cFileName
+                .iter()
+                .position(|x| *x == 0)
+                .unwrap_or(data.cFileName.len())];
+            if matches!(name, [46] | [46, 46]) {
+                continue;
+            }
+            let timestamp = |f: windows_sys::Win32::Foundation::FILETIME| {
+                stamp((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime))
+            };
+            let size = ((u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow))
+                .min(i64::MAX as u64) as i64;
+            return Some(Entry {
+                name: OsString::from_wide(name),
+                attr: data.dwFileAttributes,
+                size,
+                created: timestamp(data.ftCreationTime),
+                modified: timestamp(data.ftLastWriteTime),
+            });
+        }
+    }
+}
+impl Drop for Directory {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::FindClose(self.handle);
+        }
+    }
 }

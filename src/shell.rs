@@ -229,3 +229,36 @@ pub fn elevate(mode: &str) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn font_families() -> Vec<String> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe extern "system" fn add(
+        font: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        out: isize,
+    ) -> i32 {
+        // EnumFontFamiliesExW calls synchronously with a valid LOGFONT for each family.
+        let names = unsafe { &mut *(out as *mut std::collections::BTreeSet<String>) };
+        let name = unsafe { &(*font).lfFaceName };
+        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        let family = String::from_utf16_lossy(&name[..end]);
+        if !family.is_empty() && !family.starts_with('@') {
+            names.insert(family);
+        }
+        1
+    }
+    let mut names = std::collections::BTreeSet::new();
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        if !dc.is_null() {
+            let filter = LOGFONTW {
+                lfCharSet: DEFAULT_CHARSET as u8,
+                ..Default::default()
+            };
+            EnumFontFamiliesExW(dc, &filter, Some(add), &mut names as *mut _ as isize, 0);
+            ReleaseDC(std::ptr::null_mut(), dc);
+        }
+    }
+    names.into_iter().collect()
+}

@@ -16,6 +16,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
+    hash::{Hash, Hasher},
     io::{BufWriter, Write},
     os::windows::fs::FileExt,
     path::{Path, PathBuf},
@@ -86,6 +87,7 @@ struct Data {
 struct Rows {
     notify: ModelNotify,
     count: Cell<usize>,
+    fingerprint: Cell<Option<u64>>,
     pages: RefCell<HashMap<usize, Vec<(Hit, FileRow)>>>,
     waiting: RefCell<HashSet<usize>>,
     sel: RefCell<Selection>,
@@ -96,6 +98,7 @@ impl Rows {
         Self {
             notify: Default::default(),
             count: Cell::new(0),
+            fingerprint: Cell::new(None),
             pages: Default::default(),
             waiting: Default::default(),
             sel: Default::default(),
@@ -110,6 +113,7 @@ impl Rows {
     fn reset(&self) {
         self.msg(Req::Stop);
         self.count.set(0);
+        self.fingerprint.set(None);
         self.pages.borrow_mut().clear();
         self.waiting.borrow_mut().clear();
         *self.sel.borrow_mut() = Default::default();
@@ -238,6 +242,9 @@ struct State {
     cancel: RefCell<Arc<AtomicBool>>,
     debounce: slint::Timer,
     refresh_timer: slint::Timer,
+    searching: Cell<bool>,
+    refreshing: Cell<bool>,
+    refresh_again: Cell<bool>,
     idle: slint::Timer,
     hidden: Cell<bool>,
 }
@@ -310,18 +317,36 @@ fn id_at(file: &File, i: usize) -> Result<i64> {
     }
     Ok(i64::from_le_bytes(bytes))
 }
+
+#[cfg(test)]
+#[test]
+fn reading_result_pages_does_not_move_the_writer() {
+    let spool = tempfile::NamedTempFile::new().unwrap();
+    let reader = spool.reopen().unwrap();
+    let mut writer = BufWriter::new(spool.as_file());
+    for row in 0..PAGE * 8 {
+        writer.write_all(&(row as i64).to_le_bytes()).unwrap();
+        if row % PAGE == PAGE - 1 {
+            writer.flush().unwrap();
+            assert_eq!(id_at(&reader, 0).unwrap(), 0);
+            assert_eq!(id_at(&reader, row / 2).unwrap(), (row / 2) as i64);
+        }
+    }
+    for row in 0..PAGE * 8 {
+        assert_eq!(id_at(&reader, row).unwrap(), row as i64);
+    }
+}
 struct Icons {
     map: HashMap<(String, bool), Option<Arc<Vec<u8>>>>,
     limit: usize,
 }
-fn page(
+fn load_page(
     db: &Connection,
     file: &File,
     start: usize,
     n: usize,
     icons: &mut Icons,
-    generation: u64,
-) -> Result<()> {
+) -> Result<Vec<Data>> {
     let mut data = Vec::new();
     for i in start..(start + PAGE).min(n) {
         let hit = search::hit(db, id_at(file, i)?)?;
@@ -343,6 +368,17 @@ fn page(
             .clone();
         data.push(Data { hit, pixels });
     }
+    Ok(data)
+}
+fn page(
+    db: &Connection,
+    file: &File,
+    start: usize,
+    n: usize,
+    icons: &mut Icons,
+    generation: u64,
+) -> Result<()> {
+    let data = load_page(db, file, start, n, icons)?;
     post(generation, move |s, _| s.rows.page(start, data));
     Ok(())
 }
@@ -415,20 +451,28 @@ fn task(
     }
     Ok(true)
 }
+struct Refresh {
+    sender: Sender<Req>,
+    cached: Vec<(usize, Vec<Hit>)>,
+}
 fn worker(
     c: Config,
     q: String,
     opt: Options,
-    generation: u64,
+    mut generation: u64,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Req>,
+    refresh: Option<Refresh>,
 ) -> Result<()> {
     let _cleanup = index::ReaderCleanup(&c);
     let db = index::reader(&c)?;
     db.execute_batch("BEGIN")?;
     let plan = search::plan(&db, &q, &opt, None)?;
-    let file = tempfile::tempfile_in(c.store()?)?;
-    let mut out = BufWriter::new(&file);
+    let temp = tempfile::NamedTempFile::new_in(config::home()?.join("scratch"))?;
+    let file = temp.reopen()?;
+    // Windows positional reads can move the handle's file pointer. Reopen gives a separate cursor.
+    let mut out = BufWriter::new(temp.as_file());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let mut n = 0;
     let mut last = Instant::now();
     let mut icons = Icons {
@@ -437,9 +481,11 @@ fn worker(
     };
     let mut later = vec![];
     let (_, _, elapsed, skipped) = search::stream(&db, &plan, cancel.clone(), |id| {
+        id.hash(&mut hasher);
         out.write_all(&id.to_le_bytes())?;
         n += 1;
-        if n == 1 || n == PAGE || last.elapsed() >= Duration::from_millis(65) {
+        if refresh.is_none() && (n == 1 || n == PAGE || last.elapsed() >= Duration::from_millis(65))
+        {
             out.flush()?;
             let count = n;
             post(generation, move |s, _| s.rows.size(count));
@@ -460,8 +506,60 @@ fn worker(
         Ok(())
     })?;
     out.flush()?;
+    let fingerprint = hasher.finish();
+    if let Some(refresh) = refresh {
+        let mut updated_pages = Vec::new();
+        for (start, previous) in refresh.cached {
+            let unchanged = previous.iter().enumerate().all(|(offset, old)| {
+                id_at(&file, start + offset)
+                    .ok()
+                    .and_then(|id| search::hit(&db, id).ok())
+                    .as_ref()
+                    == Some(old)
+            });
+            if !unchanged {
+                updated_pages.push((start, load_page(&db, &file, start, n, &mut icons)?));
+            }
+        }
+        let (chosen, reply) = mpsc::sync_channel(1);
+        let candidate = cancel.clone();
+        post(generation, move |s, w| {
+            s.refreshing.set(false);
+            let same = s.rows.count.get() == n && s.rows.fingerprint.get() == Some(fingerprint);
+            if !same {
+                s.rows.reset();
+                w.set_current(-1);
+            } else {
+                for (start, data) in updated_pages {
+                    s.rows.page(start, data);
+                }
+            }
+            s.cancel.replace(candidate).store(true, Ordering::Relaxed);
+            s.rows.send.replace(Some(refresh.sender));
+            let waiting = std::mem::take(&mut *s.rows.waiting.borrow_mut());
+            for start in waiting {
+                if start < n {
+                    s.rows.msg(Req::Page(start));
+                }
+            }
+            let next = generation + 1;
+            s.generation.set(next);
+            let _ = chosen.send(next);
+            if s.refresh_again.replace(false) {
+                schedule_refresh(s);
+            }
+        });
+        generation = reply
+            .recv_timeout(Duration::from_secs(2))
+            .context("Search updated")?;
+    }
     post(generation, move |s, w| {
         s.rows.size(n);
+        s.rows.fingerprint.set(Some(fingerprint));
+        s.searching.set(false);
+        if s.refresh_again.replace(false) {
+            schedule_refresh(s);
+        }
         w.set_status(
             format!(
                 "{} {}   ·   {:.1} ms{}",
@@ -485,9 +583,7 @@ fn worker(
             .into(),
         );
     });
-    if n > 0 {
-        page(&db, &file, 0, n, &mut icons, generation)?;
-    }
+
     for req in later.into_iter().chain(rx) {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -507,8 +603,44 @@ fn search(s: &State, w: &MainWindow) {
     s.cancel.borrow().store(true, Ordering::Relaxed);
     s.rows.reset();
     w.set_current(-1);
-    let generation = s.generation.get() + 1;
-    s.generation.set(generation);
+    s.generation.set(s.generation.get() + 1);
+    s.searching.set(false);
+    s.refreshing.set(false);
+    s.refresh_again.set(false);
+    s.refresh_timer.stop();
+    run_search(s, w, false);
+}
+fn schedule_refresh(s: &State) {
+    if s.refreshing.get() || s.searching.get() {
+        s.refresh_again.set(true);
+        return;
+    }
+    if !s.refresh_timer.running() {
+        s.refresh_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(650),
+            || {
+                state(|s, w| {
+                    if !s.hidden.get()
+                        && !w.get_settings()
+                        && !w.get_query().trim().is_empty()
+                        && !w.get_body_enabled()
+                    {
+                        if s.rows.fingerprint.get().is_some() {
+                            run_search(s, w, true);
+                        } else if s.debounce.running() {
+                            schedule_refresh(s);
+                        } else {
+                            search(s, w);
+                        }
+                    }
+                })
+            },
+        );
+    }
+}
+fn run_search(s: &State, w: &MainWindow, refreshing: bool) {
+    let generation = s.generation.get();
     let q = w.get_query().to_string();
     let c = s.config.borrow().clone();
     s.debounce.stop();
@@ -548,9 +680,32 @@ fn search(s: &State, w: &MainWindow) {
         desc: c.descending,
     };
     let cancel = Arc::new(AtomicBool::new(false));
-    *s.cancel.borrow_mut() = cancel.clone();
     let (tx, rx) = mpsc::channel();
-    *s.rows.send.borrow_mut() = Some(tx);
+    if refreshing {
+        s.refreshing.set(true);
+        let cached = s
+            .rows
+            .pages
+            .borrow()
+            .iter()
+            .map(|(start, rows)| (*start, rows.iter().map(|(hit, _)| hit.clone()).collect()))
+            .collect();
+        let refresh = Refresh { sender: tx, cached };
+        std::thread::spawn(move || {
+            if worker(c, q, opt, generation, cancel, rx, Some(refresh)).is_err() {
+                post(generation, |s, _| {
+                    s.refreshing.set(false);
+                    if s.refresh_again.replace(false) {
+                        schedule_refresh(s);
+                    }
+                });
+            }
+        });
+        return;
+    }
+    s.searching.set(true);
+    *s.cancel.borrow_mut() = cancel.clone();
+    s.rows.send.replace(Some(tx));
     let rx = RefCell::new(Some(rx));
     w.set_status(
         if w.get_ko() {
@@ -568,10 +723,14 @@ fn search(s: &State, w: &MainWindow) {
             let rx = rx.borrow_mut().take();
             if let Some(rx) = rx {
                 std::thread::spawn(move || {
-                    if let Err(e) = worker(c, q, opt, generation, cancel.clone(), rx)
+                    if let Err(e) = worker(c, q, opt, generation, cancel.clone(), rx, None)
                         && !cancel.load(Ordering::Relaxed)
                     {
-                        post(generation, move |_, w| {
+                        post(generation, move |s, w| {
+                            s.searching.set(false);
+                            if s.refresh_again.replace(false) {
+                                schedule_refresh(s);
+                            }
                             w.set_status(localized_error(w, &e).into())
                         });
                     }
@@ -618,6 +777,7 @@ fn columns(w: &MainWindow, c: &Config) {
         .into(),
     );
 }
+thread_local! {static WINDOWS_FONTS:Vec<String>=shell::font_families();}
 fn setup(w: &MainWindow, c: &Config) {
     let join = |v: &[PathBuf]| {
         v.iter()
@@ -682,6 +842,20 @@ fn setup(w: &MainWindow, c: &Config) {
         _ => 0,
     });
     w.set_renderer(i32::from(c.renderer == "femtovg"));
+    let families = WINDOWS_FONTS.with(Clone::clone);
+    let default = families
+        .iter()
+        .find(|f| f.eq_ignore_ascii_case("Noto Sans CJK JP"))
+        .map_or("Segoe UI", String::as_str);
+    let selected = families.iter().position(|f| f == &c.font_family);
+    let auto = if w.get_ko() {
+        format!("자동 ({default})")
+    } else {
+        format!("Automatic ({default})")
+    };
+    w.set_font_choices(strings(&auto, &families));
+    w.set_font_choice(selected.map_or(0, |i| i as i32 + 1));
+    w.set_font_family(selected.map_or(default, |i| families[i].as_str()).into());
     w.set_cache_mib(c.cache_mib.to_string().into());
     w.set_icon_cache(c.icon_cache.to_string().into());
     w.set_threads(c.threads.to_string().into());
@@ -741,6 +915,13 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
     tray::hotkey(&c.hotkey)?;
     c.language = ["system", "ko", "en"][w.get_language() as usize].into();
     c.theme = ["system", "light", "dark"][w.get_theme() as usize].into();
+    c.font_family = WINDOWS_FONTS.with(|fonts| {
+        usize::try_from(w.get_font_choice() - 1)
+            .ok()
+            .and_then(|i| fonts.get(i))
+            .cloned()
+            .unwrap_or_default()
+    });
     c.mode = ["low", "balanced", "fast"][w.get_mode() as usize].into();
     c.renderer = if w.get_renderer() == 0 {
         "software"
@@ -889,41 +1070,30 @@ fn watch_status() -> Result<RecommendedWatcher> {
     let dir = config::home()?;
     fs::create_dir_all(&dir)?;
     let file = dir.join("engine.txt");
+    let revision = dir.join("index-update.txt");
+    let mut last_revision = fs::read(&revision).ok();
     let mut watch = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if event.is_ok_and(|e| {
-            !matches!(e.kind, notify::EventKind::Access(_)) && e.paths.contains(&file)
-        }) {
-            if let Ok(msg) = fs::read_to_string(&file) {
-                slint::invoke_from_event_loop(move || {
-                    state(|s, w| {
-                        engine_text(w, &msg);
-                        if msg == "Ready"
-                            && w.get_current() < 0
-                            && !s.rows.sel.borrow().all
-                            && !w.get_settings()
-                            && !w.get_query().trim().is_empty()
-                            && !w.get_body_enabled()
-                            && !s.refresh_timer.running()
-                        {
-                            s.refresh_timer.start(
-                                slint::TimerMode::SingleShot,
-                                Duration::from_millis(500),
-                                || {
-                                    state(|s, w| {
-                                        if w.get_current() < 0
-                                            && !s.rows.sel.borrow().all
-                                            && !w.get_settings()
-                                        {
-                                            search(s, w);
-                                        }
-                                    })
-                                },
-                            );
-                        }
-                    })
+        let Ok(e) = event else { return };
+        if matches!(e.kind, notify::EventKind::Access(_)) {
+            return;
+        }
+        if e.paths.contains(&file)
+            && let Ok(msg) = fs::read_to_string(&file)
+        {
+            let _ = slint::invoke_from_event_loop(move || state(|_, w| engine_text(w, &msg)));
+        }
+        if e.paths.contains(&revision)
+            && let Ok(bytes) = fs::read(&revision)
+            && last_revision.as_ref() != Some(&bytes)
+        {
+            last_revision = Some(bytes);
+            let _ = slint::invoke_from_event_loop(|| {
+                state(|s, w| {
+                    if !w.get_query().trim().is_empty() && !w.get_body_enabled() {
+                        schedule_refresh(s);
+                    }
                 })
-                .ok();
-            }
+            });
         }
     })?;
     watch.watch(&dir, RecursiveMode::NonRecursive)?;
@@ -1007,6 +1177,9 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
         cancel: Default::default(),
         debounce: Default::default(),
         refresh_timer: Default::default(),
+        searching: Cell::new(false),
+        refreshing: Cell::new(false),
+        refresh_again: Cell::new(false),
         idle: Default::default(),
         hidden: Cell::new(false),
     });
@@ -1018,7 +1191,6 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
     w.on_record_query(|| state(|s, w| error(remember(s, w, false))));
     w.on_select_row(|i, ctrl, shift| {
         state(|s, w| {
-            s.refresh_timer.stop();
             w.set_plain_selection(!ctrl && !shift);
             s.rows.sel.borrow_mut().choose(i as usize, ctrl, shift);
             if ctrl || shift {
@@ -1097,13 +1269,13 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
                 let row = w.get_current();
                 w.window()
                     .dispatch_event(WindowEvent::PointerReleased { position, button });
-                let _ = std::fs::write(config::home().unwrap().join("engine.txt"), "Ready");
+                let _ = std::fs::write(config::home().unwrap().join("index-update.txt"), "1");
                 let weak = w.as_weak();
-                slint::Timer::single_shot(Duration::from_millis(650), move || {
+                slint::Timer::single_shot(Duration::from_millis(1200), move || {
                     if let Some(w) = weak.upgrade() {
                         println!(
                             "{}",
-                            serde_json::json!({"first_press":row,"after_update":w.get_current(),"rows":w.get_rows().row_count()})
+                            serde_json::json!({"first_press":row,"after_update":w.get_current(),"rows":w.get_rows().row_count(),"generation":STATE.with(|s|s.borrow().as_ref().map(|s|s.generation.get()))})
                         );
                         let _ = slint::quit_event_loop();
                     }
@@ -1112,13 +1284,42 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
         });
     } else if bench == Some("settings") {
         w.set_settings(true);
+        w.set_drive_choices(ModelRc::new(VecModel::from(
+            (b'A'..=b'Z')
+                .map(|letter| DriveChoice {
+                    path: format!("{}:\\", char::from(letter)).into(),
+                    excluded: false,
+                })
+                .collect::<Vec<_>>(),
+        )));
         let weak = w.as_weak();
         slint::Timer::single_shot(Duration::from_millis(250), move || {
             if let Some(w) = weak.upgrade() {
                 let (caption, native_menu) = decoration_state(&w);
+                let tabs = (0..5)
+                    .map(|tab| {
+                        w.set_settings_tab(tab);
+                        serde_json::json!({
+                            "tab": w.get_settings_tab(),
+                            "content_fits": w.get_settings_content_fits(),
+                            "footer_visible": w.get_settings_footer_visible(),
+                            "actions_aligned": w.get_settings_actions_aligned(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
                 println!(
                     "{}",
-                    serde_json::json!({"stage":"settings","inset":w.get_settings_inset(),"rows":w.get_rows().row_count(),"ko":w.get_ko(),"red":w.get_canvas_color().red(),"dark_caption":caption,"native_menu":native_menu})
+                    serde_json::json!({
+                        "stage": "settings",
+                        "tabs": tabs,
+                        "rows": w.get_rows().row_count(),
+                        "ko": w.get_ko(),
+                        "red": w.get_canvas_color().red(),
+                        "dark_caption": caption,
+                        "native_menu": native_menu,
+                        "font": w.get_font_family().as_str(),
+                        "font_count": w.get_font_choices().row_count(),
+                    })
                 );
                 let _ = slint::quit_event_loop();
             }
