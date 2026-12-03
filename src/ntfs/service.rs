@@ -187,6 +187,8 @@ pub fn install(remove: bool) -> Result<()> {
         stop(svc)?;
     }
     if remove {
+        // Clearing temp images lets the service directory be removed completely.
+        crate::config::remove_stale_temps(folder);
         if existing.is_none() {
             return Ok(());
         }
@@ -205,6 +207,8 @@ pub fn install(remove: bool) -> Result<()> {
         fs::symlink_metadata(folder)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
         "Invalid service directory"
     );
+    // A previous interrupted copy may still hold a temp image beside the target.
+    crate::config::remove_stale_temps(folder);
     // Pin the opened source image while copying. The destination inherits Program Files ACLs.
     let source = OpenOptions::new()
         .read(true)

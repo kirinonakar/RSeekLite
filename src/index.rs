@@ -338,9 +338,8 @@ fn app_artifact(c: &Config, p: &Path) -> bool {
     let Some((parent, name)) = p.parent().zip(p.file_name().and_then(OsStr::to_str)) else {
         return false;
     };
-    if let Some(suffix) = name.strip_prefix(crate::config::TEMP_PREFIX) {
-        return suffix.len() == crate::config::TEMP_RANDOM_LEN
-            && suffix.bytes().all(|b| b.is_ascii_alphanumeric());
+    if crate::config::is_temp_name(name) {
+        return true;
     }
     if ["engine.txt", "index-update.txt", "tray.lock"]
         .iter()
