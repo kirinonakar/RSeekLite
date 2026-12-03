@@ -1,6 +1,6 @@
 use crate::{
     Column, DriveChoice, FileRow, FolderChoice, MainWindow,
-    config::{self, Config, TRAY_RELEASE_SECONDS},
+    config::{self, Config, SavedFilter, SearchPreset, TRAY_RELEASE_SECONDS},
     index,
     search::{self, ContentSearch, FileFilter, Hit, Options},
     search_cache::{Cache, Names, View},
@@ -427,6 +427,12 @@ fn localized_error(w: &MainWindow, e: &anyhow::Error) -> String {
             "Use absolute indexing paths",
             "검색 대상과 제외 경로는 절대 경로로 입력하세요",
         ),
+        (
+            "Index folder requires a Unicode path",
+            "색인 저장 폴더는 유니코드 경로만 사용할 수 있습니다",
+        ),
+        ("Index path must be absolute", "색인 저장 폴더는 절대 경로를 사용하세요"),
+        ("Index folder does not exist", "색인 저장 폴더를 찾을 수 없습니다"),
         ("Index unavailable", "인덱스를 준비하고 있습니다"),
         ("Invalid shortcut", "단축키 형식을 확인하세요"),
         (
@@ -1418,14 +1424,48 @@ fn columns(w: &MainWindow, c: &Config) {
     );
 }
 thread_local! {static WINDOWS_FONTS:Vec<String>=shell::font_families();}
+
+fn path_input(text: &str) -> &str {
+    let path = text.trim();
+    path.strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(path)
+}
+
+fn display_path_input(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if path.trim() == path {
+        path.into_owned()
+    } else {
+        format!("\"{path}\"")
+    }
+}
+
+fn parse_excluded_paths(text: &str) -> Vec<PathBuf> {
+    text.split('|')
+        .map(path_input)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+#[test]
+fn settings_path_inputs_preserve_spaces_and_accept_copied_paths() {
+    assert_eq!(
+        parse_excluded_paths(r#" c:\temp | C:\Program Files | "C:\My Documents" | "#),
+        [
+            PathBuf::from(r"c:\temp"),
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\My Documents"),
+        ]
+    );
+    let store = Path::new(r"C:\My Index");
+    assert_eq!(Path::new(path_input(r#" "C:\My Index" "#)), store);
+    let extended = Path::new("\\\\?\\C:\\Index ");
+    assert_eq!(path_input(&display_path_input(extended)), extended.to_str().unwrap());
+}
+
 fn setup(w: &MainWindow, c: &Config) {
-    let join = |v: &[PathBuf]| {
-        v.iter()
-            .map(|p| p.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" | ")
-            .into()
-    };
     let mut drives = config::drives();
     for d in &c.excluded_drives {
         if !drives.contains(d) {
@@ -1445,8 +1485,14 @@ fn setup(w: &MainWindow, c: &Config) {
         ))
         .into(),
     );
-    w.set_roots(join(&c.roots));
-    w.set_excludes(join(&c.exclude));
+    w.set_excludes(
+        c.exclude
+            .iter()
+            .map(|path| display_path_input(path))
+            .collect::<Vec<_>>()
+            .join(" | ")
+            .into(),
+    );
     w.set_folder_choices(ModelRc::new(VecModel::from(
         config::DEVELOPMENT_FOLDERS
             .iter()
@@ -1456,14 +1502,7 @@ fn setup(w: &MainWindow, c: &Config) {
             })
             .collect::<Vec<_>>(),
     )));
-    w.set_store_path(
-        c.index_dir
-            .as_deref()
-            .unwrap_or(Path::new(""))
-            .to_string_lossy()
-            .as_ref()
-            .into(),
-    );
+    w.set_store_path(display_path_input(&c.index_store).into());
     w.set_system_ko(config::windows_korean());
     w.set_language(match c.language.as_str() {
         "ko" => 1,
@@ -1510,21 +1549,13 @@ fn setup(w: &MainWindow, c: &Config) {
     w.set_threads(c.threads.to_string().into());
     w.set_retention(c.retention().to_string().into());
     w.set_checkpoint(c.checkpoint_pages.to_string().into());
-    set_query_list(w, QueryList::History, &c.history);
-    set_query_list(w, QueryList::Saved, &c.filters);
+    set_history(w, &c.history);
+    set_saved_filters(w, &c.filters, w.get_saved_choice());
     columns(w, c);
 }
 fn save(s: &State, w: &MainWindow) -> Result<()> {
     let mut c = s.config.borrow().clone();
-    let split = |v: SharedString| {
-        v.split('|')
-            .map(str::trim)
-            .filter(|x| !x.is_empty())
-            .map(PathBuf::from)
-            .collect::<Vec<_>>()
-    };
-    c.roots = split(w.get_roots());
-    c.exclude = split(w.get_excludes());
+    c.exclude = parse_excluded_paths(&w.get_excludes());
     c.excluded_folder_names = w
         .get_folder_choices()
         .iter()
@@ -1539,11 +1570,16 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
         .map(|d| PathBuf::from(d.path.as_str()))
         .collect();
     ensure!(
-        c.roots.iter().chain(&c.exclude).all(|p| p.is_absolute()),
+        c.exclude.iter().all(|p| p.is_absolute()),
         "Use absolute indexing paths"
     );
-    c.index_dir =
-        (!w.get_store_path().trim().is_empty()).then(|| PathBuf::from(w.get_store_path().trim()));
+    let store_path = w.get_store_path();
+    let store_path = Path::new(path_input(&store_path));
+    if store_path.as_os_str().is_empty() {
+        c.index_dir = None;
+    } else if store_path != c.index_store {
+        c.index_dir = Some(store_path.to_owned());
+    }
     c.resolve()?;
     c.cache_mib = w.get_cache_mib().parse::<u32>()?.clamp(1, 256);
     c.icon_cache = w.get_icon_cache().parse::<usize>()?.clamp(1, 2048);
@@ -1581,7 +1617,7 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
         c.autostart = w.get_startup();
     }
     let old = s.config.borrow();
-    let reindex = index::signature(&old)? != index::signature(&c)? || old.index_dir != c.index_dir;
+    let reindex = index::signature(&old)? != index::signature(&c)? || old.index_store != c.index_store;
     let cache_mode_changed = old.mode != c.mode;
     drop(old);
     c.save()?;
@@ -1600,93 +1636,55 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
     search(s, w);
     Ok(())
 }
-#[derive(Clone, Copy)]
-enum QueryList {
-    History,
-    Saved,
+fn selected_entry(index: i32) -> Option<usize> {
+    usize::try_from(index).ok()?.checked_sub(1)
 }
 
-impl QueryList {
-    fn entries(self, config: &mut Config) -> &mut Vec<String> {
-        match self {
-            Self::History => &mut config.history,
-            Self::Saved => &mut config.filters,
-        }
-    }
-
-    fn choice(self, w: &MainWindow) -> Option<usize> {
-        let index = match self {
-            Self::History => w.get_history_choice(),
-            Self::Saved => w.get_saved_choice(),
-        };
-        usize::try_from(index).ok()?.checked_sub(1)
-    }
-}
-
-fn set_query_list(w: &MainWindow, list: QueryList, entries: &[String]) {
-    let previous = match list {
-        QueryList::History => w.get_history(),
-        QueryList::Saved => w.get_saved(),
-    };
-    let choice = list
-        .choice(w)
-        .and_then(|i| previous.row_data(i + 1))
+fn set_history(w: &MainWindow, entries: &[String]) {
+    let choice = selected_entry(w.get_history_choice())
+        .and_then(|i| w.get_history().row_data(i + 1))
         .and_then(|value| entries.iter().position(|entry| entry == value.as_str()))
         .map_or(0, |i| i as i32 + 1);
-    match list {
-        QueryList::History => {
-            w.set_history(strings(
-                if w.get_ko() { "검색 기록" } else { "History" },
-                entries,
-            ));
-            w.set_history_choice(choice);
-        }
-        QueryList::Saved => {
-            w.set_saved(strings(
-                if w.get_ko() { "저장한 필터" } else { "Saved filters" },
-                entries,
-            ));
-            w.set_saved_choice(choice);
-        }
-    }
+    w.set_history(strings(
+        if w.get_ko() { "검색 기록" } else { "History" },
+        entries,
+    ));
+    w.set_history_choice(choice);
 }
 
-fn save_query_list(s: &State, w: &MainWindow, list: QueryList, mut config: Config) -> Result<()> {
+fn save_history(s: &State, w: &MainWindow, config: Config) -> Result<()> {
     config.save()?;
-    set_query_list(w, list, list.entries(&mut config));
+    set_history(w, &config.history);
     s.config.replace(config);
     Ok(())
 }
 
-fn remember(s: &State, w: &MainWindow, list: QueryList, query: &str) -> Result<()> {
+fn remember_history(s: &State, w: &MainWindow, query: &str) -> Result<()> {
     if query.trim().is_empty() {
         return Ok(());
     }
     let mut config = s.config.borrow().clone();
-    let entries = list.entries(&mut config);
+    let entries = &mut config.history;
     if entries.first().is_some_and(|entry| entry == query) {
         return Ok(());
     }
     entries.retain(|entry| entry != query);
     entries.insert(0, query.to_owned());
     entries.truncate(64);
-    save_query_list(s, w, list, config)
+    save_history(s, w, config)
 }
 
-fn delete_query(s: &State, w: &MainWindow, list: QueryList) -> Result<()> {
-    let Some(index) = list.choice(w) else {
+fn delete_history_entry(s: &State, w: &MainWindow) -> Result<()> {
+    let Some(index) = selected_entry(w.get_history_choice()) else {
         return Ok(());
     };
     let mut config = s.config.borrow().clone();
-    let entries = list.entries(&mut config);
-    if index >= entries.len() {
+    if index >= config.history.len() {
         return Ok(());
     }
-    let deleted = entries.remove(index);
-    save_query_list(s, w, list, config)?;
-    if matches!(list, QueryList::History)
-        && s.pending_history.borrow().as_deref() == Some(deleted.as_str())
-    {
+    let deleted = config.history.remove(index);
+    save_history(s, w, config)?;
+    if s.pending_history.borrow().as_deref() == Some(deleted.as_str()) {
         s.history_timer.stop();
         s.pending_history.take();
     }
@@ -1708,7 +1706,7 @@ fn queue_history(s: &State, w: &MainWindow) {
 fn flush_history(s: &State, w: &MainWindow) -> Result<()> {
     s.history_timer.stop();
     if let Some(query) = s.pending_history.take()
-        && let Err(e) = remember(s, w, QueryList::History, &query)
+        && let Err(e) = remember_history(s, w, &query)
     {
         s.pending_history.replace(Some(query));
         return Err(e);
@@ -1728,13 +1726,161 @@ fn set_search_folder(s: &State, w: &MainWindow, folder: Option<PathBuf>) {
     s.search_folder.replace(folder);
 }
 
+fn saved_filter_label(filter: &SavedFilter, ko: bool) -> String {
+    let preset = match filter {
+        SavedFilter::Preset(preset) => preset,
+        SavedFilter::Query(query) => {
+            return format!("{query} · {}", if ko { "검색어만" } else { "Query only" });
+        }
+    };
+    let mut parts = Vec::new();
+    if !preset.query.trim().is_empty() {
+        parts.push(preset.query.clone());
+    }
+    if let Some(folder) = &preset.folder {
+        parts.push(PathBuf::from(folder).to_string_lossy().into_owned());
+    }
+    if preset.body_enabled {
+        let body = if ko { "본문 검색" } else { "File contents" };
+        parts.push(if preset.body_query.trim().is_empty() {
+            body.to_owned()
+        } else {
+            format!("{body} “{}”", preset.body_query)
+        });
+    }
+    parts.extend(
+        [
+            (preset.exclude_dev, "개발 폴더 제외", "Skip dev folders"),
+            (preset.exclude_hidden, "숨김 파일 제외", "Skip hidden"),
+            (preset.files, "파일", "Files"),
+            (preset.folders, "폴더", "Folders"),
+            (preset.text, "텍스트", "Text"),
+            (preset.office, "오피스", "Office"),
+            (preset.pdf, "PDF", "PDF"),
+            (preset.case_sensitive, "대소문자", "Match case"),
+            (preset.whole_word, "단어", "Whole word"),
+            (preset.regex, "정규식", "Regex"),
+            (preset.full_path, "전체 경로", "Full path"),
+        ]
+        .into_iter()
+        .filter(|(enabled, _, _)| *enabled)
+        .map(|(_, korean, english)| if ko { korean } else { english }.to_owned()),
+    );
+    if preset.custom {
+        let custom = if ko { "커스텀" } else { "Custom" };
+        parts.push(if preset.extensions.trim().is_empty() {
+            custom.to_owned()
+        } else {
+            format!("{custom} ({})", preset.extensions)
+        });
+    }
+    if parts.is_empty() {
+        return if ko { "기본 검색 조건" } else { "Default search" }.to_owned();
+    }
+    parts.join(" · ")
+}
+
+fn set_saved_filters(w: &MainWindow, filters: &[SavedFilter], choice: i32) {
+    let ko = w.get_ko();
+    let labels: Vec<_> = filters
+        .iter()
+        .map(|filter| saved_filter_label(filter, ko))
+        .collect();
+    w.set_saved(strings(
+        if ko { "저장한 필터" } else { "Saved filters" },
+        &labels,
+    ));
+    w.set_saved_choice(choice.clamp(0, labels.len() as i32));
+}
+
+fn save_filters(s: &State, w: &MainWindow, config: Config, choice: i32) -> Result<()> {
+    config.save()?;
+    set_saved_filters(w, &config.filters, choice);
+    s.config.replace(config);
+    Ok(())
+}
+
+fn save_current_filter(s: &State, w: &MainWindow) -> Result<()> {
+    let filter = SavedFilter::Preset(SearchPreset {
+        query: w.get_query().to_string(),
+        folder: s.search_folder.borrow().as_deref().map(Into::into),
+        body_enabled: w.get_body_enabled(),
+        body_query: w.get_body_query().to_string(),
+        exclude_dev: w.get_exclude_dev(),
+        exclude_hidden: w.get_exclude_hidden(),
+        files: w.get_filter_files(),
+        folders: w.get_filter_folders(),
+        text: w.get_filter_text(),
+        office: w.get_filter_office(),
+        pdf: w.get_filter_pdf(),
+        custom: w.get_filter_custom(),
+        extensions: w.get_filter_extensions().to_string(),
+        case_sensitive: w.get_sensitive(),
+        whole_word: w.get_whole(),
+        regex: w.get_regex_mode(),
+        full_path: w.get_full_path(),
+    });
+    let mut config = s.config.borrow().clone();
+    if config.filters.first() == Some(&filter) {
+        w.set_saved_choice(1);
+        return Ok(());
+    }
+    config.filters.retain(|entry| entry != &filter);
+    config.filters.insert(0, filter);
+    config.filters.truncate(64);
+    save_filters(s, w, config, 1)
+}
+
+fn apply_saved_filter(s: &State, w: &MainWindow) {
+    let Some(index) = selected_entry(w.get_saved_choice()) else {
+        return;
+    };
+    let filter = s.config.borrow().filters.get(index).cloned();
+    match filter {
+        Some(SavedFilter::Query(query)) => w.set_query(query.into()),
+        Some(SavedFilter::Preset(preset)) => {
+            w.set_query(preset.query.into());
+            set_search_folder(s, w, preset.folder.as_ref().map(PathBuf::from));
+            w.set_body_enabled(preset.body_enabled);
+            w.set_body_query(preset.body_query.into());
+            w.set_exclude_dev(preset.exclude_dev);
+            w.set_exclude_hidden(preset.exclude_hidden);
+            w.set_filter_files(preset.files);
+            w.set_filter_folders(preset.folders);
+            w.set_filter_text(preset.text);
+            w.set_filter_office(preset.office);
+            w.set_filter_pdf(preset.pdf);
+            w.set_filter_custom(preset.custom);
+            w.set_filter_extensions(preset.extensions.into());
+            w.set_sensitive(preset.case_sensitive);
+            w.set_whole(preset.whole_word);
+            w.set_regex_mode(preset.regex);
+            w.set_full_path(preset.full_path);
+        }
+        None => return,
+    }
+    start_search(s, w, SearchMode::Filter { typing: false });
+}
+
+fn delete_saved_filter(s: &State, w: &MainWindow) -> Result<()> {
+    let Some(index) = selected_entry(w.get_saved_choice()) else {
+        return Ok(());
+    };
+    let mut config = s.config.borrow().clone();
+    if index >= config.filters.len() {
+        return Ok(());
+    }
+    config.filters.remove(index);
+    save_filters(s, w, config, 0)
+}
+
 fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
     let i = w.get_current().max(0) as usize;
     match id {
         "open" => {
             let h = native(s, i)?;
             error(flush_history(s, w));
-            error(remember(s, w, QueryList::History, &w.get_query()));
+            error(remember_history(s, w, &w.get_query()));
             shell::exec("open", &h.native, None)?;
         }
         "parent" => {
@@ -1760,6 +1906,36 @@ fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
             set_search_folder(s, w, None);
             search(s, w);
             w.invoke_focus_query();
+        }
+        "open-index-folder" => {
+            let path = w.get_store_path();
+            let folder = Path::new(path_input(&path));
+            let folder = if folder.as_os_str().is_empty() {
+                s.config.borrow().index_store.clone()
+            } else {
+                folder.to_owned()
+            };
+            ensure!(folder.is_absolute(), "Index path must be absolute");
+            ensure!(folder.is_dir(), "Index folder does not exist");
+            shell::exec("open", folder.as_os_str(), None)?;
+        }
+        "pick-index-folder" => {
+            let title = if w.get_ko() {
+                "색인 저장 폴더 선택"
+            } else {
+                "Choose an index folder"
+            };
+            let draft = w.get_store_path();
+            let draft = Path::new(path_input(&draft));
+            let initial = if draft.is_absolute() {
+                draft.to_owned()
+            } else {
+                s.config.borrow().index_store.clone()
+            };
+            if let Some(folder) = shell::pick_folder(title, Some(&initial))? {
+                ensure!(folder.to_str().is_some(), "Index folder requires a Unicode path");
+                w.set_store_path(display_path_input(&folder).into());
+            }
         }
         "open-repository" => shell::exec("open", OsStr::new(env!("CARGO_PKG_REPOSITORY")), None)?,
         "copy" | "name" => {
@@ -1789,9 +1965,10 @@ fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
             setup(w, &s.config.borrow());
             w.set_settings(false);
         }
-        "bookmark" => remember(s, w, QueryList::Saved, &w.get_query())?,
-        "delete-history" => delete_query(s, w, QueryList::History)?,
-        "delete-filter" => delete_query(s, w, QueryList::Saved)?,
+        "bookmark" => save_current_filter(s, w)?,
+        "apply-filter" => apply_saved_filter(s, w),
+        "delete-history" => delete_history_entry(s, w)?,
+        "delete-filter" => delete_saved_filter(s, w)?,
         "rebuild" => {
             tray::signal("rebuild")?;
         }
@@ -1975,7 +2152,7 @@ fn window(
     });
     w.on_filter_search(|typing| state(|s, w| start_search(s, w, SearchMode::Filter { typing })));
     w.on_action(|id| {
-        if matches!(id.as_str(), "about" | "pick-folder") {
+        if matches!(id.as_str(), "about" | "pick-folder" | "pick-index-folder") {
             // Let Slint close the menu and restore focus before opening another popup.
             slint::Timer::single_shot(Duration::ZERO, move || {
                 state(|s, w| {
@@ -1992,7 +2169,7 @@ fn window(
     w.on_record_query(|| {
         state(|s, w| {
             error(flush_history(s, w));
-            error(remember(s, w, QueryList::History, &w.get_query()));
+            error(remember_history(s, w, &w.get_query()));
         })
     });
     w.on_select_row(|i, ctrl, shift| {
@@ -2118,7 +2295,7 @@ fn window(
         slint::Timer::single_shot(Duration::from_millis(250), move || {
             if let Some(w) = weak.upgrade() {
                 let (caption, native_menu) = decoration_state(&w);
-                let tabs = (0..5)
+                let tabs = (0..4)
                     .map(|tab| {
                         w.set_settings_tab(tab);
                         serde_json::json!({

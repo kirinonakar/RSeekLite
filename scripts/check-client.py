@@ -8,7 +8,7 @@ import os
 exe=Path("target/x86_64-pc-windows-msvc/release/RSeekLite.exe").resolve()
 
 def check_settings_tabs(settings):
-    assert [tab["tab"] for tab in settings["tabs"]]==list(range(5)),settings
+    assert [tab["tab"] for tab in settings["tabs"]]==list(range(4)),settings
     assert all(
         tab["content_fits"] and tab["footer_visible"] and tab["actions_aligned"]
         for tab in settings["tabs"]

@@ -1,4 +1,4 @@
-import { LineEdit, Button, CheckBox, ComboBox, ListView, Palette, TabWidget } from "std-widgets.slint";
+import { LineEdit, Button, CheckBox, ComboBox, ListView, Palette, ScrollView, TabWidget } from "std-widgets.slint";
 import { SearchPalette, SearchGlyph, Glyph, SearchButton, SearchField, FilterGroup, FilterOption, FilterChip } from "search-style.slint";
 export struct FileRow { name:string, path:string, size:string, date:string, icon:image, selected:bool }
 export struct DriveChoice {path:string,excluded:bool}
@@ -95,10 +95,9 @@ export component MainWindow inherits Window {
         && back-button.absolute-position.x + back-button.width < save-button.absolute-position.x;
     in-out property <int> settings-tab <=> settings-tabs.current-index;
     out property <bool> settings-content-fits:
-        (root.settings-tab == 0 ? index-end.absolute-position.y
-        : root.settings-tab == 1 ? drives-end.absolute-position.y
-        : root.settings-tab == 2 ? appearance-end.absolute-position.y
-        : root.settings-tab == 3 ? behavior-end.absolute-position.y
+        (root.settings-tab == 0 ? index-scroll.absolute-position.y + index-scroll.visible-height
+        : root.settings-tab == 1 ? appearance-end.absolute-position.y
+        : root.settings-tab == 2 ? behavior-end.absolute-position.y
         : performance-end.absolute-position.y) <= settings-footer.absolute-position.y;
     callback native-theme(int);
     in-out property <string> query <=> input.text;
@@ -124,7 +123,7 @@ export component MainWindow inherits Window {
     in-out property <string> engine-status;
     in property <string> indexed-count;
     in-out property <bool> settings;
-    in-out property <string> roots; in-out property <string> excludes;
+    in-out property <string> excludes;
     in-out property <[FolderChoice]> folder-choices;
     in-out property <bool> startup; in-out property <bool> hidden-start;
     in-out property <bool> close-tray; in-out property <bool> esc-tray;
@@ -199,7 +198,6 @@ export component MainWindow inherits Window {
                 input := SearchField {
                     height: root.short ? 38px : 44px;
                     ko: root.ko;
-                    placeholder-text: root.ko ? "파일 검색" : "Search files";
                     horizontal-stretch: 1;
                     edited => { root.query-edited(); }
                     accepted => { root.record-query(); root.action("open"); }
@@ -386,8 +384,8 @@ export component MainWindow inherits Window {
                 Glyph { glyph: SearchGlyph.bookmark; ink: SearchPalette.muted; cross-axis-self-alignment: center; }
                 saved-box := ComboBox {
                     model: root.saved;
-                    selected(value) => {
-                        if self.current-index > 0 { root.query = value; root.filter-search(false); }
+                    selected => {
+                        if self.current-index > 0 { root.action("apply-filter"); }
                     }
                 }
                 SearchButton {
@@ -534,54 +532,75 @@ export component MainWindow inherits Window {
 
                 index-tab := Tab {
                     title:root.ko?"색인":"Index";
-                    SettingsPage {
-                        dense: root.short;
-                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"추가 폴더 ( | 로 구분)":"Additional folders (use |)";}LineEdit{text<=>root.roots;horizontal-stretch:1;}}
-                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"제외 경로":"Excluded paths";}LineEdit{text<=>root.excludes;horizontal-stretch:1;}}
-                        Text{text:root.ko?"색인에서 제외할 개발 폴더":"Development folders to exclude";color:Palette.foreground;}
-                        for row in Math.ceil(root.folder-choices.length / 7.0): HorizontalLayout {
-                            alignment:start; spacing:4px;
-                            for col in 7: Rectangle {
-                                width:col == 2 ? 122px : 65px;
-                                height:26px;
-                                property <int> folder-index:row * 7 + col;
-                                if self.folder-index < root.folder-choices.length: CheckBox {
-                                    text:root.folder-choices[parent.folder-index].name;
-                                    checked:root.folder-choices[parent.folder-index].excluded;
-                                    toggled=>{root.folder-choices[parent.folder-index].excluded=self.checked;}
+                    index-scroll := ScrollView {
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.visible-width;
+                        content-height: max(self.visible-height, index-page.height);
+                        index-page := SettingsPage {
+                            y: 0px;
+                            width: index-scroll.visible-width;
+                            height: self.min-height;
+                            dense: root.short;
+                            Text { text: root.ko ? "드라이브" : "Drives"; color: Palette.foreground; font-weight: 600; }
+                            CheckBox{text:root.ko?"연결된 드라이브 전체 색인":"Index connected drives";checked<=>root.all-drives;}
+                            Text{text:root.ko?"제외할 드라이브":"Excluded drives";color:Palette.foreground;}
+                            for row in Math.ceil(root.drive-choices.length / 7.0): HorizontalLayout {
+                                alignment:start; spacing:4px;
+                                for col in 7: Rectangle {
+                                    width:68px; height:32px;
+                                    property <int> drive-index:row * 7 + col;
+                                    if self.drive-index < root.drive-choices.length: CheckBox {
+                                        text:root.drive-choices[parent.drive-index].path;
+                                        checked:root.drive-choices[parent.drive-index].excluded;
+                                        toggled=>{root.drive-choices[parent.drive-index].excluded=self.checked;}
+                                    }
                                 }
                             }
-                        }
-                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"색인 저장 폴더":"Index folder";}LineEdit{text<=>root.store-path;horizontal-stretch:1;}}
-                        HorizontalLayout {alignment:start;spacing:12px;
-                            CheckBox{text:root.ko?"크기":"Size";checked<=>root.sizes;}
-                            CheckBox{text:root.ko?"수정 날짜":"Modified";checked<=>root.dates;}
-                            CheckBox{text:root.ko?"속성":"Attributes";checked<=>root.attrs;}
-                        }
-                        CheckBox{text:root.ko?"검색 가속 (색인 용량 증가)":"Accelerate search (larger index)";checked<=>root.grams;}
-                        index-end := Rectangle {height:0px;}
-                    }
-                }
-
-                drives-tab := Tab {
-                    title:root.ko?"드라이브":"Drives";
-                    SettingsPage {
-                        dense: root.short;
-                        CheckBox{text:root.ko?"연결된 드라이브 전체 색인":"Index connected drives";checked<=>root.all-drives;}
-                        Text{text:root.ko?"제외할 드라이브":"Excluded drives";color:Palette.foreground;}
-                        for row in Math.ceil(root.drive-choices.length / 7.0): HorizontalLayout {
-                            alignment:start; spacing:4px;
-                            for col in 7: Rectangle {
-                                width:68px; height:32px;
-                                property <int> drive-index:row * 7 + col;
-                                if self.drive-index < root.drive-choices.length: CheckBox {
-                                    text:root.drive-choices[parent.drive-index].path;
-                                    checked:root.drive-choices[parent.drive-index].excluded;
-                                    toggled=>{root.drive-choices[parent.drive-index].excluded=self.checked;}
+                            Rectangle { height: 1px; background: SearchPalette.divider; }
+                            Text { text: root.ko ? "색인 설정" : "Index settings"; color: Palette.foreground; font-weight: 600; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                SettingLabel { text: root.ko ? "제외 경로" : "Excluded paths"; }
+                                LineEdit {
+                                    text <=> root.excludes;
+                                    placeholder-text: "c:\\temp | c:\\tmp";
+                                    horizontal-stretch: 1;
                                 }
                             }
+                            Text{text:root.ko?"색인에서 제외할 개발 폴더":"Development folders to exclude";color:Palette.foreground;}
+                            for row in Math.ceil(root.folder-choices.length / 7.0): HorizontalLayout {
+                                alignment:start; spacing:4px;
+                                for col in 7: Rectangle {
+                                    width:col == 2 ? 122px : 65px;
+                                    height:26px;
+                                    property <int> folder-index:row * 7 + col;
+                                    if self.folder-index < root.folder-choices.length: CheckBox {
+                                        text:root.folder-choices[parent.folder-index].name;
+                                        checked:root.folder-choices[parent.folder-index].excluded;
+                                        toggled=>{root.folder-choices[parent.folder-index].excluded=self.checked;}
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                SettingLabel { text: root.ko ? "색인 저장 폴더" : "Index folder"; }
+                                LineEdit { text <=> root.store-path; horizontal-stretch: 1; }
+                                Button {
+                                    text: root.ko ? "열기" : "Open";
+                                    clicked => { root.action("open-index-folder"); }
+                                }
+                                Button {
+                                    text: root.ko ? "찾아보기…" : "Browse…";
+                                    clicked => { root.action("pick-index-folder"); }
+                                }
+                            }
+                            HorizontalLayout {alignment:start;spacing:12px;
+                                CheckBox{text:root.ko?"크기":"Size";checked<=>root.sizes;}
+                                CheckBox{text:root.ko?"수정 날짜":"Modified";checked<=>root.dates;}
+                                CheckBox{text:root.ko?"속성":"Attributes";checked<=>root.attrs;}
+                            }
+                            CheckBox{text:root.ko?"검색 가속 (색인 용량 증가)":"Accelerate search (larger index)";checked<=>root.grams;}
                         }
-                        drives-end := Rectangle {height:0px;}
                     }
                 }
 

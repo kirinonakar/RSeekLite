@@ -2,8 +2,54 @@ use crate::{config, index, ntfs, search};
 use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
+
+#[test]
+fn saved_filter_presets_round_trip_alongside_legacy_queries() {
+    use config::{SavedFilter, SavedFolder, SearchPreset};
+
+    let mut config: config::Config =
+        serde_json::from_str(r#"{"filters":["ext:pdf","report"],"history":["recent"]}"#).unwrap();
+    assert_eq!(
+        config.filters,
+        [
+            SavedFilter::Query("ext:pdf".into()),
+            SavedFilter::Query("report".into())
+        ]
+    );
+    let unicode_folder = Path::new(r"C:\자료\보고서");
+    let raw_folder = unicode_folder.join(OsString::from_wide(&[0xd800]));
+    let preset = SearchPreset {
+        query: String::new(),
+        folder: Some(raw_folder.as_path().into()),
+        body_enabled: true,
+        body_query: "예산".into(),
+        text: true,
+        custom: true,
+        extensions: "md;log".into(),
+        case_sensitive: true,
+        exclude_hidden: true,
+        ..Default::default()
+    };
+    config.filters.push(SavedFilter::Preset(preset.clone()));
+    config.filters.push(SavedFilter::Preset(SearchPreset {
+        folder: Some(unicode_folder.into()),
+        ..SearchPreset::default()
+    }));
+    let reloaded: config::Config =
+        serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+    assert_eq!(reloaded.filters, config.filters);
+    assert_eq!(reloaded.history, ["recent"]);
+    let SavedFilter::Preset(restored) = &reloaded.filters[2] else {
+        panic!("expected a saved filter with options");
+    };
+    assert_eq!(restored, &preset);
+    assert_eq!(PathBuf::from(restored.folder.as_ref().unwrap()), raw_folder);
+    assert!(matches!(SavedFolder::from(unicode_folder), SavedFolder::Text(_)));
+}
+
 #[test]
 fn raw_names_and_parent_updates() {
     let db = rusqlite::Connection::open_in_memory().unwrap();

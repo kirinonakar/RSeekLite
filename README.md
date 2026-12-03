@@ -6,7 +6,7 @@ A lightweight, high-speed Windows file search utility written in Rust and Slint,
 
 ## Getting started
 
-Download **RSeekLite.exe** for portable use or **RSeekLite-Setup-x64.exe** for a per-user installation on Windows 11 x64. Start the application as your normal Windows user. The first run indexes accessible files and folders on connected drives. In **Tools → Settings**, check drives to exclude and save. Additional folders, UNC shares, and excluded paths can be entered separately.
+Download **RSeekLite.exe** for portable use or **RSeekLite-Setup-x64.exe** for a per-user installation on Windows 11 x64. Start the application as your normal Windows user. The first run indexes accessible files and folders on connected drives. In **Tools → Settings → Index**, choose which drives to exclude and separate excluded paths with `|`. Folder names can contain spaces, and paths copied with surrounding quotes can be pasted directly.
 
 The window opens with an empty result table. Type a filename or turn on **File contents** and enter a phrase. Double-click a name to open the item. Double-click the **Path** column to open its containing folder. **Open location** selects the item in Explorer. Right-click a result for its Windows Shell menu.
 
@@ -38,7 +38,7 @@ Enable **Exclude dev folders** to hide folders named `venv`, `.venv`, `node_modu
 
 Enable **Exclude hidden files** to omit entries with the Windows Hidden attribute.
 
-Click **Search in folder…** beside the search field to limit filename and content searches to indexed entries in the selected folder and its subfolders. Use **Clear** beside the folder path to search all indexed locations again. Click **Save filter** beside the search field to save the current query to **Saved filters**.
+Click **Search in folder…** beside the search field to limit filename and content searches to indexed entries in the selected folder and its subfolders. Use **Clear** beside the folder path to search all indexed locations again. **Save filter** captures the filename and content queries, the folder scope, the file types and custom extensions, and the search options. Selecting an entry in **Saved filters** restores its search criteria and reruns the search. Older entries restore the filename query they originally saved.
 
 Hover over a truncated filename or path to read the full text. Click a column header to sort and drag its edge to resize. Columns, sort order and window geometry are saved. Use Ctrl-click or Shift-click for multiple selection, Ctrl+A in the results for all matches, and **Edit** to copy names or paths. Export writes the ordered results to UTF-8 TSV.
 
@@ -72,7 +72,7 @@ Enable **File contents** and enter a phrase. The type checkboxes and filename in
 
 CLI search reads a transactionally consistent snapshot of the active database directly. JSON results are UTF-8 arrays. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. When calling the GUI-subsystem executable from an interactive PowerShell session, piping to `Out-Host` makes the shell wait for textual output.
 
-Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Supply `--data-dir D:\Portable\RSeekData` or set `RSEEKLITE_HOME` for a portable profile. Apply the same profile to tray, CLI and MCP processes. A setting can move the index to another directory. Use a user-private location for the database and search history. `--reindex --root D:\Projects` saves an explicit folder scope and builds it synchronously.
+Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Supply `--data-dir D:\Portable\RSeekData` or set `RSEEKLITE_HOME` for a portable profile. Apply the same profile to tray, CLI and MCP processes. **Tools → Settings → Index** shows the current **Index folder**. Use **Open** to view it in File Explorer, or **Browse…** and **Save settings** to change it. Use a user-private location for the database and search history. `--reindex --root D:\Projects` saves an explicit folder scope and builds it synchronously.
 
 ## NTFS indexing and the optional Windows service
 

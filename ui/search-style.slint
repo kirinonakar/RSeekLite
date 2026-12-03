@@ -88,7 +88,6 @@ export component SearchButton inherits Rectangle {
 }
 
 export component SearchField inherits Rectangle {
-    in property <string> placeholder-text;
     in property <bool> ko;
     in-out property <string> text <=> edit.text;
     callback accepted();
@@ -111,16 +110,6 @@ export component SearchField inherits Rectangle {
             min-width: 80px;
             horizontal-stretch: 1;
             clip: true;
-            Text {
-                x: 0px;
-                width: 100%;
-                height: 100%;
-                text: root.text == "" && edit.preedit-text == "" ? root.placeholder-text : "";
-                font-size: edit.font-size;
-                color: SearchPalette.muted;
-                vertical-alignment: center;
-                accessible-role: none;
-            }
             ContextMenuArea {
                 Menu {
                     MenuItem { title: root.ko ? "실행 취소" : "Undo"; activated => { edit.undo(); } }
@@ -141,7 +130,7 @@ export component SearchField inherits Rectangle {
                     selection-background-color: SearchPalette.blue-tint;
                     selection-foreground-color: SearchPalette.ink;
                     vertical-alignment: center;
-                    accessible-placeholder-text: root.placeholder-text;
+                    accessible-label: root.ko ? "파일 검색" : "Search files";
                     cursor-position-changed(position) => {
                         self.scroll-offset = min(-position.x, max(self.scroll-offset, parent.width - self.text-cursor-width - position.x));
                     }

@@ -2,9 +2,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     io::Write,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -28,6 +29,60 @@ pub const TRAY_RELEASE_SECONDS: u32 = 10;
 
 pub const TEMP_PREFIX: &str = ".rseeklite-tmp-";
 pub const TEMP_RANDOM_LEN: usize = 6;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SavedFilter {
+    Query(String),
+    Preset(SearchPreset),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchPreset {
+    pub query: String,
+    pub folder: Option<SavedFolder>,
+    pub body_enabled: bool,
+    pub body_query: String,
+    pub exclude_dev: bool,
+    pub exclude_hidden: bool,
+    pub files: bool,
+    pub folders: bool,
+    pub text: bool,
+    pub office: bool,
+    pub pdf: bool,
+    pub custom: bool,
+    pub extensions: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+    pub full_path: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SavedFolder {
+    Text(String),
+    Utf16(Vec<u16>),
+}
+
+impl From<&Path> for SavedFolder {
+    fn from(path: &Path) -> Self {
+        match path.to_str() {
+            Some(s) => Self::Text(s.to_owned()),
+            None => Self::Utf16(path.as_os_str().encode_wide().collect()),
+        }
+    }
+}
+
+impl From<&SavedFolder> for PathBuf {
+    fn from(folder: &SavedFolder) -> Self {
+        match folder {
+            SavedFolder::Text(path) => Self::from(path),
+            SavedFolder::Utf16(path) => Self::from(OsString::from_wide(path)),
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
@@ -66,7 +121,7 @@ pub struct Config {
     pub retain_seconds: u32,
     pub checkpoint_pages: u32,
     pub history: Vec<String>,
-    pub filters: Vec<String>,
+    pub filters: Vec<SavedFilter>,
     pub widths: [i32; 4],
     pub columns: [bool; 4],
     pub sort: String,
