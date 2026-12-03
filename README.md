@@ -4,6 +4,8 @@
 
 A lightweight, high-speed Windows file search utility written in Rust and Slint, designed to minimize idle memory usage.
 
+![screenshot](screenshot.png)
+
 ## Getting started
 
 Download **RSeekLite.exe** for portable use or **RSeekLite-Setup-x64.exe** for a per-user installation on Windows 11 x64. Start the application as your normal Windows user. The first run indexes accessible files and folders on connected drives. In **Tools → Settings → Index**, choose which drives to exclude and separate excluded paths with `|`. Folder names can contain spaces, and paths copied with surrounding quotes can be pasted directly.
@@ -171,4 +173,3 @@ Use stable Rust with the x64 MSVC toolchain and Windows SDK. Packaging uses Inno
 The tests cover live file changes, index generations and corruption recovery, query semantics, Unicode preservation, cancellation, raw journal bounds, hard-link directory records, content extraction, language selection, caption state, settings layout, and the MCP handshake and tool calls. Elevated service installation, full-volume MFT/USN operation, manual Explorer interactions and long-running production use need additional Windows verification.
 
 RSeekLite is distributed under **GPL-3.0-only**, including Slint's GPL option. Preserve the license, source availability and applicable third-party notices when redistributing. The release embeds notices from the locked Windows dependency graph and the MIT notice for code adapted from rdocs2md. Extract them with `RSeekLite.exe --licenses notices.zip`. [License](LICENSE) · [Slint licensing](https://slint.dev/get-started)
-
