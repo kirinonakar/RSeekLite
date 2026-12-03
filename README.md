@@ -33,24 +33,6 @@ Run the application to build the index. Standard indexing requires no administra
 
 Enable **File contents** to search document text. Only filenames and metadata are indexed.
 
-## Performance
-
-- **2.60 MiB** tray private working set (3.38 MiB private bytes; 15.78 MiB total working set).
-- **69–131 ms** search window activation.
-- **234.5 MB** index for 3.38 million entries.
-
-Filename search benchmark:
-
-| Indexed entries | Cold | Warm |
-|---:|---:|---:|
-| 1 million | 126.44 ms | 1.69 ms |
-| 10 million | 1,372.21 ms | 58.84 ms |
-| 30 million | 5,775.80 ms | 459.66 ms |
-
-Measured on Windows 11 x64, i5-13600K, ~64 GiB RAM. Tray memory and activation use a separate 1,024-file fixture without the NTFS service. Search timings use synthetic entries and exclude path formatting and display.
-
-[Full benchmarks](benchmarks) · [Methodology](REFERENCE.md#measurements)
-
 ## CLI
 
 ```powershell

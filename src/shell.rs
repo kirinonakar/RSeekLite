@@ -99,6 +99,8 @@ pub fn context(p: &Path, drag: bool) -> Result<()> {
                     ..Default::default()
                 };
                 menu.InvokeCommand(&ci)?;
+            } else {
+                refresh_cursor_after_menu(hwnd);
             }
             Ok(())
         })();
@@ -106,6 +108,26 @@ pub fn context(p: &Path, drag: bool) -> Result<()> {
         result
     }
 }
+
+fn refresh_cursor_after_menu(hwnd: HWND) {
+    // The menu can consume cursor moves, while winit uses the last client
+    // position it received to route the next wheel event.
+    unsafe {
+        let mut cursor = POINT::default();
+        let mut client = RECT::default();
+        if GetActiveWindow() == hwnd
+            && GetCursorPos(&mut cursor) != 0
+            && ScreenToClient(hwnd, &mut cursor) != 0
+            && GetClientRect(hwnd, &mut client) != 0
+            && PtInRect(&client, cursor) != 0
+        {
+            // WM_MOUSEMOVE encodes the client coordinates as signed 16-bit values.
+            let position = u32::from(cursor.x as u16) | (u32::from(cursor.y as u16) << 16);
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, position as LPARAM);
+        }
+    }
+}
+
 pub fn save_path() -> Result<Option<PathBuf>> {
     unsafe {
         let mut name = vec![0u16; 32768];

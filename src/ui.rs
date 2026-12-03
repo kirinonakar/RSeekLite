@@ -1708,25 +1708,19 @@ fn remember_history(s: &State, w: &MainWindow, query: &str) -> Result<()> {
     }
     entries.retain(|entry| entry != query);
     entries.insert(0, query.to_owned());
-    entries.truncate(64);
+    entries.truncate(100);
     save_history(s, w, config)
 }
 
-fn delete_history_entry(s: &State, w: &MainWindow) -> Result<()> {
-    let Some(index) = selected_entry(w.get_history_choice()) else {
-        return Ok(());
-    };
+fn clear_history(s: &State, w: &MainWindow) -> Result<()> {
+    s.history_timer.stop();
+    s.pending_history.take();
     let mut config = s.config.borrow().clone();
-    if index >= config.history.len() {
+    if config.history.is_empty() {
         return Ok(());
     }
-    let deleted = config.history.remove(index);
-    save_history(s, w, config)?;
-    if s.pending_history.borrow().as_deref() == Some(deleted.as_str()) {
-        s.history_timer.stop();
-        s.pending_history.take();
-    }
-    Ok(())
+    config.history.clear();
+    save_history(s, w, config)
 }
 
 fn queue_history(s: &State, w: &MainWindow) {
@@ -2012,7 +2006,7 @@ fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
         }
         "bookmark" => save_current_filter(s, w)?,
         "apply-filter" => apply_saved_filter(s, w),
-        "delete-history" => delete_history_entry(s, w)?,
+        "clear-history" => clear_history(s, w)?,
         "delete-filter" => delete_saved_filter(s, w)?,
         "rebuild" => {
             tray::signal("rebuild")?;
@@ -2245,8 +2239,29 @@ fn window(
     });
     w.on_context(|i| {
         state(|s, w| {
+            // Explorer-like: right-clicking outside the current selection selects that row,
+            // while right-clicking a row that is already selected keeps the selection intact.
+            let selected = s.rows.sel.borrow().has(i as usize);
+            if !selected {
+                w.set_plain_selection(true);
+                s.rows.sel.borrow_mut().choose(i as usize, false, false);
+            }
             w.set_current(i);
-            error(native(s, i as usize).and_then(|h| shell::context(&h.path, false)))
+            let path = match native(s, i as usize) {
+                Ok(hit) => hit.path,
+                Err(e) => return error(Err(e)),
+            };
+            // TrackPopupMenu runs a Windows message loop. Let Slint finish the
+            // right-button release before handing pointer input to that loop.
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                state(|s, w| {
+                    if !s.hidden.get() {
+                        let result = shell::context(&path, false);
+                        w.window().dispatch_event(slint::platform::WindowEvent::PointerExited);
+                        error(result);
+                    }
+                });
+            });
         })
     });
     w.on_drag(|i| {

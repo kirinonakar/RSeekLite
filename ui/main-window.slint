@@ -421,10 +421,10 @@ export component MainWindow inherits Window {
                     width: 30px; height: 30px;
                     cross-axis-self-alignment: center;
                     glyph: SearchGlyph.trash;
-                    label: root.ko ? "선택한 검색 기록 삭제" : "Delete selected search history entry";
+                    label: root.ko ? "검색 기록 전체 삭제" : "Clear all search history";
                     text: "";
-                    enabled: root.history-choice > 0;
-                    clicked => { root.action("delete-history"); }
+                    enabled: root.history.length > 1;
+                    clicked => { root.action("clear-history"); }
                 }
                 Rectangle { width: 1px; height: 18px; cross-axis-self-alignment: center; background: SearchPalette.line; }
                 Glyph { glyph: SearchGlyph.bookmark; ink: SearchPalette.muted; cross-axis-self-alignment: center; }
@@ -501,18 +501,33 @@ export component MainWindow inherits Window {
                                     background: SearchPalette.divider;
                                 }
                                 touch := TouchArea {
+                                    // Right-click opens the native menu on release: opening it on
+                                    // pointer-down left `pressed` stuck, so the following move
+                                    // re-armed the drag path instead of acting as a click.
+                                    private property <bool> left-pressed: false;
+                                    private property <bool> dragged: false;
                                     pointer-event(event) => {
                                         if event.kind == PointerEventKind.down {
+                                            self.dragged = false;
+                                            self.left-pressed = event.button == PointerEventButton.left;
                                             if event.button == PointerEventButton.left {
                                                 root.current = i;
                                                 root.select-row(i, event.modifiers.control, event.modifiers.shift);
                                                 keys.focus();
                                             }
+                                        }
+                                        if event.kind == PointerEventKind.up {
+                                            self.left-pressed = false;
                                             if event.button == PointerEventButton.right { root.context(i); }
                                         }
+                                        if event.kind == PointerEventKind.cancel { self.left-pressed = false; }
                                     }
                                     moved => {
-                                        if self.pressed && abs(self.mouse-x - self.pressed-x) + abs(self.mouse-y - self.pressed-y) > 8px { root.drag(i); }
+                                        if self.pressed && self.left-pressed && !self.dragged
+                                            && abs(self.mouse-x - self.pressed-x) + abs(self.mouse-y - self.pressed-y) > 8px {
+                                            self.dragged = true;
+                                            root.drag(i);
+                                        }
                                     }
                                     double-clicked => {
                                         if root.columns[1].shown && self.mouse-x >= root.columns[0].width
