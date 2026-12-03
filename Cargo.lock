@@ -4030,6 +4030,7 @@ name = "rseeklite"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "cfb",
  "chrono",
  "clipboard-win",
@@ -4038,6 +4039,7 @@ dependencies = [
  "flate2",
  "lopdf",
  "memchr",
+ "memmap2",
  "notify",
  "regex",
  "roxmltree",

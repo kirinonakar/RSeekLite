@@ -45,83 +45,6 @@ fn tune(db: &Connection, c: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn prefetch(path: &Path, cancelled: &std::sync::atomic::AtomicBool) -> Result<()> {
-    use std::{io, os::windows::io::AsRawHandle, ptr, sync::atomic::Ordering};
-    use windows_sys::Win32::System::{
-        Memory::*,
-        ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION},
-        Threading::{
-            GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
-        },
-    };
-
-    struct View(MEMORY_MAPPED_VIEW_ADDRESS);
-    impl Drop for View {
-        fn drop(&mut self) {
-            unsafe { UnmapViewOfFile(self.0) };
-        }
-    }
-
-    // File-backed pages remain reclaimable. Bound readahead for indexes larger than available RAM.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
-    let file = fs::File::open(path)?;
-    let mut memory = PERFORMANCE_INFORMATION::default();
-    let info_size = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
-    let budget = if unsafe { K32GetPerformanceInfo(&mut memory, info_size) } != 0 {
-        memory.PhysicalAvailable.saturating_mul(memory.PageSize) / 2
-    } else {
-        MMAP_BYTES
-    };
-    let size = file.metadata()?.len().min(budget as u64) as usize;
-    if size == 0 || cancelled.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    let mapping = unsafe {
-        CreateFileMappingW(file.as_raw_handle(), ptr::null(), PAGE_READONLY, 0, 0, ptr::null())
-    };
-    if mapping.is_null() {
-        return Err(io::Error::last_os_error().into());
-    }
-    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size) };
-    let map_error = view.Value.is_null().then(io::Error::last_os_error);
-    unsafe { windows_sys::Win32::Foundation::CloseHandle(mapping) };
-    if let Some(error) = map_error {
-        return Err(error.into());
-    }
-    let view = View(view);
-    const CHUNK: usize = 8 * 1024 * 1024;
-    for offset in (0..size).step_by(CHUNK) {
-        if cancelled.load(Ordering::Relaxed) {
-            break;
-        }
-        let range = WIN32_MEMORY_RANGE_ENTRY {
-            VirtualAddress: view.0.Value.cast::<u8>().wrapping_add(offset).cast(),
-            NumberOfBytes: CHUNK.min(size - offset),
-        };
-        if unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0) } == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn prefetch_releases_the_index_mapping() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("index.db");
-    let db = Connection::open(&path).unwrap();
-    schema(&db).unwrap();
-    drop(db);
-
-    let index = path.clone();
-    std::thread::spawn(move || prefetch(&index, &Default::default()))
-        .join()
-        .unwrap()
-        .unwrap();
-    assert!(fs::File::create(path).is_ok());
-}
-
 pub fn reader(c: &Config) -> Result<Connection> {
     reader_at(c, &active(c)?)
 }
@@ -152,7 +75,67 @@ pub fn reader_at(c: &Config, path: &Path) -> Result<Connection> {
 pub fn writer(c: &Config) -> Result<Connection> {
     let db = Connection::open_with_flags(active(c)?, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     tune(&db, c)?;
+    if db.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))? == VERSION {
+        enable_search_changes(&db)?;
+        db.execute(
+            "DELETE FROM search_changes WHERE seq <= (SELECT seq-? FROM sqlite_sequence WHERE name='search_changes')",
+            [SEARCH_CHANGE_WINDOW],
+        )?;
+    }
     Ok(db)
+}
+
+pub(crate) const SEARCH_CHANGE_WINDOW: i64 = 100_000;
+
+pub(crate) fn enable_search_changes(db: &Connection) -> Result<()> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='search_change_update')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    db.execute_batch(
+        "SAVEPOINT search_tracking;
+         CREATE TABLE IF NOT EXISTS search_changes (
+             seq INTEGER PRIMARY KEY AUTOINCREMENT, id INTEGER NOT NULL UNIQUE, subtree INTEGER NOT NULL
+         );
+         CREATE TRIGGER IF NOT EXISTS search_change_insert AFTER INSERT ON files BEGIN
+             INSERT OR REPLACE INTO search_changes(id,subtree) VALUES(new.id,0);
+         END;
+         CREATE TRIGGER IF NOT EXISTS search_change_delete AFTER DELETE ON files BEGIN
+             INSERT OR REPLACE INTO search_changes(id,subtree) VALUES(old.id,0);
+         END;
+         CREATE TRIGGER IF NOT EXISTS search_change_update
+         AFTER UPDATE OF parent,raw,display,norm,attr,size,mtime,ext ON files
+         WHEN old.parent IS NOT new.parent OR old.raw IS NOT new.raw OR old.display IS NOT new.display
+              OR old.norm IS NOT new.norm OR old.attr IS NOT new.attr OR old.size IS NOT new.size
+              OR old.mtime IS NOT new.mtime OR old.ext IS NOT new.ext
+         BEGIN
+             INSERT OR REPLACE INTO search_changes(id,subtree) VALUES(new.id,
+                 coalesce((SELECT subtree FROM search_changes WHERE id=new.id),0) OR
+                 (((old.attr | new.attr)&16)!=0 AND
+                 (old.parent IS NOT new.parent OR old.raw IS NOT new.raw OR
+                  old.display IS NOT new.display OR (old.attr&16)!=(new.attr&16))));
+         END;
+         RELEASE search_tracking;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn search_revision(db: &Connection) -> Result<Option<i64>> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='search_changes')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    Ok(Some(db.query_row(
+        "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='search_changes'),0)",
+        [],
+        |row| row.get(0),
+    )?))
 }
 pub fn lock(c: &Config) -> Result<fs::File> {
     let dir = c.store()?;
@@ -286,7 +269,12 @@ pub fn upsert(
 pub fn relocate(db: &Connection, id: i64, parent: i64, name: &OsStr) -> Result<()> {
     let raw = packed(name);
     let (display, norm, ext) = spell(name);
-    db.execute("UPDATE files SET parent=?,raw=?,display=?,norm=?,ext=CASE WHEN attr&16=0 THEN ? END WHERE id=?",params![parent,raw.as_ref(),display,norm,ext,id])?;
+    db.execute(
+        "UPDATE files SET parent=?1,raw=?2,display=?3,norm=?4,ext=CASE WHEN attr&16=0 THEN ?5 END
+         WHERE id=?6 AND (parent IS NOT ?1 OR raw IS NOT ?2 OR display IS NOT ?3 OR norm IS NOT ?4
+                          OR ext IS NOT CASE WHEN attr&16=0 THEN ?5 END)",
+        params![parent,raw.as_ref(),display,norm,ext,id],
+    )?;
     Ok(())
 }
 pub(crate) fn stamp(t: u64) -> i64 {
@@ -332,7 +320,8 @@ pub fn excluded(c: &Config, p: &Path) -> bool {
             && p.parent().is_some_and(|p| c.excludes_folder_path(p)))
 }
 fn excluded_by_path(c: &Config, p: &Path) -> bool {
-    c.exclude
+    within(p, &c.app_home.join("scratch").join(WORK_DIR))
+        || c.exclude
         .iter()
         .chain(&c.excluded_drives)
         .any(|v| within(p, v))
@@ -348,11 +337,6 @@ pub fn excluded_entry(c: &Config, p: &Path, attributes: u32) -> bool {
 fn app_artifact(c: &Config, p: &Path) -> bool {
     let Some((parent, name)) = p.parent().zip(p.file_name().and_then(OsStr::to_str)) else {
         return false;
-    };
-    let same_directory = |a: &Path, b: &Path| {
-        let a = a.components();
-        let b = b.components();
-        a.clone().count() == b.clone().count() && a.zip(b).all(|(a, b)| same_component(a, b))
     };
     if let Some(suffix) = name.strip_prefix(crate::config::TEMP_PREFIX) {
         return suffix.len() == crate::config::TEMP_RANDOM_LEN
@@ -379,6 +363,23 @@ fn app_artifact(c: &Config, p: &Path) -> bool {
         || name.eq_ignore_ascii_case("writer.lock")
         || (name.starts_with("files-") && generation_file(name).is_some()))
         && same_directory(parent, &c.index_store)
+}
+fn same_directory(a: &Path, b: &Path) -> bool {
+    let a = a.components();
+    let b = b.components();
+    a.clone().count() == b.clone().count() && a.zip(b).all(|(a, b)| same_component(a, b))
+}
+
+pub(crate) fn runtime_directory(c: &Config, path: &Path) -> bool {
+    same_directory(path, &c.index_store)
+        || same_directory(path, &c.app_home)
+        || same_directory(path, &c.app_home.join("scratch"))
+}
+
+pub(crate) fn runtime_artifact(c: &Config, path: &Path) -> bool {
+    path.parent().is_some_and(|parent| {
+        runtime_directory(c, parent) && app_artifact(c, path)
+    })
 }
 pub fn within(p: &Path, base: &Path) -> bool {
     let mut a = p.components();
@@ -805,6 +806,7 @@ pub fn build_generation(
                 crate::ntfs::finish_initial(&tx, c, root)?;
             }
         }
+        enable_search_changes(&tx)?;
         tx.commit()?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE);")?;
         drop(db);
@@ -823,7 +825,8 @@ fn generation_file(name: &str) -> Option<(&str, &str)> {
     let (pid, timestamp) = stem.strip_prefix("files-")?.split_once('-')?;
     (pid.parse::<u32>().is_ok()
         && timestamp.parse::<u128>().is_ok()
-        && matches!(suffix, "" | "-wal" | "-shm" | "-journal"))
+        && (matches!(suffix, "" | "-wal" | "-shm" | "-journal" | ".search-lock")
+            || suffix.strip_prefix(".search-").is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))))
     .then_some((stem, suffix))
 }
 fn cleanup(dir: &Path, active: &str) {
@@ -872,8 +875,14 @@ pub fn sources(db: &Connection) -> Result<std::collections::BTreeMap<String, Str
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
+const WORK_DIR: &str = ".rseeklite-work";
+
+pub(crate) fn scratch() -> Result<PathBuf> {
+    Ok(crate::config::home()?.join("scratch").join(WORK_DIR))
+}
+
 pub fn temp_dir() -> Result<()> {
-    let dir = crate::config::home()?.join("scratch");
+    let dir = scratch()?;
     fs::create_dir_all(&dir)?;
     let name = crate::tray::wide(dir);
     // Called before spawning threads or opening any SQLite connection. SQLite copies this string.

@@ -427,9 +427,13 @@ fn session(
             let mut batch = batch.lock().unwrap();
             match event {
                 Ok(e) if !e.need_rescan() => {
-                    if matches!(e.kind, EventKind::Access(_))
-                        || e.paths.iter().all(|p| index::excluded(&exclusions, p))
-                    {
+                    let ignored = |path: &Path| {
+                        index::excluded(&exclusions, path)
+                            || index::runtime_artifact(&exclusions, path)
+                            || (matches!(e.kind, EventKind::Modify(kind) if !matches!(kind, ModifyKind::Name(_)))
+                                && index::runtime_directory(&exclusions, path))
+                    };
+                    if matches!(e.kind, EventKind::Access(_)) || e.paths.iter().all(|path| ignored(path)) {
                         return;
                     }
                     if matches!(
@@ -441,7 +445,7 @@ fn session(
                         batch.moves.push((e.paths[0].clone(), e.paths[1].clone()));
                     }
                     for p in e.paths {
-                        if index::excluded(&exclusions, &p) {
+                        if ignored(&p) {
                             continue;
                         }
                         if let Some(root) = exclusions.targets.iter().find(|r| index::within(&p, r))
@@ -505,6 +509,7 @@ fn session(
     drop(_broker);
     status("Ready");
     index_changed();
+    let _preheat = crate::search_cache::preheat(c.clone());
     let mut next = Instant::now() + Duration::from_secs(300);
     loop {
         if stopping() {

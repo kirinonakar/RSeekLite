@@ -22,6 +22,8 @@ zip = { version = "9.8", default-features = false, features = ["deflate-flate2"]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 memchr = "2"
+memmap2 = "0.9"
+bytemuck = { version = "1", features = ["derive"] }
 notify = { version = "8.2", default-features = false }
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled", "hooks", "functions"] }

@@ -3,7 +3,7 @@ use crate::{
     config::{self, Config, TRAY_RELEASE_SECONDS},
     index,
     search::{self, ContentSearch, FileFilter, Hit, Options},
-    search_cache::{Cache, Names},
+    search_cache::{Cache, Names, View},
     shell, tray,
 };
 use anyhow::{Context, Result, ensure};
@@ -315,6 +315,7 @@ struct State {
     config: RefCell<Config>,
     search_folder: RefCell<Option<PathBuf>>,
     cache: RefCell<Option<Arc<Cache>>>,
+    result_view: RefCell<Option<(PathBuf, View)>>,
     generation: Cell<u64>,
     cancel: RefCell<Arc<AtomicBool>>,
     debounce: slint::Timer,
@@ -627,6 +628,7 @@ fn task(
 struct Refresh {
     sender: Sender<Req>,
     cached: Vec<(usize, Vec<Hit>)>,
+    previous: Option<(PathBuf, View)>,
 }
 
 enum ResultUpdate {
@@ -866,15 +868,15 @@ fn search_ids(
     cancel: &Arc<AtomicBool>,
     cache: Option<&Arc<Cache>>,
     mut emit: impl FnMut(i64) -> Result<()>,
-) -> Result<u64> {
+) -> Result<(u64, Option<View>)> {
     let terms = Names::terms(query, options);
     let eligible = cache.zip(terms.as_deref());
     let mut ready = None;
     if let Some((cache, terms)) = eligible {
         let publication = cache.publication();
-        if let Some(names) = cache.begin(db)? {
-            if names.stream(terms, options, cancel, PAGE, &mut emit)? {
-                return Ok(0);
+        if let Some(view) = cache.begin(db)? {
+            if view.stream(terms, options, cancel, PAGE, None, &mut emit)? {
+                return Ok((0, Some(view)));
             }
         } else {
             let cache = cache.clone();
@@ -888,7 +890,7 @@ fn search_ids(
 
     let plan = search::plan(db, query, options, None)?;
     match search::stream_until_ready(db, &plan, cancel.clone(), ready, &mut emit) {
-        Ok((_, _, _, skipped)) => Ok(skipped),
+        Ok((_, _, _, skipped)) => Ok((skipped, None)),
         Err(e) if !cancel.load(Ordering::Relaxed)
             && e.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code)
                 == Some(rusqlite::ErrorCode::OperationInterrupted)
@@ -899,14 +901,14 @@ fn search_ids(
             if !db.is_autocommit() {
                 db.execute_batch("ROLLBACK")?;
             }
-            if let Some(names) = cache.begin(db)?
-                && names.stream(terms, options, cancel, PAGE, &mut emit)?
+            if let Some(view) = cache.begin(db)?
+                && view.stream(terms, options, cancel, PAGE, None, &mut emit)?
             {
-                return Ok(0);
+                return Ok((0, Some(view)));
             }
             let plan = search::plan(db, query, options, None)?;
             let (_, _, _, skipped) = search::stream(db, &plan, cancel.clone(), emit)?;
-            Ok(skipped)
+            Ok((skipped, None))
         }
         Err(e) => Err(e),
     }
@@ -927,7 +929,29 @@ fn worker(
     let path = index::active(&c)?;
     let db = index::reader_at(&c, &path)?;
     let cache = cache.filter(|cache| cache.path == path);
-    let scratch = config::home()?.join("scratch");
+    if let ResultUpdate::Refresh(refresh) = &update
+        && let Some((previous_path, previous)) = &refresh.previous
+        && previous_path == &path
+        && let Some(cache) = &cache
+        && let Some(terms) = Names::terms(&q, &opt)
+    {
+        if let Some(view) = cache.begin(&db)?
+            && !view.affects_results(previous, &db, &terms, &opt)?
+        {
+            post(generation, move |s, _| {
+                if !cancel.load(Ordering::Relaxed) {
+                    s.result_view.replace(Some((path, view)));
+                    s.refreshing.take();
+                    if s.refresh_again.replace(false) {
+                        schedule_refresh(s);
+                    }
+                }
+            });
+            return Ok(());
+        }
+        db.execute_batch("ROLLBACK")?;
+    }
+    let scratch = index::scratch()?;
     let mut spool = ResultSpool::new(&scratch)?;
     let mut out = BufWriter::new(spool.temp.as_file());
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -943,7 +967,7 @@ fn worker(
         ResultUpdate::Filter(sender) => (None, Some(sender)),
         ResultUpdate::Refresh(refresh) => (Some(refresh), None),
     };
-    let skipped = search_ids(&db, &q, &opt, &cancel, cache.as_ref(), |id| {
+    let (skipped, view) = search_ids(&db, &q, &opt, &cancel, cache.as_ref(), |id| {
         id.hash(&mut hasher);
         out.write_all(&id.to_le_bytes())?;
         n += 1;
@@ -1042,6 +1066,7 @@ fn worker(
             s.rows.size(n);
         }
         s.rows.fingerprint.set(Some(fingerprint));
+        s.result_view.replace(view.map(|view| (path, view)));
         s.searching.set(false);
         if s.refresh_again.replace(false) {
             schedule_refresh(s);
@@ -1152,6 +1177,7 @@ fn start_search(s: &State, w: &MainWindow, mode: SearchMode) {
         return;
     }
     s.cancel.borrow().store(true, Ordering::Relaxed);
+    s.result_view.take();
     if matches!(mode, SearchMode::Filter { .. }) {
         s.rows.stop_worker();
     } else {
@@ -1273,7 +1299,7 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
             .iter()
             .map(|(start, rows)| (*start, rows.iter().map(|(hit, _)| hit.clone()).collect()))
             .collect();
-        let refresh = Refresh { sender: tx, cached };
+        let refresh = Refresh { sender: tx, cached, previous: s.result_view.borrow().clone() };
         std::thread::spawn(move || {
             if worker(
                 c,
@@ -1316,6 +1342,7 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
         }
         .into(),
     );
+    let delay = if cache.is_some() && Names::terms(&q, &opt).is_some() { 18 } else { 35 };
     let pending = RefCell::new(Some((c, q, opt, cancel, rx, update, cache)));
     let spawn = move || {
         if let Some((c, q, opt, cancel, rx, update, cache)) = pending.take() {
@@ -1345,7 +1372,7 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
     if matches!(mode, SearchMode::Filter { typing: false }) {
         spawn();
     } else {
-        s.debounce.start(slint::TimerMode::SingleShot, Duration::from_millis(35), spawn);
+        s.debounce.start(slint::TimerMode::SingleShot, Duration::from_millis(delay), spawn);
     }
 }
 fn strings(label: &str, v: &[String]) -> ModelRc<SharedString> {
@@ -1847,6 +1874,7 @@ fn window(
         config: RefCell::new(c.clone()),
         search_folder: Default::default(),
         cache: RefCell::new(cache),
+        result_view: Default::default(),
         generation: Cell::new(0),
         cancel: Default::default(),
         debounce: Default::default(),
@@ -2129,6 +2157,7 @@ fn native_theme(w: &MainWindow, theme: i32) {
 }
 fn release_search(s: &State, w: &MainWindow) {
     clear_cache(s);
+    s.result_view.take();
     s.generation.set(s.generation.get() + 1);
     s.cancel.borrow().store(true, Ordering::Relaxed);
     cancel_work(&s.refreshing);

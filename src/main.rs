@@ -239,15 +239,23 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 opt.content = Some(search::ContentSearch::Preset(body));
             }
             let c = config::Config::load()?;
-            let db = index::reader(&c)?;
+            let path = index::active(&c)?;
+            let db = index::reader_at(&c, &path)?;
             db.execute_batch("BEGIN")?;
-            let plan = search::plan(&db, &q, &opt, limit)?;
             let mut w = io::BufWriter::new(io::stdout().lock());
             let mut first = true;
+            let terms = search_cache::Names::terms(q, &opt);
+            let view = terms.as_ref().and_then(|_| search_cache::saved_view(&db, &path, &c));
+            let plan = if view.is_none() {
+                Some(search::plan(&db, q, &opt, limit)?)
+            } else {
+                None
+            };
             if json {
                 w.write_all(b"[")?;
             }
-            let (_, _, _, skipped) = search::stream(&db, &plan, Arc::default(), |id| {
+            let cancel = Arc::default();
+            let mut emit = |id| {
                 let h = search::hit(&db, id)?;
                 if json {
                     if !first {
@@ -259,7 +267,21 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     writeln!(w, "{}", h.path.display())?
                 }
                 Ok(())
-            })?;
+            };
+            let cached = if let Some((view, terms)) = view.zip(terms) {
+                view.stream(&terms, &opt, &cancel, 48, limit, &mut emit)?
+            } else {
+                false
+            };
+            let skipped = if cached {
+                0
+            } else {
+                let plan = match plan {
+                    Some(plan) => plan,
+                    None => search::plan(&db, q, &opt, limit)?,
+                };
+                search::stream(&db, &plan, cancel, emit)?.3
+            };
             if json {
                 w.write_all(b"]\n")?
             }
