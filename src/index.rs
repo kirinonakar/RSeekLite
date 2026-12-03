@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     ffi::{OsStr, OsString},
-    fs,
+    fs, io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
@@ -29,14 +29,14 @@ pub fn active(c: &Config) -> Result<PathBuf> {
     let dir = c.store()?;
     let name =
         fs::read_to_string(dir.join("current")).context("Index unavailable; run --reindex")?;
-    ensure!(
-        name.starts_with("files-")
+    if !(name.starts_with("files-")
             && name.ends_with(".db")
             && name
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'),
-        "Invalid index generation"
-    );
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid index generation").into());
+    }
     Ok(dir.join(name))
 }
 fn tune(db: &Connection, c: &Config) -> Result<()> {
@@ -48,6 +48,35 @@ fn tune(db: &Connection, c: &Config) -> Result<()> {
 
 pub fn reader(c: &Config) -> Result<Connection> {
     reader_at(c, &active(c)?)
+}
+
+pub fn needs_generation(c: &Config) -> Result<bool> {
+    let _lock = lock(c)?;
+    let check = || -> Result<bool> {
+        let path = active(c)?;
+        fs::metadata(&path)?;
+        // Let SQLite recover a journal left behind by a shutdown.
+        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        tune(&db, c)?;
+        let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version != VERSION {
+            return Ok(true);
+        }
+        let signature: Option<String> = db
+            .query_row("SELECT value FROM meta WHERE key='signature'", [], |r| r.get(0))
+            .optional()?;
+        Ok(signature != Some(self::signature(c)?))
+    };
+    match check() {
+        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| {
+            matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData)
+        }) => Ok(true),
+        Err(e) if e.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code)
+            .is_some_and(|code| matches!(
+                code, rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            )) => Ok(true),
+        result => result.context("Opening the existing index"),
+    }
 }
 
 pub fn reader_at(c: &Config, path: &Path) -> Result<Connection> {
@@ -88,6 +117,30 @@ fn reader_mapping_respects_memory_modes() {
         let mapped: usize = reader.pragma_query_value(None, "mmap_size", |r| r.get(0)).unwrap();
         assert_eq!(mapped, expected);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn startup_retries_sharing_violations_and_recovers_corrupt_indexes() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let c = Config {
+        index_dir: Some(dir.path().to_owned()),
+        ..Config::default()
+    };
+    assert!(needs_generation(&c).unwrap());
+    rebuild(&c, |_| {}).unwrap();
+    let path = active(&c).unwrap();
+    assert!(!needs_generation(&c).unwrap());
+
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    assert!(needs_generation(&c).is_err());
+    drop(held);
+    assert!(!needs_generation(&c).unwrap());
+
+    fs::write(path, b"not a SQLite database").unwrap();
+    assert!(needs_generation(&c).unwrap());
 }
 
 pub fn writer(c: &Config) -> Result<Connection> {
@@ -441,7 +494,12 @@ pub fn walk(
     // Each open ancestor retains one search handle. Windows fetches names and metadata together.
     let mut stack = Vec::new();
     if meta.is_dir() && meta.file_attributes() & 1024 == 0 {
-        stack.push((root, path.to_owned(), Directory::open(path)?));
+        match Directory::open(path) {
+            Ok(children) => stack.push((root, path.to_owned(), children)),
+            Err(e) if parent != 0
+                && matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     while let Some((id, dir, it)) = stack.last_mut() {
         crate::watcher::check_stop()?;

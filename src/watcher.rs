@@ -45,8 +45,10 @@ pub fn refresh(db: &Connection, c: &Config, p: &Path) -> Result<()> {
         return Ok(());
     }
     let old = index::find(db, c, p)?;
+    let is_root = c.targets.iter().any(|r| r == p);
     let m = match fs::symlink_metadata(p) {
         Ok(m) => m,
+        Err(e) if is_root && e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
         Err(e)
             if e.kind() == io::ErrorKind::NotFound
                 || e.kind() == io::ErrorKind::PermissionDenied =>
@@ -64,7 +66,6 @@ pub fn refresh(db: &Connection, c: &Config, p: &Path) -> Result<()> {
         }
         return Ok(());
     }
-    let is_root = c.targets.iter().any(|r| r == p);
     let parent = if is_root {
         0
     } else {
@@ -104,7 +105,9 @@ fn reconcile(db: &Connection, c: &Config, p: &Path) -> Result<()> {
     };
     let entries = match fs::read_dir(p) {
         Ok(v) => v,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied && !c.targets.iter().any(|r| r == p) =>
+        {
             db.execute("DELETE FROM seen", [])?;
             purge_children(db, parent)?;
             return Ok(());
@@ -250,36 +253,50 @@ fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<()
     for root in roots {
         check_stop()?;
         flush_changes(&mut db, c, pending)?;
-        if !root.is_dir() {
-            if let Some(id) = index::find(&db, c, root)? {
-                let tx = db.transaction()?;
-                index::remove(&tx, id)?;
-                tx.commit()?;
+        match fs::metadata(root) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => continue,
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("Checking {}", root.display()));
             }
-            continue;
+            _ => {
+                if let Some(id) = index::find(&db, c, root)? {
+                    let tx = db.transaction()?;
+                    index::remove(&tx, id)?;
+                    tx.commit()?;
+                }
+                continue;
+            }
         }
-        let tx = db.transaction()?;
-        match ntfs::catch_up(&tx, c, root) {
+        let mut tx = db.transaction()?;
+        let mut replay = tx.savepoint()?;
+        let checkpoint = match ntfs::catch_up(&replay, c, root) {
             Ok(true) => {
+                replay.commit()?;
                 tx.commit()?;
                 continue;
             }
-            Ok(false) => {}
-            Err(_) => {
-                if let Some(id) = index::find(&tx, c, root)? {
-                    index::remove(&tx, id)?;
-                }
-                tx.execute_batch("SAVEPOINT recover_volume")?;
-                if ntfs::build(&tx, c, root).ok().flatten().is_some() {
-                    tx.execute_batch("RELEASE recover_volume")?;
-                    ntfs::finish_initial(&tx, c, root)?;
-                    tx.commit()?;
-                    continue;
-                }
-                tx.execute_batch("ROLLBACK TO recover_volume; RELEASE recover_volume")?;
+            Ok(false) => {
+                replay.commit()?;
+                None
             }
+            Err(_) => {
+                // An incomplete replay may already have changed rows. Compare the
+                // directory against the original index before accepting a new cursor.
+                replay.rollback()?;
+                replay.commit()?;
+                check_stop()?;
+                ntfs::checkpoint(root).ok().flatten()
+            }
+        };
+        if let Err(e) = reconcile(&tx, c, root) {
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+            {
+                continue;
+            }
+            return Err(e).with_context(|| format!("Checking {}", root.display()));
         }
-        reconcile(&tx, c, root)?;
         tx.commit()?;
         loop {
             check_stop()?;
@@ -310,24 +327,50 @@ fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<()
             }
             tx.commit()?;
         }
+        if let Some(checkpoint) = checkpoint
+            && let Some(id) = index::find(&db, c, root)?
+        {
+            let tx = db.transaction()?;
+            checkpoint.save(&tx, id)?;
+            tx.commit()?;
+        }
     }
     Ok(())
 }
-fn ready(c: &Config) -> bool {
-    index::reader(c)
-        .and_then(|db| {
-            let s: String =
-                db.query_row("SELECT value FROM meta WHERE key='signature'", [], |r| {
-                    r.get(0)
-                })?;
-            Ok(
-                db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?
-                    == index::VERSION
-                    && s == index::signature(c)?,
-            )
-        })
-        .unwrap_or(false)
+
+#[cfg(test)]
+#[test]
+fn invalid_journal_reconciles_existing_rows_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    fs::create_dir(&root).unwrap();
+    let existing = root.join("existing.txt");
+    fs::write(&existing, b"existing").unwrap();
+    let c = Config {
+        targets: vec![root.clone()],
+        index_dir: Some(dir.path().join("index")),
+        ..Config::default()
+    };
+    index::rebuild(&c, |_| {}).unwrap();
+    let db = index::writer(&c).unwrap();
+    let root_id = index::find(&db, &c, &root).unwrap().unwrap();
+    let existing_id = index::find(&db, &c, &existing).unwrap().unwrap();
+    let revision = index::search_revision(&db).unwrap().unwrap();
+    db.execute("INSERT INTO volume VALUES(?,0,0,0,'old volume')", [root_id]).unwrap();
+    assert!(ntfs::catch_up(&db, &c, &root).is_err());
+    drop(db);
+
+    let added = root.join("added.txt");
+    fs::write(&added, b"added").unwrap();
+    offline(&c, &c.targets, &Mutex::new(Pending::default())).unwrap();
+
+    let db = index::reader(&c).unwrap();
+    assert_eq!(index::find(&db, &c, &root).unwrap(), Some(root_id));
+    assert_eq!(index::find(&db, &c, &existing).unwrap(), Some(existing_id));
+    assert!(index::find(&db, &c, &added).unwrap().is_some());
+    assert_eq!(index::search_revision(&db).unwrap(), Some(revision + 1));
 }
+
 pub enum Msg {
     Rescan,
     Wake,
@@ -492,7 +535,7 @@ fn session(
     } else {
         None
     };
-    if force || !ready(&c) {
+    if force || index::needs_generation(&c)? {
         controls.building.store(true, Ordering::Release);
         status("Indexing");
         let (_, migrated) =

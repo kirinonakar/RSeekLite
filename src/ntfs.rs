@@ -161,6 +161,37 @@ fn directory(f: &File, frn: u64) -> io::Result<PathBuf> {
     }
 }
 pub fn build(db: &Connection, c: &Config, p: &Path) -> Result<Option<u64>> {
+    let Some(checkpoint) = checkpoint(p)? else {
+        return Ok(None);
+    };
+    let count = index::walk(db, c, p, 0, &mut |n| {
+        crate::watcher::status(&format!("Indexing {} {n}", p.display()))
+    })?;
+    if let Some(root) = index::find(db, c, p)? {
+        checkpoint.save(db, root)?;
+    }
+    Ok(Some(count))
+}
+
+pub struct Checkpoint {
+    serial: i64,
+    journal_id: i64,
+    next: i64,
+    guid: String,
+}
+
+impl Checkpoint {
+    pub fn save(self, db: &Connection, root: i64) -> Result<()> {
+        db.execute("DELETE FROM refs WHERE root=?", [root])?;
+        db.execute(
+            "INSERT OR REPLACE INTO volume VALUES(?,?,?,?,?)",
+            params![root, self.serial, self.journal_id, self.next, self.guid],
+        )?;
+        Ok(())
+    }
+}
+
+pub fn checkpoint(p: &Path) -> Result<Option<Checkpoint>> {
     let name = p.as_os_str().to_string_lossy();
     let bytes = name.as_bytes();
     if bytes.len() != 3 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
@@ -178,19 +209,12 @@ pub fn build(db: &Connection, c: &Config, p: &Path) -> Result<Option<u64>> {
     } else {
         return Ok(None);
     };
-    let count = index::walk(db, c, p, 0, &mut |n| {
-        crate::watcher::status(&format!("Indexing {} {n}", p.display()))
-    })?;
-    let root = db.query_row(
-        "SELECT id FROM files WHERE parent=0 ORDER BY id DESC LIMIT 1",
-        [],
-        |r| r.get::<_, i64>(0),
-    )?;
-    db.execute(
-        "INSERT INTO volume VALUES(?,?,?,?,?)",
-        params![root, serial, journal_id, next, volume_guid(p)],
-    )?;
-    Ok(Some(count))
+    Ok(Some(Checkpoint {
+        serial,
+        journal_id,
+        next,
+        guid: volume_guid(p),
+    }))
 }
 pub fn finish_initial(db: &Connection, c: &Config, p: &Path) -> Result<()> {
     db.execute_batch("SAVEPOINT replay_initial")?;
@@ -238,12 +262,7 @@ fn replay(db: &Connection, c: &Config, p: &Path, f: &File, root: i64) -> Result<
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let j = journal(f)?;
-    let guid: String =
-        db.query_row("SELECT guid FROM volume WHERE root=?", [root], |r| r.get(0))?;
-    ensure!(
-        guid == volume_guid(p) && valid_cursor(serial, id, cursor, &j),
-        "NTFS journal gap"
-    );
+    ensure!(valid_cursor(serial, id, cursor, &j), "NTFS journal gap");
     let mut buf = vec![0u8; 256 * 1024];
     while cursor < j.next {
         let mut req = [0u8; 40];
@@ -335,13 +354,17 @@ pub fn catch_up(db: &Connection, c: &Config, p: &Path) -> Result<bool> {
     let Some(root) = index::find(db, c, p)? else {
         return Ok(false);
     };
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM volume WHERE root=?)",
-        [root],
-        |r| r.get::<_, bool>(0),
-    )? {
+    let Some((serial, id, next, guid)) = db
+        .query_row(
+            "SELECT serial,journal,next,guid FROM volume WHERE root=?",
+            [root],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?)),
+        )
+        .optional()?
+    else {
         return Ok(false);
-    }
+    };
+    ensure!(volume_guid(p) == guid, "Volume changed");
     let letter = p.to_string_lossy().as_bytes()[0].to_ascii_uppercase();
     let f = VOLUMES
         .with(|v| v.borrow().get(&letter).and_then(|f| f.try_clone().ok()))
@@ -350,12 +373,6 @@ pub fn catch_up(db: &Connection, c: &Config, p: &Path) -> Result<bool> {
         if !service::available() {
             return Ok(false);
         }
-        let (serial, id, next, guid): (i64, i64, i64, String) = db.query_row(
-            "SELECT serial,journal,next,guid FROM volume WHERE root=?",
-            [root],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
-        ensure!(volume_guid(p) == guid, "Volume changed");
         service::changes(db, c, p, root, (serial, id, next))?;
         return Ok(true);
     };
