@@ -729,13 +729,7 @@ pub fn build_generation(
     {
         cleanup(&dir, &name);
     }
-    let name = format!(
-        "files-{}-{}.db",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    );
+    let name = generation_name()?;
     let dest = dir.join(&name);
     let build = (|| -> Result<(u64, bool)> {
         let mut db = Connection::open(&dest)?;
@@ -820,6 +814,51 @@ pub fn build_generation(
     }
     build
 }
+
+pub fn compact(c: &Config) -> Result<(PathBuf, u64, u64)> {
+    let _lock = lock(c)?;
+    let source = active(c)?;
+    let dir = c.store()?;
+    let name = generation_name()?;
+    let destination = dir.join(&name);
+    let db = reader_at(c, &source)?;
+    let page_size: u64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    let pages: u64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    let result = (|| -> Result<u64> {
+        db.execute(
+            "VACUUM INTO ?",
+            [destination.to_str().context("Invalid index path")?],
+        )?;
+        let compacted = Connection::open_with_flags(&destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        compacted.execute_batch("PRAGMA journal_mode=WAL")?;
+        drop(compacted);
+        let size = fs::metadata(&destination)?.len();
+        atomic_write(&dir.join("current"), name.as_bytes())?;
+        Ok(size)
+    })();
+    drop(db);
+    match result {
+        Ok(size) => {
+            cleanup(&dir, &name);
+            Ok((destination, page_size * pages, size))
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&destination);
+            Err(error)
+        }
+    }
+}
+
+fn generation_name() -> Result<String> {
+    Ok(format!(
+        "files-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ))
+}
+
 fn generation_file(name: &str) -> Option<(&str, &str)> {
     let (stem, suffix) = name.split_once(".db")?;
     let (pid, timestamp) = stem.strip_prefix("files-")?.split_once('-')?;

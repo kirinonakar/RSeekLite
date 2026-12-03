@@ -102,6 +102,8 @@ The application uses an application-specific SQLite schema with a statically lin
 
 Rebuilds create a new database and atomically replace the generation pointer after committing it. Live writes update individual entries and index terms in a transaction. Search results are spooled as 64-bit IDs. A custom Slint model requests visible pages and uses separate read and write handles for the result spool. Background refresh keeps unchanged rows and selection visible. Selecting all uses a compact selection representation.
 
+The `.db` file is the SQLite index. The `.db.search-*` file is a disposable filename search cache. New cache files use transparent compression on volumes that support it, and Windows shows the reduction under **Size on disk**. Use `RSeekLite.exe --compact-index` to reclaim unused SQLite space after many deletions and prepare a fresh search cache from the stored records. The operation keeps the existing index available while it writes the compacted copy, so the index volume needs free space for that copy.
+
 ## MCP and agent skill
 
 Start **RSeekLite.exe --mcp** as a local stdio server. It implements the MCP initialize handshake through protocol revision 2025-11-25. The server exposes three read-only tools. It does not start the tray or rebuild the database. [MCP lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)

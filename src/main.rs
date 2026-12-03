@@ -23,7 +23,7 @@ use windows_sys::Win32::{System::Console::*, UI::WindowsAndMessaging::*};
 const HELP:&str="RSeekLite — Fast file search. Minimal memory. Powered by Rust.
 RSeekLite [--tray | --ui] [--data-dir DIRECTORY]
 RSeekLite --search QUERY [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date] [--desc]
-RSeekLite --reindex [--root PATH ...] | --indexer | --status | --quit
+RSeekLite --reindex [--root PATH ...] | --compact-index | --indexer | --status | --quit
 RSeekLite --content TEXT [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
 RSeekLite --install-service | --uninstall-service
 RSeekLite --indexer                  One-shot elevated NTFS indexing
@@ -171,6 +171,19 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             println!(
                 "{}",
                 serde_json::json!({"records":count,"version":index::VERSION,"database":index::active(&c)?,"roots":c.targets,"ntfs_service":ntfs::service::available(),"index_sources":index::sources(&db)?,"journal_volumes":db.query_row("SELECT count(*) FROM volume",[],|r|r.get::<_,i64>(0))?,"engine":std::fs::read_to_string(config::home()?.join("engine.txt")).unwrap_or_default()})
+            );
+        }
+        "--compact-index" => {
+            ensure!(args.len() == 1, "Unknown index compaction option");
+            let c = config::Config::load()?;
+            let (path, before_bytes, after_bytes) = index::compact(&c)?;
+            watcher::index_changed();
+            if let Err(error) = search_cache::prepare(&c, path.clone()) {
+                eprintln!("Could not prepare search cache: {error:#}");
+            }
+            println!(
+                "{}",
+                serde_json::json!({"database":path,"before_bytes":before_bytes,"after_bytes":after_bytes})
             );
         }
         "--search" | "--content" => {

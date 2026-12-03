@@ -8,14 +8,18 @@ use std::{
     io::{BufWriter, Write},
     marker::PhantomData,
     ops::{Deref, Range},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
+    ptr::null_mut,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+use windows_sys::Win32::{
+    Storage::FileSystem::{COMPRESSION_FORMAT_DEFAULT, FILE_SHARE_DELETE, FILE_SHARE_READ},
+    System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_COMPRESSION},
+};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -216,6 +220,9 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
     let order = names.path_order.get().context("Search order unavailable")?;
     let path = version_path(db, stamp);
     let mut temp = config::temp_file(db.parent().context("Missing index directory")?)?;
+    // The filesystem decompresses pages as they are mapped. Unsupported volumes
+    // keep the same file layout and use ordinary uncompressed writes.
+    enable_compression(temp.as_file());
     {
         let mut out = BufWriter::new(temp.as_file_mut());
         let header = Header {
@@ -263,4 +270,22 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
         }
     }
     Ok(())
+}
+
+fn enable_compression(file: &File) {
+    let format = COMPRESSION_FORMAT_DEFAULT;
+    let mut returned = 0;
+    // The handle and buffers remain valid for the synchronous call.
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_COMPRESSION,
+            (&format as *const u16).cast(),
+            size_of::<u16>() as u32,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        );
+    }
 }

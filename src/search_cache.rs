@@ -611,6 +611,11 @@ pub(crate) fn preheat(config: Config) -> Option<Preheat> {
     Some(Preheat(Arc::downgrade(&cache)))
 }
 
+pub(crate) fn prepare(config: &Config, path: PathBuf) -> Result<()> {
+    let _cleanup = index::ReaderCleanup(config);
+    Cache::new(path).load(config, |_, _| {})
+}
+
 pub(crate) fn saved_view(db: &Connection, path: &std::path::Path, config: &Config) -> Option<View> {
     let revision = index::search_revision(db).ok()??;
     let (stamp, names) = file::latest(path, revision, memory_budget(config))?;

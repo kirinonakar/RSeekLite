@@ -148,6 +148,61 @@ fn generation_replacement_and_corruption_recovery() {
     );
 }
 #[test]
+fn compaction_reclaims_pages_and_preserves_search_index() {
+    use rusqlite::Connection;
+
+    let (_temp, _root, home) = fixture();
+    let settings_path = home.join("settings.json");
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    settings["trigram"] = true.into();
+    fs::write(&settings_path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let built = ok(&home, &["--reindex"]);
+    let source = Path::new(built["database"].as_str().unwrap());
+    let writer = Connection::open(source).unwrap();
+    writer
+        .execute_batch(
+            "CREATE TABLE test_pages(value BLOB);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100)
+             INSERT INTO test_pages SELECT zeroblob(4096) FROM n;
+             DROP TABLE test_pages;",
+        )
+        .unwrap();
+    let revision = |db: &Connection| -> i64 {
+        db.query_row(
+            "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='search_changes'),0)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    writer
+        .execute("UPDATE files SET size=size+1 WHERE size IS NOT NULL", [])
+        .unwrap();
+    let stamp = revision(&writer);
+    drop(writer);
+    let simple = ["--search", "report", "--sort", "size", "--json"];
+    let advanced = ["--search", "ext:pdf report", "--json"];
+    let before = [ok(&home, &simple), ok(&home, &advanced)];
+
+    let result = ok(&home, &["--compact-index"]);
+    let compacted = Path::new(result["database"].as_str().unwrap());
+    assert_ne!(compacted, source);
+    assert!(result["after_bytes"].as_u64().unwrap() < result["before_bytes"].as_u64().unwrap());
+    let db = Connection::open(compacted).unwrap();
+    assert_eq!(revision(&db), stamp);
+    assert_eq!(
+        db.pragma_query_value(None, "quick_check", |row| row.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    let cache = compacted.with_extension(format!("db.search-{stamp}"));
+    assert!(cache.is_file());
+    assert_eq!([ok(&home, &simple), ok(&home, &advanced)], before);
+    assert!(!source.exists());
+}
+
+#[test]
 fn development_folder_exclusions_are_independent() {
     let (_t, root, home) = fixture();
     let contents = [
