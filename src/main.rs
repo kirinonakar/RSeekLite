@@ -31,7 +31,24 @@ RSeekLite --service                  Service Control Manager entry point
 RSeekLite --mcp                      Local stdio MCP server
 RSeekLite --licenses NEW.zip         Extract distribution notices
 RSeekLite --benchmark [COUNT]        Synthetic disk-backed index, JSON Lines
-RSeekLite --version";
+RSeekLite --version
+
+Search syntax (--search, --content and the search field)
+  report                     Filename contains report
+  *.pdf  ext:pdf             PDF files
+  ext:jpg;png;webp           Any listed extension
+  file:  folder:             Files only, folders only
+  path:\"My Documents\"        Path contains the quoted text
+  drive:D                    Entries on drive D
+  size:>=100MB               Size filter with >, >=, <, <= or = (KB, MB, GB, TB use 1024)
+  dm:today                   Modified date; dc: uses the created date
+  dm:>=2026-01-01            Local date, today or yesterday
+  hidden:no  system:yes      Hidden or system attribute
+  report draft               Space-separated terms use AND
+  invoice OR receipt         OR or | matches either group
+  !draft  NOT draft          Excludes the term
+  \"exact phrase\"             Double quotes keep words with spaces together
+Regex mode (--regex) treats the whole query as one regular expression.";
 fn run(mut args: Vec<OsString>) -> Result<()> {
     // Set the portable data root before starting any threads.
     if let Some(i) = args.iter().position(|v| v == "--data-dir") {

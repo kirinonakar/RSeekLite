@@ -33,6 +33,27 @@ component SettingLabel inherits Text {
     overflow:elide;
 }
 
+component HelpRow inherits HorizontalLayout {
+    in property <string> syntax;
+    in property <string> description;
+    spacing: 12px;
+    Text {
+        width: 190px;
+        text: root.syntax;
+        font-family: "Consolas";
+        font-size: 12px;
+        color: Palette.foreground;
+        wrap: word-wrap;
+    }
+    Text {
+        horizontal-stretch: 1;
+        text: root.description;
+        font-size: 12px;
+        color: Palette.foreground;
+        wrap: word-wrap;
+    }
+}
+
 component ElidedText inherits Text {
     in property <bool> show-tooltip: true;
     in property <length> visible-width: self.width;
@@ -144,6 +165,8 @@ export component MainWindow inherits Window {
     public function focus-query() { input.focus(); }
     public function open-about() { about.show(); }
     public function close-about() { about.close(); }
+    public function open-help() { help-popup.show(); }
+    public function close-help() { help-popup.close(); }
     private property <string> mcp-config;
     private property <string> mcp-copy-message;
     callback copy-mcp-config(string) -> bool;
@@ -189,6 +212,7 @@ export component MainWindow inherits Window {
             MenuItem { title:root.ko?"NTFS 고속 인덱싱 (관리자)…":"Index NTFS volumes (administrator)…"; activated=>{root.action("elevate");} }
         }
         Menu { title:root.ko?"정보":"About";
+            MenuItem { title:root.ko?"도움말":"Help"; activated=>{root.action("help");} }
             MenuItem { title:root.ko?"RSeekLite 정보":"About RSeekLite"; activated=>{root.action("about");} }
         }
     }
@@ -855,6 +879,77 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         alignment: end;
                         Button { min-width: 80px; text: root.ko ? "닫기" : "Close"; init => { self.focus(); } clicked => { about.close(); } }
+                    }
+                }
+            }
+        }
+    }
+
+    help-popup := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 540px;
+        height: 340px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 8px;
+            FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.Escape { help-popup.close(); return accept; }
+                    return reject;
+                }
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+                    Text {
+                        text: root.ko ? "검색 문법" : "Search syntax";
+                        color: Palette.foreground;
+                        font-size: 18px;
+                        font-weight: 600;
+                    }
+                    help-scroll := ScrollView {
+                        vertical-stretch: 1;
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.visible-width;
+                        content-height: max(self.visible-height, help-page.preferred-height);
+                        help-page := VerticalLayout {
+                            width: help-scroll.visible-width;
+                            alignment: start;
+                            spacing: 4px;
+                            Text { text: root.ko ? "파일명" : "Filenames"; color: Palette.foreground; font-size: 12px; font-weight: 600; }
+                            HelpRow { syntax: "report"; description: root.ko ? "이름에 report 포함" : "Name contains report"; }
+                            HelpRow { syntax: "*.pdf  ext:pdf"; description: root.ko ? "PDF 파일" : "PDF files"; }
+                            HelpRow { syntax: "ext:jpg;png;webp"; description: root.ko ? "나열한 확장자 중 하나" : "Any listed extension"; }
+                            HelpRow { syntax: "file:  folder:"; description: root.ko ? "파일만 / 폴더만" : "Files only / folders only"; }
+                            HelpRow { syntax: "path:\"My Documents\""; description: root.ko ? "경로에 해당 문자열 포함" : "Path contains the text"; }
+                            HelpRow { syntax: "drive:D"; description: root.ko ? "D 드라이브로 제한" : "Limit to drive D"; }
+                            Text { text: root.ko ? "속성" : "Metadata"; color: Palette.foreground; font-size: 12px; font-weight: 600; }
+                            HelpRow { syntax: "size:>100MB"; description: root.ko ? "100 MiB 초과 (B·KB·MB·GB·TB)" : "Larger than 100 MiB (B/KB/MB/GB/TB)"; }
+                            HelpRow { syntax: "dm:today"; description: root.ko ? "오늘 수정, dm:>=2026-01-01 형식" : "Modified today; dm:>=2026-01-01 also works"; }
+                            HelpRow { syntax: "dc:yesterday"; description: root.ko ? "만든 날짜 기준" : "Created date filter"; }
+                            HelpRow { syntax: "hidden:no  system:yes"; description: root.ko ? "숨김·시스템 속성" : "Hidden or system attribute"; }
+                            Text { text: root.ko ? "논리 연산" : "Operators"; color: Palette.foreground; font-size: 12px; font-weight: 600; }
+                            HelpRow { syntax: "report draft"; description: root.ko ? "공백으로 구분하면 모두 포함(AND)" : "Space-separated terms are AND"; }
+                            HelpRow { syntax: "invoice OR receipt"; description: root.ko ? "OR 또는 | 는 둘 중 하나" : "OR or | matches either term"; }
+                            HelpRow { syntax: "!draft  NOT draft"; description: root.ko ? "해당 용어 제외" : "Excludes the term"; }
+                            HelpRow { syntax: "\"exact phrase\""; description: root.ko ? "따옴표로 공백 포함 검색" : "Quotes keep words together"; }
+                            HelpRow { syntax: root.ko ? "정규식 모드" : "Regex mode"; description: root.ko ? "입력 전체를 하나의 정규식으로 처리" : "Whole query is one regular expression"; }
+                            Text {
+                                text: root.ko
+                                    ? "‘파일 내용’을 켜면 문서 내부 텍스트에서도 검색합니다."
+                                    : "Enable 'File contents' to search inside documents.";
+                                color: Palette.foreground;
+                                font-size: 12px;
+                                wrap: char-wrap;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        Button { min-width: 80px; text: root.ko ? "닫기" : "Close"; init => { self.focus(); } clicked => { help-popup.close(); } }
                     }
                 }
             }

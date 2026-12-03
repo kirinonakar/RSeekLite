@@ -1889,6 +1889,7 @@ fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
         }
         "location" => shell::location(&native(s, i)?.path)?,
         "about" => w.invoke_open_about(),
+        "help" => w.invoke_open_help(),
         "mcp-config" => {
             let executable = std::env::current_exe()?;
             let config = s.config.borrow();
@@ -2174,7 +2175,7 @@ fn window(
     w.on_action(|id| {
         if matches!(
             id.as_str(),
-            "about" | "mcp-config" | "pick-folder" | "pick-index-folder"
+            "about" | "help" | "mcp-config" | "pick-folder" | "pick-index-folder"
         ) {
             // Let Slint close the menu and restore focus before opening another popup.
             slint::Timer::single_shot(Duration::ZERO, move || {
@@ -2473,6 +2474,7 @@ fn hide(s: &State, w: &MainWindow) -> Result<()> {
     let retention = c.retention();
     drop(c);
     w.invoke_close_about();
+    w.invoke_close_help();
     w.invoke_close_mcp_config();
     w.hide()?;
     s.hidden.set(true);
