@@ -30,6 +30,135 @@ fn fixture() -> (TempDir, PathBuf, PathBuf) {
     (t, root, home)
 }
 #[test]
+fn searches_legacy_hwp_paragraphs_tables_and_captions() {
+    use std::io::Write;
+
+    fn units(out: &mut Vec<u8>, values: &[u16]) {
+        out.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+    }
+
+    fn paragraph(out: &mut Vec<u8>, shape_size: usize, chars: u16, styled: bool) {
+        let mut header = [0; 12];
+        header[0] = u8::from(!styled);
+        header[1..3].copy_from_slice(&chars.to_le_bytes());
+        header[3] = 1;
+        header[5] = u8::from(styled);
+        out.extend(header);
+        out.resize(out.len() + shape_size, 0);
+        if styled {
+            out.extend([0; 187]);
+        }
+        out.extend([0; 14]);
+        if styled {
+            out.resize(out.len() + 1 + shape_size, 0);
+            out.extend(std::iter::repeat_n(1, usize::from(chars) - 1));
+        }
+    }
+
+    let (_temp, root, home) = fixture();
+    let korean = [0xd065, 0x8b69, 32, 0x88f1, 0xac82, 13]; // 한글 검색 in HNC.
+    let cell = [0xce61, 32, 0x1f02, 0x1f62, 0x4000, 13]; // 표 あア伽 in HNC.
+    for (version, groups, compressed) in [("2.00", 5, false), ("2.10", 7, true), ("3.00", 7, true)]
+    {
+        let shape_size = 10 + 3 * groups;
+        let mut body = vec![0; 2 + 40 + (groups - 1) * 2 + 2 + 20 + shape_size + 187];
+        body[0] = 1;
+        body[40 + groups * 2] = 1;
+        paragraph(&mut body, shape_size, korean.len() as u16, true);
+        units(&mut body, &korean);
+
+        paragraph(&mut body, shape_size, 5, false);
+        units(&mut body, &[10, 0, 0, 10]);
+        let mut table = [0; 84 + 27];
+        table[80] = 1;
+        body.extend(table);
+        paragraph(&mut body, shape_size, cell.len() as u16, true);
+        units(&mut body, &cell);
+        body.resize(body.len() + 12 + shape_size, 0);
+        let caption: Vec<_> = "Table caption".encode_utf16().chain([13]).collect();
+        paragraph(&mut body, shape_size, caption.len() as u16, false);
+        units(&mut body, &caption);
+        body.resize(body.len() + 12 + shape_size, 0);
+        units(&mut body, &[13]);
+        body.resize(body.len() + 12 + shape_size, 0);
+
+        let mut file =
+            format!("HWP Document File V{version} \x1a\x01\x02\x03\x04\x05").into_bytes();
+        file.resize(30 + 128 + 1008 + 4, 0);
+        file[30 + 124] = u8::from(compressed);
+        file[30 + 126] = 4;
+        if compressed {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(file, flate2::Compression::default());
+            encoder.write_all(&body).unwrap();
+            file = encoder.finish().unwrap();
+            if version == "2.10" {
+                let mut crc = flate2::Crc::new();
+                crc.update(&body);
+                file.extend(crc.sum().to_le_bytes());
+                file.extend((body.len() as u32).to_le_bytes());
+            }
+        } else {
+            file.extend(body);
+            let mut protected = file.clone();
+            protected[30 + 96] = 1;
+            fs::write(root.join("protected.hwp"), protected).unwrap();
+            let mut truncated = file.clone();
+            truncated.truncate(30 + 128 + 1008 + 4 + 3);
+            fs::write(root.join("truncated.hwp"), truncated).unwrap();
+        }
+        fs::write(root.join(format!("v{version}.HWP")), file).unwrap();
+    }
+
+    let mut modern = cfb::create(root.join("modern.hwp")).unwrap();
+    let mut header = [0; 40];
+    header[..17].copy_from_slice(b"HWP Document File");
+    header[35] = 5;
+    modern
+        .create_stream("/FileHeader")
+        .unwrap()
+        .write_all(&header)
+        .unwrap();
+    modern.create_storage("/BodyText").unwrap();
+    let text: Vec<_> = "한글 검색".encode_utf16().chain([13]).collect();
+    let mut record = (67 | ((text.len() as u32 * 2) << 20))
+        .to_le_bytes()
+        .to_vec();
+    units(&mut record, &text);
+    modern
+        .create_stream("/BodyText/Section0")
+        .unwrap()
+        .write_all(&record)
+        .unwrap();
+    modern.flush().unwrap();
+    drop(modern);
+
+    ok(&home, &["--reindex"]);
+    let legacy = ["v2.00.HWP", "v2.10.HWP", "v3.00.HWP"];
+    for (term, filter, value, expected) in [
+        (
+            "한글 검색",
+            "--types",
+            "office",
+            ["modern.hwp", legacy[0], legacy[1], legacy[2]].as_slice(),
+        ),
+        ("표 あア伽", "--ext", "hwp", legacy.as_slice()),
+        ("Table caption", "--types", "all", legacy.as_slice()),
+        ("검색표", "--types", "office", &[]),
+    ] {
+        let hits = ok(&home, &["--content", term, filter, value, "--json"]);
+        let mut names: Vec<_> = hits
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{term}");
+    }
+}
+
+#[test]
 fn query_language_and_unicode() {
     let (_t, _root, home) = fixture();
     for (q, n) in [

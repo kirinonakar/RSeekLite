@@ -5,11 +5,12 @@ use roxmltree::{Document, Node, ParsingOptions};
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::Read,
+    io::{Read, Seek},
     sync::atomic::{AtomicBool, Ordering},
 };
 use zip::ZipArchive;
 mod biff;
+mod hwp_legacy;
 const PART: usize = 48 << 20;
 struct Scan<'a, F> {
     cancel: &'a AtomicBool,
@@ -483,7 +484,7 @@ fn hangul<F: Fn(&str) -> bool>(ole: &mut cfb::CompoundFile<File>, s: &mut Scan<F
     Ok(false)
 }
 pub(super) fn matches(
-    file: File,
+    mut file: File,
     ext: &str,
     cancel: &AtomicBool,
     visit: impl Fn(&str) -> bool,
@@ -497,6 +498,14 @@ pub(super) fn matches(
         visit,
         remaining: 128 << 20,
     };
+    if ext == "hwp" {
+        let mut signature = [0; 30];
+        file.read_exact(&mut signature)?;
+        if let Some(font_groups) = hwp_legacy::font_groups(&signature) {
+            return hwp_legacy::matches(file, font_groups, &s);
+        }
+        file.rewind()?;
+    }
     if matches!(ext, "doc" | "ppt" | "xls" | "hwp") {
         let mut ole = cfb::CompoundFile::open(file)?;
         return match ext {
