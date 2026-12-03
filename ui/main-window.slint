@@ -1,4 +1,4 @@
-import { LineEdit, Button, CheckBox, ComboBox, ListView, Palette, ScrollView, TabWidget } from "std-widgets.slint";
+import { LineEdit, Button, CheckBox, ComboBox, ListView, Palette, ScrollView, TabWidget, TextEdit } from "std-widgets.slint";
 import { SearchPalette, SearchGlyph, Glyph, SearchButton, SearchField, FilterGroup, FilterOption, FilterChip } from "search-style.slint";
 export struct FileRow { name:string, path:string, size:string, date:string, icon:image, selected:bool }
 export struct DriveChoice {path:string,excluded:bool}
@@ -144,6 +144,15 @@ export component MainWindow inherits Window {
     public function focus-query() { input.focus(); }
     public function open-about() { about.show(); }
     public function close-about() { about.close(); }
+    private property <string> mcp-config;
+    private property <string> mcp-copy-message;
+    callback copy-mcp-config(string) -> bool;
+    public function open-mcp-config(config: string) {
+        root.mcp-config = config;
+        root.mcp-copy-message = "";
+        mcp-popup.show();
+    }
+    public function close-mcp-config() { mcp-popup.close(); }
     out property <int> visible-result-rows: Math.ceil(view.visible-height / root.row-height) + 1;
     public function scroll-results-to-top() { view.content-y = 0px; }
     public function move-row(delta:int) {
@@ -173,6 +182,7 @@ export component MainWindow inherits Window {
         }
         Menu { title:root.ko?"도구":"Tools";
             MenuItem { title:root.ko?"설정…":"Settings…"; activated=>{root.settings=true;} }
+            MenuItem { title:"MCP…"; activated=>{root.action("mcp-config");} }
             MenuItem { title:root.ko?"인덱스 재구축":"Rebuild index"; activated=>{root.action("rebuild");} }
             MenuItem { title:root.ko?"NTFS 서비스 설치…":"Install NTFS service…"; activated=>{root.action("install-service");} }
             MenuItem { title:root.ko?"NTFS 서비스 제거…":"Remove NTFS service…"; activated=>{root.action("uninstall-service");} }
@@ -751,6 +761,65 @@ export component MainWindow inherits Window {
                         text: root.engine-status; font-size: 12px; min-width: 0px;
                         color: parent.ready ? SearchPalette.green : SearchPalette.ink;
                         vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    mcp-popup := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 540px;
+        height: 310px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 8px;
+            FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.Escape { mcp-popup.close(); return accept; }
+                    return reject;
+                }
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    Text {
+                        text: root.ko ? "MCP 설정" : "MCP configuration";
+                        color: Palette.foreground;
+                        font-size: 18px;
+                        font-weight: 600;
+                    }
+                    TextEdit {
+                        text: root.mcp-config;
+                        read-only: true;
+                        wrap: char-wrap;
+                        font-family: "Consolas";
+                        accessible-label: root.ko ? "MCP 설정 JSON" : "MCP configuration JSON";
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: root.mcp-copy-message;
+                            color: Palette.foreground;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Button {
+                            min-width: 80px;
+                            text: root.ko ? "복사" : "Copy";
+                            init => { self.focus(); }
+                            clicked => {
+                                if root.copy-mcp-config(root.mcp-config) {
+                                    root.mcp-copy-message = root.ko ? "클립보드에 복사했습니다." : "Copied to clipboard.";
+                                } else {
+                                    root.mcp-copy-message = root.ko ? "클립보드에 복사하지 못했습니다." : "Could not copy to clipboard.";
+                                }
+                            }
+                        }
+                        Button { min-width: 80px; text: root.ko ? "닫기" : "Close"; clicked => { mcp-popup.close(); } }
                     }
                 }
             }

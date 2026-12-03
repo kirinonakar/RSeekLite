@@ -1,7 +1,7 @@
 use crate::{
     Column, DriveChoice, FileRow, FolderChoice, MainWindow,
     config::{self, Config, SavedFilter, SearchPreset, TRAY_RELEASE_SECONDS},
-    index,
+    index, mcp,
     search::{self, ContentSearch, FileFilter, Hit, Options},
     search_cache::{Cache, Names, View},
     shell, tray,
@@ -1889,6 +1889,12 @@ fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
         }
         "location" => shell::location(&native(s, i)?.path)?,
         "about" => w.invoke_open_about(),
+        "mcp-config" => {
+            let executable = std::env::current_exe()?;
+            let config = s.config.borrow();
+            let data_dir = std::env::var_os("RSEEKLITE_HOME").map(|_| config.app_home.as_path());
+            w.invoke_open_mcp_config(mcp::client_config(&executable, data_dir)?.into());
+        }
         "pick-folder" => {
             let initial = s.search_folder.borrow().clone();
             let title = if w.get_ko() {
@@ -2164,8 +2170,12 @@ fn window(
         })
     });
     w.on_filter_search(|typing| state(|s, w| start_search(s, w, SearchMode::Filter { typing })));
+    w.on_copy_mcp_config(|config| shell::copy(config.to_string()).is_ok());
     w.on_action(|id| {
-        if matches!(id.as_str(), "about" | "pick-folder" | "pick-index-folder") {
+        if matches!(
+            id.as_str(),
+            "about" | "mcp-config" | "pick-folder" | "pick-index-folder"
+        ) {
             // Let Slint close the menu and restore focus before opening another popup.
             slint::Timer::single_shot(Duration::ZERO, move || {
                 state(|s, w| {
@@ -2463,6 +2473,7 @@ fn hide(s: &State, w: &MainWindow) -> Result<()> {
     let retention = c.retention();
     drop(c);
     w.invoke_close_about();
+    w.invoke_close_mcp_config();
     w.hide()?;
     s.hidden.set(true);
     s.refresh_timer.stop();

@@ -5,12 +5,53 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io::{self, BufRead, Read, Write},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
 };
+
+pub fn client_config(executable: &Path, data_dir: Option<&Path>) -> Result<String> {
+    let command = executable
+        .to_str()
+        .context("MCP requires a Unicode executable path")?;
+    let mut args = vec!["--mcp"];
+    if let Some(path) = data_dir {
+        args.extend([
+            "--data-dir",
+            path.to_str()
+                .context("MCP requires a Unicode data directory")?,
+        ]);
+    }
+    Ok(serde_json::to_string_pretty(&json!({
+        "mcpServers": { "rseeklite": { "command": command, "args": args } }
+    }))?)
+}
+
+#[cfg(test)]
+#[test]
+fn client_config_preserves_windows_paths() {
+    let command = r"C:\검색 도구\RSeekLite.exe";
+    let data_dir = r"D:\휴대용 데이터\RSeekLite";
+    for (profile, args) in [
+        (None, json!(["--mcp"])),
+        (
+            Some(Path::new(data_dir)),
+            json!(["--mcp", "--data-dir", data_dir]),
+        ),
+    ] {
+        let config = client_config(Path::new(command), profile).unwrap();
+        let config: Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(
+            config,
+            json!({
+                "mcpServers": { "rseeklite": { "command": command, "args": args } }
+            })
+        );
+    }
+}
 
 fn definitions() -> Value {
     let mut props = json!({"query":{"type":"string","description":"Filename expression, e.g. ext:pdf path:Documents"},"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0},"sort":{"enum":["name","path","size","date"]},"descending":{"type":"boolean"},"case_sensitive":{"type":"boolean"},"whole_word":{"type":"boolean"}});

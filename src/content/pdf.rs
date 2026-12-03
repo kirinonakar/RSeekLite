@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-const FILE_LIMIT: usize = 128 << 20;
+const FILE_LIMIT: usize = 1 << 30;
 const STREAM_LIMIT: usize = 16 << 20;
 const FONT_LIMIT: usize = 4 << 20;
 const DOCUMENT_LIMIT: usize = 128 << 20;
