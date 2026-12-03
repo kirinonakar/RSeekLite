@@ -1,6 +1,6 @@
 [package]
 name = "rseeklite"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "A lightweight, high-speed Windows file search utility written in Rust and Slint, designed to minimize idle memory usage."
@@ -45,4 +45,3 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
-
