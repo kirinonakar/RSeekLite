@@ -26,6 +26,8 @@ pub const DEVELOPMENT_FOLDERS: &[&str] = &[
     ".vs",
 ];
 pub const TRAY_RELEASE_SECONDS: u32 = 10;
+// Increment the filename version when document extraction or cache encoding changes.
+pub(crate) const DOCUMENT_CACHE_FILE: &str = "document-text-v1.db";
 
 pub const TEMP_PREFIX: &str = ".rseeklite-tmp-";
 pub const TEMP_RANDOM_LEN: usize = 6;

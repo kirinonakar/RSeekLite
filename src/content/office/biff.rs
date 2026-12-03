@@ -2,8 +2,8 @@ use super::*;
 fn biff(b: &[u8], at: usize) -> Result<(u16, &[u8])> {
     Ok((u16le(b, at)?, bytes(b, at + 4, u16le(b, at + 2)? as usize)?))
 }
-pub(super) fn workbook<F: Fn(&str) -> bool>(
-    ole: &mut cfb::CompoundFile<File>,
+pub(super) fn workbook<F: FnMut(&str) -> bool>(
+    ole: &mut cfb::CompoundFile<&File>,
     scan: &mut Scan<F>,
 ) -> Result<bool> {
     let n = if ole.is_stream("Workbook") {

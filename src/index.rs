@@ -423,6 +423,10 @@ fn app_artifact(c: &Config, p: &Path) -> bool {
     if ["engine.txt", "index-update.txt", "tray.lock"]
         .iter()
         .any(|entry| name.eq_ignore_ascii_case(entry))
+        || name
+            .strip_suffix("-journal")
+            .unwrap_or(name)
+            .eq_ignore_ascii_case(crate::config::DOCUMENT_CACHE_FILE)
     {
         return same_directory(parent, &c.app_home);
     }

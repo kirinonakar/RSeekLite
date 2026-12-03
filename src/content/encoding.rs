@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, ensure};
+use super::Cancellation;
+use anyhow::{Context, Result};
 use encoding_rs::{
     BIG5, EUC_KR, Encoding, GB18030, ISO_2022_JP, SHIFT_JIS, UTF_8, UTF_16BE, UTF_16LE,
     WINDOWS_1252,
@@ -6,10 +7,7 @@ use encoding_rs::{
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
-    sync::{
-        LazyLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::LazyLock,
 };
 use windows_sys::Win32::Globalization::MultiByteToWideChar;
 #[derive(Clone, Copy)]
@@ -121,7 +119,7 @@ fn detect(b: &[u8], whole: bool) -> Result<(Codec, usize)> {
 }
 pub fn scan(
     mut file: File,
-    cancel: &AtomicBool,
+    cancel: &Cancellation<'_>,
     mut chunk: impl FnMut(&[u8], bool) -> bool,
 ) -> Result<bool> {
     const BLOCK: usize = 65536;
@@ -136,7 +134,7 @@ pub fn scan(
                 .build(file);
             let mut buf = vec![0u8; BLOCK];
             loop {
-                ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+                cancel.check()?;
                 let n = reader.read(&mut buf)?;
                 if chunk(&buf[..n], n == 0) {
                     return Ok(true);
@@ -150,7 +148,7 @@ pub fn scan(
             let mut pending = vec![];
             let mut buf = vec![0u8; BLOCK];
             loop {
-                ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+                cancel.check()?;
                 let n = file.read(&mut buf)?;
                 pending.extend(&buf[..n]);
                 let (text, used) = match codec {

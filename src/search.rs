@@ -15,6 +15,8 @@ use std::{
     time::{Duration as Span, Instant},
 };
 
+mod body;
+
 #[derive(Clone)]
 pub enum FileFilter {
     Files,
@@ -658,37 +660,18 @@ pub(crate) fn stream_until_ready(
     let mut n = 0;
     let mut first = None;
     let mut skipped = 0;
-    while plan.limit.is_none_or(|limit| n < limit)
-        && let Some(r) = rows.next()?
-    {
+    let mut visit = |id, matched: Result<bool>| -> Result<bool> {
         if cancel.load(Ordering::Relaxed) {
             bail!("Cancelled")
         }
-        let id = r.get(0)?;
-        if plan.check_hidden_on_disk || plan.body.is_some() {
-            let path = index::path(db, id)?;
-            if plan.check_hidden_on_disk {
-                use std::os::windows::fs::MetadataExt;
-                match std::fs::symlink_metadata(&path) {
-                    Ok(metadata) if metadata.file_attributes() & 2 == 0 => {}
-                    Ok(_) => continue,
-                    Err(_) => {
-                        skipped += 1;
-                        continue;
-                    }
-                }
+        match matched {
+            Ok(true) => {}
+            Ok(false) => return Ok(true),
+            Err(_) if !cancel.load(Ordering::Relaxed) => {
+                skipped += 1;
+                return Ok(true);
             }
-            if let Some(body) = &plan.body {
-                match body.matches(&path, &cancel) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(_) if !cancel.load(Ordering::Relaxed) => {
-                        skipped += 1;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            Err(e) => return Err(e),
         }
         if n == 0 {
             first = Some(start.elapsed());
@@ -699,6 +682,34 @@ pub(crate) fn stream_until_ready(
         }
         emit(id)?;
         n += 1;
+        Ok(plan.limit.is_none_or(|limit| n < limit))
+    };
+    if plan.limit != Some(0) {
+        if let Some(body) = &plan.body {
+            body::stream(
+                db,
+                &mut rows,
+                body,
+                plan.check_hidden_on_disk,
+                &cancel,
+                &mut visit,
+            )?;
+        } else {
+            while let Some(row) = rows.next()? {
+                let id = row.get(0)?;
+                let matched = if plan.check_hidden_on_disk {
+                    use std::os::windows::fs::MetadataExt;
+                    std::fs::symlink_metadata(index::path(db, id)?)
+                        .map(|metadata| metadata.file_attributes() & 2 == 0)
+                        .map_err(Into::into)
+                } else {
+                    Ok(true)
+                };
+                if !visit(id, matched)? {
+                    break;
+                }
+            }
+        }
     }
     Ok((n, first, start.elapsed(), skipped))
 }

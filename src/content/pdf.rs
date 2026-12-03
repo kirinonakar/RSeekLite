@@ -1,10 +1,10 @@
+use super::Cancellation;
 use anyhow::{Result, ensure};
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, content::Content};
 use std::{
     collections::HashMap,
     fs::File,
     io::Read,
-    sync::atomic::{AtomicBool, Ordering},
 };
 
 const FILE_LIMIT: usize = 1 << 30;
@@ -13,9 +13,9 @@ const FONT_LIMIT: usize = 4 << 20;
 const DOCUMENT_LIMIT: usize = 128 << 20;
 
 pub(super) fn matches(
-    mut file: File,
-    cancel: &AtomicBool,
-    visit: impl Fn(&str) -> bool,
+    mut file: &File,
+    cancel: &Cancellation<'_>,
+    mut visit: impl FnMut(&str) -> bool,
 ) -> Result<bool> {
     ensure!(
         file.metadata()?.len() <= FILE_LIMIT as u64,
@@ -24,7 +24,7 @@ pub(super) fn matches(
     let mut bytes = Vec::new();
     let mut buffer = [0; 64 * 1024];
     loop {
-        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+        cancel.check()?;
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -48,7 +48,7 @@ pub(super) fn matches(
     };
     let mut page_error = None;
     for (number, id) in pdf.page_iter().enumerate() {
-        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+        cancel.check()?;
         ensure!(number < 32_768, "PDF page limit exceeded");
         let mut text = String::new();
         if let Err(error) = scanner.page(id, &mut text) {
@@ -66,7 +66,7 @@ pub(super) fn matches(
 
 struct Scanner<'a> {
     pdf: &'a Document,
-    cancel: &'a AtomicBool,
+    cancel: &'a Cancellation<'a>,
     remaining: usize,
 }
 
@@ -129,7 +129,7 @@ impl Scanner<'_> {
         let mut line_y: Option<f32> = None;
         for (i, operation) in Content::decode_iter(bytes).enumerate() {
             if i % 256 == 0 {
-                ensure!(!self.cancel.load(Ordering::Relaxed), "Cancelled");
+                self.cancel.check()?;
             }
             let operation = operation?;
             let args = &operation.operands;

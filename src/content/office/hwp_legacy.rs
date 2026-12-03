@@ -20,10 +20,10 @@ pub(super) fn font_groups(signature: &[u8; 30]) -> Option<usize> {
     }
 }
 
-pub(super) fn matches<F: Fn(&str) -> bool>(
-    mut file: File,
+pub(super) fn matches<F: FnMut(&str) -> bool>(
+    mut file: &File,
     font_groups: usize,
-    scan: &Scan<F>,
+    scan: &mut Scan<F>,
 ) -> Result<bool> {
     scan.check()?;
     let mut info = [0; 128];
@@ -52,13 +52,13 @@ pub(super) fn matches<F: Fn(&str) -> bool>(
     reader.paragraphs(0)
 }
 
-struct Body<'a, R, F> {
+struct Body<'a, 'cancel, R, F> {
     input: R,
-    scan: &'a Scan<'a, F>,
+    scan: &'a mut Scan<'cancel, F>,
     char_shape_size: usize,
 }
 
-impl<R: BufRead, F: Fn(&str) -> bool> Body<'_, R, F> {
+impl<R: BufRead, F: FnMut(&str) -> bool> Body<'_, '_, R, F> {
     fn read<const N: usize>(&mut self) -> Result<[u8; N]> {
         let mut value = [0; N];
         self.input.read_exact(&mut value)?;

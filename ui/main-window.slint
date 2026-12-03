@@ -791,7 +791,7 @@ export component MainWindow inherits Window {
                         alignment:end;
                         back-button := Button {
                             min-width:88px;
-                            text:root.ko?"돌아가기":"Back";
+                            text:root.ko?"뒤로가기":"Back";
                             clicked=>{root.action("cancel-settings");}
                         }
                         save-button := Button {
@@ -1023,4 +1023,3 @@ export component MainWindow inherits Window {
         }
     }
 }
-

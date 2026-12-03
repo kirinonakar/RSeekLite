@@ -1,9 +1,18 @@
+mod cache;
 mod encoding;
 mod office;
 mod pdf;
 use anyhow::{Result, ensure};
 use regex::bytes::{Regex, RegexBuilder};
-use std::{fs::File, path::Path, sync::atomic::AtomicBool};
+use std::{
+    fs::File,
+    os::windows::fs::MetadataExt,
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 pub const TEXT: &str = "txt md markdown log json jsonl toml yaml yml csv tsv xml html htm css ini cfg conf env rs py js jsx ts tsx c cpp h hpp cs java kt kts go rb php sh bat ps1 sql tex srt";
 pub const OFFICE: &str = "doc docx docm ppt pptx pptm xls xlsx xlsm hwp hwpx odt ods odp";
 
@@ -53,10 +62,31 @@ impl Request {
         Ok(list.split_whitespace().map(str::to_owned).collect())
     }
 }
+pub(crate) struct Cancellation<'a> {
+    pub request: &'a AtomicBool,
+    pub finished: &'a AtomicBool,
+}
+
+impl Cancellation<'_> {
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            !self.request.load(Ordering::Relaxed) && !self.finished.load(Ordering::Relaxed),
+            "Cancelled"
+        );
+        Ok(())
+    }
+}
+
 pub struct Filter {
     matcher: Regex,
     context: usize,
 }
+
+pub(crate) struct Scanner {
+    filter: Filter,
+    cache: Option<Option<cache::Cache>>,
+}
+
 impl Filter {
     pub fn new(text: &str, sensitive: bool, word: bool) -> Result<Self> {
         ensure!(
@@ -76,38 +106,118 @@ impl Filter {
             context: text.len() * 4 + 12,
         })
     }
-    pub fn matches(&self, p: &Path, cancel: &AtomicBool) -> Result<bool> {
+    pub fn scanner(&self) -> Scanner {
+        Scanner {
+            filter: Self {
+                matcher: self.matcher.clone(),
+                context: self.context,
+            },
+            cache: None,
+        }
+    }
+}
+
+impl Scanner {
+    pub fn matches(
+        &mut self,
+        p: &Path,
+        exclude_hidden: bool,
+        cancel: &Cancellation<'_>,
+    ) -> Result<bool> {
+        cancel.check()?;
         let m = std::fs::symlink_metadata(p)?;
-        ensure!(
-            m.is_file() && std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 == 0,
-            "Unavailable file"
-        );
+        let attributes = m.file_attributes();
+        if exclude_hidden && attributes & 2 != 0 {
+            return Ok(false);
+        }
+        ensure!(m.is_file() && attributes & 0x400 == 0, "Unavailable file");
         let file = File::open(p)?;
         let ext = p
             .extension()
             .unwrap_or_default()
             .to_string_lossy()
             .to_lowercase();
-        if ext == "pdf" {
-            return pdf::matches(file, cancel, |s| self.matcher.is_match(s.as_bytes()));
+        let matcher = &self.filter.matcher;
+        if ext == "pdf" || OFFICE.split_whitespace().any(|e| e == ext) {
+            let scan = |visit: &mut dyn FnMut(&str) -> bool| {
+                scan_document(&file, &ext, m.len(), cancel, visit)
+            };
+            let mut visit = |s: &str| matcher.is_match(s.as_bytes());
+            let Some(cache) = self
+                .cache
+                .get_or_insert_with(|| cache::Cache::open().ok())
+                .as_mut()
+            else {
+                return scan(&mut visit);
+            };
+            let Some(stamp) = cache::file_stamp(&file) else {
+                return scan(&mut visit);
+            };
+            let key = crate::index::raw(p.as_os_str());
+            if let Ok(Some(matched)) =
+                cache.lookup(&key, &stamp, cancel, |text| matcher.is_match(text))
+            {
+                return Ok(matched);
+            }
+            let mut matched = false;
+            let mut body = Some(Vec::new());
+            let result = scan(&mut |s| {
+                matched = matched || visit(s);
+                if !s.is_empty()
+                    && let Some(bytes) = &mut body
+                {
+                    let added = size_of::<u32>() + s.len();
+                    if bytes.len() + added <= cache.body_limit() && bytes.try_reserve(added).is_ok()
+                    {
+                        bytes.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        bytes.extend_from_slice(s.as_bytes());
+                    } else {
+                        body = None;
+                    }
+                }
+                matched && body.is_none()
+            });
+            cancel.check()?;
+            if matches!(result, Ok(false))
+                && let Some(body) = body
+                && cache::file_stamp(&file) == Some(stamp)
+            {
+                let _ = cache.save(&key, &stamp, &body);
+            }
+            return if matched { Ok(true) } else { result };
         }
-        if OFFICE.split_whitespace().any(|e| e == ext) {
-            return office::matches(file, &ext, cancel, |s| self.matcher.is_match(s.as_bytes()));
-        }
+        let context = self.filter.context;
         let mut tail = Vec::new();
         encoding::scan(file, cancel, |bytes, eof| {
             tail.extend_from_slice(bytes);
             // At least one complete following scalar disambiguates a word boundary at a read boundary.
-            let valid = self
-                .matcher
+            let valid = matcher
                 .find_iter(&tail)
                 .any(|m| eof || m.end() + 4 <= tail.len());
-            if !valid && tail.len() > self.context {
-                let start = tail.len() - self.context;
+            if !valid && tail.len() > context {
+                let start = tail.len() - context;
                 tail.copy_within(start.., 0);
-                tail.truncate(self.context);
+                tail.truncate(context);
             }
             valid
         })
+    }
+}
+
+fn scan_document(
+    file: &File,
+    ext: &str,
+    size: u64,
+    cancel: &Cancellation<'_>,
+    visit: impl FnMut(&str) -> bool,
+) -> Result<bool> {
+    // Large containers can retain both the input and expanded data during parsing.
+    static LARGE_DOCUMENT: Mutex<()> = Mutex::new(());
+    let _large_document = (size >= 32 * 1024 * 1024).then(|| LARGE_DOCUMENT.lock().unwrap());
+    cancel.check()?;
+    if ext == "pdf" {
+        pdf::matches(file, cancel, visit)
+    } else {
+        office::matches(file, ext, cancel, visit)
     }
 }

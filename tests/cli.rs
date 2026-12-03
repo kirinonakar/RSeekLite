@@ -262,6 +262,14 @@ endcmap CMapName currentdict /CMap defineresource pop end end
         assert_eq!(hits.as_array().unwrap().len(), 1, "{term}");
         assert_eq!(hits[0]["name"], "document.PDF");
     }
+    let cache = rusqlite::Connection::open(home.join("document-text-v1.db")).unwrap();
+    assert_eq!(
+        cache
+            .query_row("SELECT count(*) FROM documents", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        1,
+    );
     assert_eq!(
         ok(
             &home,
@@ -275,6 +283,77 @@ endcmap CMapName currentdict /CMap defineresource pop end end
         ),
         serde_json::json!([])
     );
+}
+
+#[test]
+fn content_search_reuses_document_cache_and_preserves_order() {
+    use std::{fs::File, io::Write};
+
+    fn write_docx(path: &Path, term: &str) {
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        zip.start_file(
+            "word/document.xml",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        write!(
+            zip,
+            "<document><p><t>{term}</t></p><p><t>Later paragraph</t></p></document>"
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+
+    let (_temp, root, home) = fixture();
+    let doc = root.join("000.docx");
+    write_docx(&doc, "Shared term");
+    for i in 1..=20 {
+        fs::write(root.join(format!("{i:03}.txt")), "Shared term").unwrap();
+    }
+    ok(&home, &["--reindex"]);
+    let search = |term| ok(&home, &["--content", term, "--types", "all", "--json"]);
+    let hits = search("Shared term");
+    assert_eq!(hits.as_array().unwrap().len(), 21);
+    assert_eq!(hits[0]["name"], "000.docx");
+    assert_eq!(hits[20]["name"], "020.txt");
+    assert_eq!(
+        ok(
+            &home,
+            &[
+                "--content",
+                "Shared term",
+                "--types",
+                "all",
+                "--desc",
+                "--limit",
+                "2",
+                "--json"
+            ]
+        ),
+        serde_json::json!([hits[20], hits[19]]),
+    );
+
+    let cache = rusqlite::Connection::open(home.join("document-text-v1.db")).unwrap();
+    let version = || {
+        cache
+            .pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let cached = version();
+    assert_eq!(search("Later paragraph")[0]["name"], "000.docx");
+    assert_eq!(search("termLater"), serde_json::json!([]));
+    assert_eq!(version(), cached);
+
+    let before = fs::metadata(&doc).unwrap();
+    write_docx(&doc, "Edited term");
+    let file = File::options().write(true).open(&doc).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), before.len());
+    file.set_modified(before.modified().unwrap()).unwrap();
+    drop(file);
+    assert_eq!(search("Edited term")[0]["name"], "000.docx");
+    assert_eq!(search("Shared term").as_array().unwrap().len(), 20);
+    assert_ne!(version(), cached);
 }
 
 #[test]

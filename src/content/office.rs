@@ -1,26 +1,25 @@
 //! Text-only document readers. Containers, XML and DEFLATE use standard libraries;
 //! document parts, Word pieces, PowerPoint records and BIFF cells are interpreted here.
+use super::Cancellation;
 use anyhow::{Context, Result, bail, ensure};
 use roxmltree::{Document, Node, ParsingOptions};
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Seek},
-    sync::atomic::{AtomicBool, Ordering},
 };
 use zip::ZipArchive;
 mod biff;
 mod hwp_legacy;
 const PART: usize = 48 << 20;
 struct Scan<'a, F> {
-    cancel: &'a AtomicBool,
+    cancel: &'a Cancellation<'a>,
     visit: F,
     remaining: usize,
 }
-impl<F: Fn(&str) -> bool> Scan<'_, F> {
+impl<F: FnMut(&str) -> bool> Scan<'_, F> {
     fn check(&self) -> Result<()> {
-        ensure!(!self.cancel.load(Ordering::Relaxed), "Cancelled");
-        Ok(())
+        self.cancel.check()
     }
     fn read(&mut self, mut r: impl Read) -> Result<Vec<u8>> {
         let mut v = Vec::new();
@@ -40,7 +39,7 @@ impl<F: Fn(&str) -> bool> Scan<'_, F> {
         }
         Ok(v)
     }
-    fn zip(&mut self, z: &mut ZipArchive<File>, name: &str) -> Result<String> {
+    fn zip(&mut self, z: &mut ZipArchive<&File>, name: &str) -> Result<String> {
         let part = z.by_name(name)?;
         ensure!(part.size() <= PART as u64, "Document part too large");
         let b = self.read(part)?;
@@ -92,9 +91,9 @@ fn rel_target(base: &str, target: &str) -> Option<String> {
     }
     Some(parts.join("/"))
 }
-fn referenced<F: Fn(&str) -> bool>(
+fn referenced<F: FnMut(&str) -> bool>(
     s: &mut Scan<F>,
-    z: &mut ZipArchive<File>,
+    z: &mut ZipArchive<&File>,
     main: &str,
     rels: &str,
     element: &str,
@@ -124,7 +123,7 @@ fn referenced<F: Fn(&str) -> bool>(
         .filter_map(|t| rel_target(base, t))
         .collect())
 }
-fn package<F: Fn(&str) -> bool>(file: File, ext: &str, s: &mut Scan<F>) -> Result<bool> {
+fn package<F: FnMut(&str) -> bool>(file: &File, ext: &str, s: &mut Scan<F>) -> Result<bool> {
     let mut z = ZipArchive::new(file)?;
     ensure!(z.len() <= 32768, "Too many document parts");
     let mut shared = Vec::new();
@@ -255,7 +254,7 @@ fn utf16(b: &[u8]) -> Result<String> {
             .collect::<Vec<_>>(),
     ))
 }
-fn word<F: Fn(&str) -> bool>(ole: &mut cfb::CompoundFile<File>, s: &mut Scan<F>) -> Result<bool> {
+fn word<F: FnMut(&str) -> bool>(ole: &mut cfb::CompoundFile<&File>, s: &mut Scan<F>) -> Result<bool> {
     let b = s.read(ole.open_stream("WordDocument")?)?;
     ensure!(
         u16le(&b, 0)? == 0xa5ec && u16le(&b, 2)? >= 0xc1,
@@ -342,7 +341,7 @@ fn record(b: &[u8], at: usize) -> Result<PptRecord<'_>> {
         data: bytes(b, at + 8, u32le(b, at + 4)? as usize)?,
     })
 }
-fn slides<F: Fn(&str) -> bool>(ole: &mut cfb::CompoundFile<File>, s: &mut Scan<F>) -> Result<bool> {
+fn slides<F: FnMut(&str) -> bool>(ole: &mut cfb::CompoundFile<&File>, s: &mut Scan<F>) -> Result<bool> {
     let file = s.read(ole.open_stream("PowerPoint Document")?)?;
     let user = s.read(ole.open_stream("Current User")?)?;
     let current = record(&user, 0)?;
@@ -419,7 +418,7 @@ fn slides<F: Fn(&str) -> bool>(ole: &mut cfb::CompoundFile<File>, s: &mut Scan<F
     }
     Ok(false)
 }
-fn hangul<F: Fn(&str) -> bool>(ole: &mut cfb::CompoundFile<File>, s: &mut Scan<F>) -> Result<bool> {
+fn hangul<F: FnMut(&str) -> bool>(ole: &mut cfb::CompoundFile<&File>, s: &mut Scan<F>) -> Result<bool> {
     let hdr = s.read(ole.open_stream("FileHeader")?)?;
     ensure!(hdr.starts_with(b"HWP Document File"), "Unsupported HWP");
     let flags = u32le(&hdr, 36)?;
@@ -484,10 +483,10 @@ fn hangul<F: Fn(&str) -> bool>(ole: &mut cfb::CompoundFile<File>, s: &mut Scan<F
     Ok(false)
 }
 pub(super) fn matches(
-    mut file: File,
+    mut file: &File,
     ext: &str,
-    cancel: &AtomicBool,
-    visit: impl Fn(&str) -> bool,
+    cancel: &Cancellation<'_>,
+    visit: impl FnMut(&str) -> bool,
 ) -> Result<bool> {
     ensure!(
         file.metadata()?.len() <= 512 << 20,
@@ -502,7 +501,7 @@ pub(super) fn matches(
         let mut signature = [0; 30];
         file.read_exact(&mut signature)?;
         if let Some(font_groups) = hwp_legacy::font_groups(&signature) {
-            return hwp_legacy::matches(file, font_groups, &s);
+            return hwp_legacy::matches(file, font_groups, &mut s);
         }
         file.rewind()?;
     }
