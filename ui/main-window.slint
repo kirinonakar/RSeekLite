@@ -141,8 +141,6 @@ export component MainWindow inherits Window {
             MenuItem { title:root.ko?"파일명 복사":"Copy name"; activated=>{root.action("name");} }
         }
         Menu { title:root.ko?"검색":"Search";
-            MenuItem { title:root.ko?"폴더 내 검색…":"Search in folder…"; activated=>{root.action("pick-folder");} }
-            MenuItem { title:root.ko?"현재 필터 저장":"Save current filter"; activated=>{root.action("bookmark");} }
             MenuItem { title:root.ko?"새로 고침":"Refresh"; activated=>{root.search();} }
         }
         Menu { title:root.ko?"도구":"Tools";
@@ -164,6 +162,10 @@ export component MainWindow inherits Window {
                 edited=>{root.search();} accepted=>{root.record-query();root.action("open");}
                 key-pressed(e)=>{if e.text==Key.DownArrow{root.move-row(1);keys.focus();return accept;} if e.text==Key.Escape{root.action("escape");return accept;}return reject;}
             }
+            Button { text:root.ko?"폴더 내 검색…":"Search in folder…"; clicked=>{root.action("pick-folder");} }
+            Button { text:root.ko?"필터 저장":"Save filter"; clicked=>{root.action("bookmark");} }
+        }
+        HorizontalLayout { padding-left:8px; padding-right:6px; spacing:12px; alignment:start;
             CheckBox { text:root.ko?"본문 검색":"File contents";checked<=>root.body-enabled;toggled=>{root.filter-search(false);} }
             CheckBox { text:root.ko?"개발 폴더 제외":"Exclude dev folders";checked<=>root.exclude-dev;toggled=>{root.filter-search(false);} }
             CheckBox { text:root.ko?"숨김 파일 제외":"Exclude hidden files";checked<=>root.exclude-hidden;toggled=>{root.filter-search(false);} }
@@ -172,7 +174,6 @@ export component MainWindow inherits Window {
             padding-left: 8px; padding-right: 6px; spacing: 8px;
             Text { text: root.ko ? "검색 폴더" : "Search folder"; color: Palette.foreground; vertical-alignment: center; }
             ElidedText { text: root.search-folder; color: Palette.foreground; vertical-alignment: center; horizontal-stretch: 1; }
-            Button { text: root.ko ? "변경…" : "Change…"; clicked => { root.action("pick-folder"); } }
             Button { text: root.ko ? "해제" : "Clear"; clicked => { root.action("clear-folder"); } }
         }
         HorizontalLayout { padding-left:8px; padding-right:6px; spacing:12px; alignment:start;

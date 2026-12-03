@@ -38,7 +38,7 @@ Enable **Exclude dev folders** to hide folders named `venv`, `.venv`, `node_modu
 
 Enable **Exclude hidden files** to omit entries with the Windows Hidden attribute.
 
-Choose **Search → Search in folder…** to limit filename and content searches to indexed entries in the selected folder and its subfolders. Use **Clear** beside the folder path to search all indexed locations again.
+Click **Search in folder…** beside the search field to limit filename and content searches to indexed entries in the selected folder and its subfolders. Use **Clear** beside the folder path to search all indexed locations again. Click **Save filter** beside the search field to save the current query to **Saved filters**.
 
 Hover over a truncated filename or path to read the full text. Click a column header to sort and drag its edge to resize. Columns, sort order and window geometry are saved. Use Ctrl-click or Shift-click for multiple selection, Ctrl+A in the results for all matches, and **Edit** to copy names or paths. Export writes the ordered results to UTF-8 TSV.
 
