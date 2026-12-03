@@ -60,6 +60,76 @@ fn query_language_and_unicode() {
     assert!(!cli(&home, &["--search", "[", "--regex"]).status.success());
 }
 #[test]
+fn searches_pdf_text_by_type_and_custom_extension() {
+    use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+
+    let (_temp, root, home) = fixture();
+    let mut pdf = Document::with_version("1.5");
+    let pages = pdf.new_object_id();
+    let latin = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding"
+    });
+    let cmap = pdf.add_object(Stream::new(
+        Dictionary::new(),
+        br#"
+/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Test def /CMapType 2 def
+1 begincodespacerange <0000> <FFFF> endcodespacerange
+2 beginbfchar <0001> <D55C> <0002> <AE00> endbfchar
+endcmap CMapName currentdict /CMap defineresource pop end end
+"#
+        .to_vec(),
+    ));
+    let hangul = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "Hangul", "Encoding" => "Identity-H", "ToUnicode" => cmap
+    });
+    let resources = dictionary! { "Font" => dictionary! { "L" => latin, "K" => hangul } };
+    let content = pdf.add_object(Stream::new(
+        Dictionary::new(),
+        b"BT /L 12 Tf [(Quarterly) -220 (revenue)] TJ /K 12 Tf 0 -15 Td <0001> Tj <0002> Tj ET"
+            .to_vec(),
+    ));
+    let page =
+        pdf.add_object(dictionary! { "Type" => "Page", "Parent" => pages, "Contents" => content });
+    pdf.objects.insert(
+        pages,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()], "Resources" => resources
+        }),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    pdf.trailer.set("Root", catalog);
+    pdf.compress();
+    pdf.save(root.join("document.PDF")).unwrap();
+    ok(&home, &["--reindex"]);
+
+    for (term, filter, value) in [
+        ("quarterly revenue", "--types", "pdf"),
+        ("한글", "--types", "all"),
+        ("한글", "--ext", "PDF;txt"),
+    ] {
+        let hits = ok(&home, &["--content", term, filter, value, "--json"]);
+        assert_eq!(hits.as_array().unwrap().len(), 1, "{term}");
+        assert_eq!(hits[0]["name"], "document.PDF");
+    }
+    assert_eq!(
+        ok(
+            &home,
+            &[
+                "--content",
+                "quarterly revenue",
+                "--types",
+                "text",
+                "--json"
+            ]
+        ),
+        serde_json::json!([])
+    );
+}
+
+#[test]
 fn generation_replacement_and_corruption_recovery() {
     let (_t, root, home) = fixture();
     let old = ok(&home, &["--status"])["database"]
@@ -78,8 +148,135 @@ fn generation_replacement_and_corruption_recovery() {
     );
 }
 #[test]
+fn development_folder_exclusions_are_independent() {
+    let (_t, root, home) = fixture();
+    let contents = [
+        "Projects/OBJ/child/preset-marker.txt",
+        "Projects/.venv/preset-marker-hidden-env.txt",
+        "Projects/venv/preset-marker-env.txt",
+        "Projects/obj-backup/preset-marker.txt",
+    ];
+    for path in contents {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"").unwrap();
+    }
+    fs::write(root.join("obj"), b"").unwrap();
+
+    let settings_path = home.join("settings.json");
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    let search_count = |query| {
+        ok(&home, &["--search", query, "--json"])
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    for (excluded, expected) in [
+        (serde_json::json!(["obj", ".venv"]), 2),
+        (serde_json::json!([".venv"]), 3),
+        (serde_json::json!([]), 4),
+    ] {
+        settings["excluded_folder_names"] = excluded;
+        fs::write(&settings_path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        ok(&home, &["--reindex"]);
+        assert_eq!(search_count("preset-marker"), expected);
+        assert_eq!(search_count("preset-marker-env"), 1);
+        assert_eq!(
+            search_count("preset-marker-hidden-env"),
+            usize::from(expected == 4)
+        );
+        assert_eq!(search_count("file: obj"), 1);
+    }
+
+    settings["excluded_folder_names"] = serde_json::json!(["obj"]);
+    fs::write(&settings_path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let nested_root = root.join("Projects/OBJ/child");
+    let built = ok(
+        &home,
+        &["--reindex", "--root", nested_root.to_str().unwrap()],
+    );
+    assert_eq!(built["indexed"], 0);
+    assert_eq!(search_count("preset-marker"), 0);
+}
+
+#[test]
+fn indexes_app_folders_and_hidden_system_files() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW,
+    };
+
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("Local");
+    let home = root.join("RSeekLite");
+    let scratch = home.join("scratch");
+    let store = root.join("CustomIndex");
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&store).unwrap();
+    fs::write(
+        home.join("settings.json"),
+        serde_json::to_vec(&serde_json::json!({"index_dir": store})).unwrap(),
+    )
+    .unwrap();
+
+    let report = scratch.join("hidden-system-report.txt");
+    fs::write(&report, b"example").unwrap();
+    for path in [&home, &report] {
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        assert_ne!(
+            unsafe {
+                SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)
+            },
+            0
+        );
+    }
+    fs::write(store.join("files-user-notes.db"), b"example").unwrap();
+    fs::write(scratch.join(".rseeklite-tmp-Ab1Cd2"), b"temp").unwrap();
+    fs::write(scratch.join("etilqs_0123456789abcde"), b"temp").unwrap();
+    fs::write(scratch.join("etilqs_notes.txt"), b"user file").unwrap();
+    fs::write(root.join("engine.txt"), b"user file").unwrap();
+    ok(&home, &["--reindex", "--root", root.to_str().unwrap()]);
+
+    let search = |q| ok(&home, &["--search", q, "--json"]);
+    for (query, path) in [
+        ("folder:RSeekLite", &home),
+        ("folder:CustomIndex", &store),
+        ("hidden-system-report", &report),
+        ("hidden:yes system:yes hidden-system-report", &report),
+        ("files-user-notes", &store.join("files-user-notes.db")),
+        ("engine.txt", &root.join("engine.txt")),
+        ("settings.json", &home.join("settings.json")),
+        ("etilqs_notes", &scratch.join("etilqs_notes.txt")),
+    ] {
+        let hits = search(query);
+        assert_eq!(hits.as_array().unwrap().len(), 1, "{query}");
+        assert_eq!(hits[0]["path"], path.to_str().unwrap(), "{query}");
+    }
+    for query in [
+        "rseeklite-tmp-",
+        "etilqs_0123456789abcde",
+        "writer.lock",
+        "current",
+        "index-update.txt",
+    ] {
+        assert_eq!(search(query), serde_json::json!([]), "{query}");
+    }
+    assert_eq!(search("files-").as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn live_create_rename_move_delete_and_shutdown() {
     let (_t, root, home) = fixture();
+    let excluded = root.join("Projects/obj");
+    fs::create_dir(&excluded).unwrap();
+    fs::write(excluded.join("preset-offline.txt"), b"old").unwrap();
+    ok(&home, &["--reindex"]);
+    let settings_path = home.join("settings.json");
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    settings["excluded_folder_names"] = serde_json::json!(["obj"]);
+    fs::write(&settings_path, serde_json::to_vec(&settings).unwrap()).unwrap();
     let mut host = Command::new(env!("CARGO_BIN_EXE_RSeekLite"))
         .arg("--tray")
         .arg("--data-dir")
@@ -122,6 +319,17 @@ fn live_create_rename_move_delete_and_shutdown() {
     await_result("watch-a", 0);
     fs::remove_file(root.join("Projects/watch-b.txt")).unwrap();
     await_result("watch-b", 0);
+
+    await_result("preset-offline", 0);
+    fs::write(excluded.join("preset-live.txt"), b"new").unwrap();
+    let included = root.join("Projects/included");
+    fs::rename(&excluded, &included).unwrap();
+    await_result("preset-live", 1);
+    await_result("preset-offline", 1);
+    fs::rename(&included, &excluded).unwrap();
+    await_result("preset-live", 0);
+    await_result("preset-offline", 0);
+
     assert!(cli(&home, &["--quit"]).status.success());
     let deadline = Instant::now() + Duration::from_secs(5);
     while host.0.try_wait().unwrap().is_none() {

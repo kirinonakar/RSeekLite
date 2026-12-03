@@ -8,11 +8,12 @@ use std::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     time::Duration,
 };
 
 pub const VERSION: i32 = 4;
+const MMAP_BYTES: usize = 256 * 1024 * 1024;
 pub fn raw(s: &OsStr) -> Vec<u8> {
     s.encode_wide().flat_map(u16::to_le_bytes).collect()
 }
@@ -40,9 +41,87 @@ pub fn active(c: &Config) -> Result<PathBuf> {
 }
 fn tune(db: &Connection, c: &Config) -> Result<()> {
     db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch(&format!("PRAGMA temp_store=FILE; PRAGMA cache_size=-{}; PRAGMA mmap_size=268435456; PRAGMA trusted_schema=OFF; PRAGMA threads={}; PRAGMA wal_autocheckpoint={};",c.cache()*1024,c.threads.clamp(1,8),c.checkpoint_pages.clamp(32,16384)))?;
+    db.execute_batch(&format!("PRAGMA temp_store=FILE; PRAGMA cache_size=-{}; PRAGMA mmap_size={MMAP_BYTES}; PRAGMA trusted_schema=OFF; PRAGMA threads={}; PRAGMA wal_autocheckpoint={};",c.cache()*1024,c.threads.clamp(1,8),c.checkpoint_pages.clamp(32,16384)))?;
     Ok(())
 }
+
+pub fn prefetch(path: &Path, cancelled: &std::sync::atomic::AtomicBool) -> Result<()> {
+    use std::{io, os::windows::io::AsRawHandle, ptr, sync::atomic::Ordering};
+    use windows_sys::Win32::System::{
+        Memory::*,
+        ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION},
+        Threading::{
+            GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        },
+    };
+
+    struct View(MEMORY_MAPPED_VIEW_ADDRESS);
+    impl Drop for View {
+        fn drop(&mut self) {
+            unsafe { UnmapViewOfFile(self.0) };
+        }
+    }
+
+    // File-backed pages remain reclaimable. Bound readahead for indexes larger than available RAM.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+    let file = fs::File::open(path)?;
+    let mut memory = PERFORMANCE_INFORMATION::default();
+    let info_size = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+    let budget = if unsafe { K32GetPerformanceInfo(&mut memory, info_size) } != 0 {
+        memory.PhysicalAvailable.saturating_mul(memory.PageSize) / 2
+    } else {
+        MMAP_BYTES
+    };
+    let size = file.metadata()?.len().min(budget as u64) as usize;
+    if size == 0 || cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let mapping = unsafe {
+        CreateFileMappingW(file.as_raw_handle(), ptr::null(), PAGE_READONLY, 0, 0, ptr::null())
+    };
+    if mapping.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size) };
+    let map_error = view.Value.is_null().then(io::Error::last_os_error);
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(mapping) };
+    if let Some(error) = map_error {
+        return Err(error.into());
+    }
+    let view = View(view);
+    const CHUNK: usize = 8 * 1024 * 1024;
+    for offset in (0..size).step_by(CHUNK) {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let range = WIN32_MEMORY_RANGE_ENTRY {
+            VirtualAddress: view.0.Value.cast::<u8>().wrapping_add(offset).cast(),
+            NumberOfBytes: CHUNK.min(size - offset),
+        };
+        if unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn prefetch_releases_the_index_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.db");
+    let db = Connection::open(&path).unwrap();
+    schema(&db).unwrap();
+    drop(db);
+
+    let index = path.clone();
+    std::thread::spawn(move || prefetch(&index, &Default::default()))
+        .join()
+        .unwrap()
+        .unwrap();
+    assert!(fs::File::create(path).is_ok());
+}
+
 pub fn reader(c: &Config) -> Result<Connection> {
     let db = Connection::open_with_flags(
         active(c)?,
@@ -244,10 +323,58 @@ fn metadata_entry(
     )
 }
 pub fn excluded(c: &Config, p: &Path) -> bool {
+    excluded_by_path(c, p)
+        || (!c.excluded_folder_names.is_empty()
+            && p.parent().is_some_and(|p| c.excludes_folder_path(p)))
+}
+fn excluded_by_path(c: &Config, p: &Path) -> bool {
     c.exclude
         .iter()
-        .chain(&c.internal_exclude)
+        .chain(&c.excluded_drives)
         .any(|v| within(p, v))
+}
+pub fn excluded_entry(c: &Config, p: &Path, attributes: u32) -> bool {
+    if attributes & 16 != 0 {
+        p.file_name()
+            .is_some_and(|name| c.excludes_folder_name(name))
+    } else {
+        app_artifact(c, p)
+    }
+}
+fn app_artifact(c: &Config, p: &Path) -> bool {
+    let Some((parent, name)) = p.parent().zip(p.file_name().and_then(OsStr::to_str)) else {
+        return false;
+    };
+    let same_directory = |a: &Path, b: &Path| {
+        let a = a.components();
+        let b = b.components();
+        a.clone().count() == b.clone().count() && a.zip(b).all(|(a, b)| same_component(a, b))
+    };
+    if let Some(suffix) = name.strip_prefix(crate::config::TEMP_PREFIX) {
+        return suffix.len() == crate::config::TEMP_RANDOM_LEN
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric());
+    }
+    if ["engine.txt", "index-update.txt", "tray.lock"]
+        .iter()
+        .any(|entry| name.eq_ignore_ascii_case(entry))
+    {
+        return same_directory(parent, &c.app_home);
+    }
+    if let Some(suffix) = name.strip_prefix("etilqs_") {
+        // SQLite's bundled Win32 VFS uses a 15-character random suffix.
+        return suffix.len() == 15
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            && parent
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("scratch"))
+            && parent
+                .parent()
+                .is_some_and(|dir| same_directory(dir, &c.app_home));
+    }
+    (name.eq_ignore_ascii_case("current")
+        || name.eq_ignore_ascii_case("writer.lock")
+        || (name.starts_with("files-") && generation_file(name).is_some()))
+        && same_directory(parent, &c.index_store)
 }
 pub fn within(p: &Path, base: &Path) -> bool {
     let mut a = p.components();
@@ -271,6 +398,9 @@ pub fn walk(
         return Ok(0);
     }
     let meta = fs::symlink_metadata(path)?;
+    if excluded_entry(c, path, meta.file_attributes()) {
+        return Ok(0);
+    }
     let name = if parent == 0 {
         path.as_os_str()
     } else {
@@ -290,10 +420,10 @@ pub fn walk(
             continue;
         };
         let p = dir.join(&item.name);
-        if excluded(c, &p) {
+        let is_dir = item.attr & 16 != 0;
+        if excluded_by_path(c, &p) || excluded_entry(c, &p, item.attr) {
             continue;
         }
-        let is_dir = item.attr & 16 != 0;
         let attr = if c.attributes {
             item.attr
         } else {
@@ -368,18 +498,130 @@ pub fn find(db: &Connection, c: &Config, p: &Path) -> Result<Option<i64>> {
     }
     Ok(Some(parent))
 }
+
+fn windows_name_eq(a: &OsStr, b: &OsStr) -> bool {
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    if a == b || a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let a = a.encode_wide().collect::<Vec<_>>();
+    let b = b.encode_wide().collect::<Vec<_>>();
+    let result = unsafe {
+        CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
+    };
+    result == CSTR_EQUAL
+}
+
+fn same_component(a: Component<'_>, b: Component<'_>) -> bool {
+    match (a, b) {
+        (Component::Prefix(a), Component::Prefix(b)) => match (a.kind(), b.kind()) {
+            (Prefix::Disk(a) | Prefix::VerbatimDisk(a), Prefix::Disk(b) | Prefix::VerbatimDisk(b)) => {
+                a == b
+            }
+            (
+                Prefix::UNC(server_a, share_a) | Prefix::VerbatimUNC(server_a, share_a),
+                Prefix::UNC(server_b, share_b) | Prefix::VerbatimUNC(server_b, share_b),
+            ) => windows_name_eq(server_a, server_b) && windows_name_eq(share_a, share_b),
+            _ => windows_name_eq(a.as_os_str(), b.as_os_str()),
+        },
+        (Component::RootDir, Component::RootDir) => true,
+        _ => windows_name_eq(a.as_os_str(), b.as_os_str()),
+    }
+}
+
+pub fn scope_roots(db: &Connection, folder: &Path) -> Result<Vec<(i64, bool)>> {
+    const DIRECTORIES: &str = "SELECT f.id,n.raw FROM files f JOIN lookup_names n ON n.id=f.id WHERE f.parent=?1 AND (f.attr&16)!=0";
+    let selected = folder.components().collect::<Vec<_>>();
+    let mut dirs = db.prepare_cached(DIRECTORIES)?;
+    let mut exact = db.prepare_cached(&format!("{DIRECTORIES} AND n.raw=?2"))?;
+    let mut roots = dirs.query([0])?;
+    let mut anchors = Vec::new();
+    let mut inside = Vec::new();
+    while let Some(row) = roots.next()? {
+        let (id, raw): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
+        let path = unpack(&raw)?;
+        let root = Path::new(&path).components().collect::<Vec<_>>();
+        if !root.iter().zip(&selected).all(|(&a, &b)| same_component(a, b)) {
+            continue;
+        }
+        if root.len() > selected.len() {
+            // The selected directory may contain independently indexed roots.
+            anchors.push((id, true));
+        } else {
+            inside.push((id, root.len()));
+        }
+    }
+    drop(roots);
+    'roots: for (mut id, depth) in inside {
+        for component in &selected[depth..] {
+            let name = component.as_os_str();
+            if let Some(child) = exact
+                .query_row(params![id, packed(name).as_ref()], |r| r.get(0))
+                .optional()?
+            {
+                id = child;
+                continue;
+            }
+            let mut rows = dirs.query([id])?;
+            let mut found = None;
+            while let Some(row) = rows.next()? {
+                let raw: Vec<u8> = row.get(1)?;
+                if windows_name_eq(&unpack(&raw)?, name) {
+                    found = Some(row.get(0)?);
+                    break;
+                }
+            }
+            let Some(child) = found else {
+                continue 'roots;
+            };
+            id = child;
+        }
+        anchors.push((id, false));
+    }
+    Ok(anchors)
+}
 pub fn remove(db: &Connection, id: i64) -> Result<()> {
     db.execute("WITH RECURSIVE subtree(id) AS (VALUES(?) UNION SELECT f.id FROM files f JOIN subtree s ON f.parent=s.id) DELETE FROM files WHERE id IN subtree",[id])?;
     Ok(())
 }
+pub fn has_stored_attributes(db: &Connection) -> Result<bool> {
+    let signature: Option<String> = db
+        .query_row("SELECT value FROM meta WHERE key='signature'", [], |r| r.get(0))
+        .optional()?;
+    let Some(signature) = signature else { return Ok(true) };
+    let settings: serde_json::Value = serde_json::from_str(&signature)?;
+    Ok(settings.get(4).and_then(serde_json::Value::as_bool).unwrap_or(true))
+}
+
 pub fn signature(c: &Config) -> Result<String> {
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum Exclusions<'a> {
+        Paths(&'a [PathBuf]),
+        PathsAndFolders {
+            paths: &'a [PathBuf],
+            folder_names: &'a [String],
+        },
+    }
+    // Keep the path-only representation when all folder exclusions are disabled.
+    let exclusions = if c.excluded_folder_names.is_empty() {
+        Exclusions::Paths(&c.exclude)
+    } else {
+        Exclusions::PathsAndFolders {
+            paths: &c.exclude,
+            folder_names: &c.excluded_folder_names,
+        }
+    };
     Ok(serde_json::to_string(&(
         &c.targets,
-        &c.exclude,
+        exclusions,
         c.sizes,
         c.modified,
         c.attributes,
         c.trigram,
+        // Older generations skipped these directories entirely.
+        (&c.app_home, &c.index_store),
     ))?)
 }
 pub fn rebuild(c: &Config, progress: impl FnMut(u64)) -> Result<u64> {
@@ -397,7 +639,7 @@ fn migrate(c: &Config, tx: &Connection, progress: &mut impl FnMut(u64)) -> Resul
     })?;
     let sig: Vec<serde_json::Value> = serde_json::from_str(&sig)?;
     let desired: Vec<serde_json::Value> = serde_json::from_str(&signature(c)?)?;
-    if sig.get(..5) != desired.get(..5) || sig.len() < 6 {
+    if sig.get(..5) != desired.get(..5) || sig.get(6..) != desired.get(6..) {
         return Ok(None);
     }
     let mut st =
@@ -572,6 +814,14 @@ pub fn build_generation(
     }
     build
 }
+fn generation_file(name: &str) -> Option<(&str, &str)> {
+    let (stem, suffix) = name.split_once(".db")?;
+    let (pid, timestamp) = stem.strip_prefix("files-")?.split_once('-')?;
+    (pid.parse::<u32>().is_ok()
+        && timestamp.parse::<u128>().is_ok()
+        && matches!(suffix, "" | "-wal" | "-shm" | "-journal"))
+    .then_some((stem, suffix))
+}
 fn cleanup(dir: &Path, active: &str) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -579,23 +829,14 @@ fn cleanup(dir: &Path, active: &str) {
     for e in entries.flatten() {
         let filename = e.file_name();
         let name = filename.to_string_lossy();
-        let Some((stem, suffix)) = name.split_once(".db") else {
+        let Some((stem, suffix)) = generation_file(&name) else {
             continue;
         };
-        let Some((pid, timestamp)) = stem.strip_prefix("files-").and_then(|v| v.split_once('-'))
-        else {
-            continue;
-        };
-        if pid.parse::<u32>().is_err() || timestamp.parse::<u128>().is_err() {
-            continue;
-        }
         let base = format!("{stem}.db");
         if base == active {
             continue;
         }
-        if suffix.is_empty()
-            || (matches!(suffix, "-wal" | "-shm" | "-journal") && !dir.join(base).exists())
-        {
+        if suffix.is_empty() || !dir.join(base).exists() {
             // Sharing violations deliberately leave an open SQLite snapshot alive.
             let _ = fs::remove_file(e.path());
         }

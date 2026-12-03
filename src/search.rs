@@ -1,4 +1,4 @@
-use crate::index;
+use crate::{config::DEVELOPMENT_FOLDERS, content, index};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Duration, Local, NaiveDate, TimeZone};
 use regex::RegexBuilder;
@@ -14,6 +14,22 @@ use std::{
     time::{Duration as Span, Instant},
 };
 
+#[derive(Clone)]
+pub enum FileFilter {
+    Files,
+    Folders,
+    Text,
+    Office,
+    Pdf,
+    Custom(String),
+}
+
+#[derive(Clone)]
+pub enum ContentSearch {
+    SelectedTypes(String),
+    Preset(content::Request),
+}
+
 #[derive(Clone, Default)]
 pub struct Options {
     pub case: bool,
@@ -22,13 +38,17 @@ pub struct Options {
     pub path: bool,
     pub sort: String,
     pub desc: bool,
-    pub kind: i32,
-    pub content: Option<crate::content::Request>,
+    pub files: Vec<FileFilter>,
+    pub exclude_dev: bool,
+    pub exclude_hidden: bool,
+    pub folder: Option<PathBuf>,
+    pub content: Option<ContentSearch>,
 }
 pub struct Plan {
     pub sql: String,
     pub args: Vec<Value>,
-    body: Option<crate::content::Filter>,
+    body: Option<content::Filter>,
+    check_hidden_on_disk: bool,
     limit: Option<u64>,
 }
 fn words(s: &str) -> Result<Vec<String>> {
@@ -108,6 +128,17 @@ impl Compiler<'_> {
         self.args.push(v.into());
         format!("?{}", self.args.len())
     }
+    fn file_extensions(&mut self, extensions: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+        let values = extensions
+            .into_iter()
+            .map(|ext| self.arg(ext.as_ref().to_owned()))
+            .collect::<Vec<_>>()
+            .join(",");
+        if values.is_empty() {
+            return "0".into();
+        }
+        format!("(f.attr & 16)=0 AND f.ext IN ({values})")
+    }
     fn term(&mut self, term: &str) -> Result<String> {
         let (key, v) = term.split_once(':').unwrap_or(("", term));
         let key = key.to_ascii_lowercase();
@@ -125,12 +156,10 @@ impl Compiler<'_> {
                 };
             }
             "ext" => {
-                let ext = v
+                let extensions = v
                     .split(';')
-                    .map(|s| self.arg(s.trim_start_matches('.').to_lowercase()))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                return Ok(format!("(f.attr & 16)=0 AND f.ext IN ({ext})"));
+                    .map(|s| s.trim_start_matches('.').to_lowercase());
+                return Ok(self.file_extensions(extensions));
             }
             "path" => return self.text(v, true),
             "drive" => {
@@ -246,6 +275,46 @@ impl Compiler<'_> {
         Ok(format!("({})", terms.join(" AND ")))
     }
 }
+const DIRECTORY_PATHS: &str = "t(id,path) AS MATERIALIZED (SELECT 0,'' UNION ALL SELECT f.id,CASE WHEN f.parent=0 THEN f.name ELSE rtrim(t.path,'\\')||'\\'||f.name END FROM files f JOIN t ON f.parent=t.id WHERE (f.attr&16)!=0)";
+const PATH_JOIN: &str = " LEFT JOIN t ON t.id=f.parent";
+const FULL_PATH: &str =
+    "(CASE WHEN f.parent=0 THEN f.name ELSE rtrim(t.path,'\\')||'\\'||f.name END)";
+
+fn order_by(sort: &str, descending: bool) -> Result<String> {
+    let key = match sort {
+        "" | "name" => "f.fold".into(),
+        "path" => format!("{FULL_PATH} COLLATE NOCASE"),
+        "size" => "f.size".into(),
+        "date" => "f.mtime".into(),
+        "id" => "f.id".into(),
+        _ => bail!("Unknown sort column"),
+    };
+    let dir = if descending { "DESC" } else { "ASC" };
+    Ok(format!("{key} {dir},f.id {dir}"))
+}
+
+pub fn order_results(
+    db: &Connection,
+    sort: &str,
+    descending: bool,
+    mut emit: impl FnMut(i64) -> Result<()>,
+) -> Result<()> {
+    let (cte, join) = if sort == "path" {
+        (format!("WITH RECURSIVE {DIRECTORY_PATHS} "), PATH_JOIN)
+    } else {
+        (String::new(), "")
+    };
+    let order = order_by(sort, descending)?;
+    let mut stmt = db.prepare(&format!(
+        "{cte}SELECT f.id FROM temp.result_ids r CROSS JOIN main.files f ON f.id=r.id{join} ORDER BY {order}"
+    ))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        emit(row.get(0)?)?;
+    }
+    Ok(())
+}
+
 pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> Result<Plan> {
     ensure!(query.len() <= 16384, "Query too long");
     let tri = db.query_row(
@@ -315,59 +384,143 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
     } else {
         groups.join(" OR ")
     };
-    if opt.kind != 0 {
-        let op = if opt.kind == 1 { "=" } else { "!=" };
-        cond = format!("({cond}) AND (f.attr & 16){op}0");
+    let mut files = opt.files.is_empty();
+    let mut folders = opt.files.is_empty();
+    let mut extensions = Vec::new();
+    for category in &opt.files {
+        let preset = match category {
+            FileFilter::Files => {
+                files = true;
+                continue;
+            }
+            FileFilter::Folders => {
+                folders = true;
+                continue;
+            }
+            FileFilter::Text => content::TEXT,
+            FileFilter::Office => content::OFFICE,
+            FileFilter::Pdf => "pdf",
+            FileFilter::Custom(list) => {
+                if !list.trim().is_empty() || opt.files.len() == 1 {
+                    extensions.extend(content::parse_extensions(list)?);
+                }
+                continue;
+            }
+        };
+        extensions.extend(preset.split_whitespace().map(str::to_owned));
     }
-    let body = opt
-        .content
-        .as_ref()
-        .map(|req| crate::content::Filter::new(req, opt.case, opt.word))
-        .transpose()?;
-    if let Some(body) = &body {
-        let values = body
-            .exts
+    let body = match &opt.content {
+        Some(ContentSearch::SelectedTypes(text)) => {
+            if files {
+                extensions.extend(content::supported_extensions().map(str::to_owned));
+            }
+            let filter = c.file_extensions(&extensions);
+            cond = format!("({cond}) AND {filter}");
+            Some(content::Filter::new(text, opt.case, opt.word)?)
+        }
+        request => {
+            if !(files && folders) {
+                let filter = match (files, folders, extensions.is_empty()) {
+                    (true, false, _) => "(f.attr & 16)=0".to_owned(),
+                    (false, true, true) => "(f.attr & 16)!=0".to_owned(),
+                    (false, true, false) => {
+                        format!("((f.attr & 16)!=0 OR ({}))", c.file_extensions(&extensions))
+                    }
+                    _ => c.file_extensions(&extensions),
+                };
+                cond = format!("({cond}) AND {filter}");
+            }
+            if let Some(ContentSearch::Preset(req)) = request {
+                let filter = c.file_extensions(req.file_extensions()?);
+                cond = format!("({cond}) AND {filter}");
+                Some(content::Filter::new(&req.text, opt.case, opt.word)?)
+            } else {
+                None
+            }
+        }
+    };
+    let check_hidden_on_disk = opt.exclude_hidden && !index::has_stored_attributes(db)?;
+    if opt.exclude_hidden {
+        cond = format!("({cond}) AND (f.attr & 2)=0");
+    }
+    let mut ctes = Vec::new();
+    if let Some(folder) = &opt.folder {
+        let mut ids = Vec::new();
+        let mut nested = Vec::new();
+        for (id, include_root) in index::scope_roots(db, folder)? {
+            let arg = c.arg(id);
+            if include_root {
+                nested.push(arg.clone());
+            }
+            ids.push(arg);
+        }
+        if ids.is_empty() {
+            cond = format!("({cond}) AND 0");
+        } else {
+            ctes.push(format!(
+                "scope_dirs(id) AS (
+                    SELECT id FROM files WHERE id IN ({})
+                    UNION
+                    SELECT f.id FROM scope_dirs d JOIN files f ON f.parent=d.id WHERE (f.attr&16)!=0
+                )",
+                ids.join(",")
+            ));
+            let parents = "f.parent IN (SELECT id FROM scope_dirs)";
+            cond = if nested.is_empty() {
+                format!("({cond}) AND {parents}")
+            } else {
+                format!("({cond}) AND ({parents} OR f.id IN ({}))", nested.join(","))
+            };
+        }
+    }
+    if opt.exclude_dev {
+        db.create_scalar_function("dev_root", 1, FunctionFlags::SQLITE_DETERMINISTIC, |v| {
+            let path = v.get_raw(0).as_str()?;
+            Ok(path
+                .split(['\\', '/'])
+                .any(|name| DEVELOPMENT_FOLDERS.contains(&name)))
+        })?;
+        let names = DEVELOPMENT_FOLDERS
             .iter()
-            .map(|v| c.arg(v.clone()))
+            .map(|&name| c.arg(name.to_owned()))
             .collect::<Vec<_>>()
             .join(",");
-        cond = format!("({cond}) AND (f.attr & 16)=0 AND f.ext IN ({values})");
+        // Index roots may contain a full path. Other rows store one folder name.
+        ctes.push(format!(
+            "excluded_dirs(id) AS (
+                SELECT id FROM files WHERE (attr&16)!=0
+                AND CASE WHEN parent=0 THEN dev_root(fold) ELSE fold IN ({names}) END
+                UNION
+                SELECT f.id FROM excluded_dirs d JOIN files f ON f.parent=d.id WHERE (f.attr&16)!=0
+            )"
+        ));
+        cond = format!(
+            "({cond}) AND CASE WHEN (f.attr&16)!=0 THEN f.id ELSE f.parent END NOT IN (SELECT id FROM excluded_dirs)"
+        );
     }
     // Materialize one reconstructed path per directory. Scanning files in rowid
     // order avoids random reads and an extra full-path temporary table per file.
-    let (cte, join) = if c.path {
-        (
-            "WITH RECURSIVE t(id,path) AS MATERIALIZED (SELECT 0,'' UNION ALL SELECT f.id,CASE WHEN f.parent=0 THEN f.name ELSE rtrim(t.path,'\\')||'\\'||f.name END FROM files f JOIN t ON f.parent=t.id WHERE (f.attr&16)!=0) ",
-            " LEFT JOIN t ON t.id=f.parent",
-        )
+    let (cond, join) = if c.path {
+        ctes.push(DIRECTORY_PATHS.into());
+        (cond.replace("t.path", FULL_PATH), PATH_JOIN)
     } else {
-        ("", "")
+        (cond, "")
     };
-    let full_path = "(CASE WHEN f.parent=0 THEN f.name ELSE rtrim(t.path,'\\')||'\\'||f.name END)";
-    let cond = if c.path {
-        cond.replace("t.path", full_path)
+    let cte = if ctes.is_empty() {
+        String::new()
     } else {
-        cond
+        format!("WITH RECURSIVE {} ", ctes.join(", "))
     };
-    let sort = match opt.sort.as_str() {
-        "" | "name" => "f.fold".to_owned(),
-        "path" => format!("{full_path} COLLATE NOCASE"),
-        "size" => "f.size".into(),
-        "date" => "f.mtime".into(),
-        "id" => "f.id".into(),
-        _ => bail!("Unknown sort column"),
-    };
-    let dir = if opt.desc { "DESC" } else { "ASC" };
+    let order = order_by(&opt.sort, opt.desc)?;
     let lim = limit
-        .filter(|_| body.is_none())
+        .filter(|_| body.is_none() && !check_hidden_on_disk)
         .map(|n| format!(" LIMIT {}", n.min(i64::MAX as u64)))
         .unwrap_or_default();
     Ok(Plan {
-        sql: format!(
-            "{cte}SELECT f.id FROM files f{join} WHERE {cond} ORDER BY {sort} {dir},f.id {dir}{lim}"
-        ),
+        sql: format!("{cte}SELECT f.id FROM files f{join} WHERE {cond} ORDER BY {order}{lim}"),
         args: c.args,
         body,
+        check_hidden_on_disk,
         limit,
     })
 }
@@ -392,15 +545,29 @@ pub fn stream(
             bail!("Cancelled")
         }
         let id = r.get(0)?;
-        if let Some(body) = &plan.body {
-            match body.matches(&index::path(db, id)?, &cancel) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) if !cancel.load(Ordering::Relaxed) => {
-                    skipped += 1;
-                    continue;
+        if plan.check_hidden_on_disk || plan.body.is_some() {
+            let path = index::path(db, id)?;
+            if plan.check_hidden_on_disk {
+                use std::os::windows::fs::MetadataExt;
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.file_attributes() & 2 == 0 => {}
+                    Ok(_) => continue,
+                    Err(_) => {
+                        skipped += 1;
+                        continue;
+                    }
                 }
-                Err(e) => return Err(e),
+            }
+            if let Some(body) = &plan.body {
+                match body.matches(&path, &cancel) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(_) if !cancel.load(Ordering::Relaxed) => {
+                        skipped += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         if n == 0 {
@@ -447,5 +614,58 @@ impl Hit {
             obj["path_utf16"] = serde_json::json!(self.native.encode_wide().collect::<Vec<_>>());
         }
         obj
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ffi::OsStr, path::Path};
+
+    #[test]
+    fn folder_search_matches_indexed_descendants_and_nested_roots() {
+        let db = Connection::open_in_memory().unwrap();
+        index::schema(&db).unwrap();
+        index::finish(&db, true).unwrap();
+        let add = |parent, name, attr| {
+            index::put(&db, parent, OsStr::new(name), attr, None, None, None).unwrap()
+        };
+        let root = add(0, r"C:\Work", 16);
+        let project = add(root, "Équipe", 16);
+        let sub = add(project, "sub", 16);
+        let direct = add(project, "in.txt", 0);
+        let nested = add(sub, "nested.txt", 0);
+        let sibling = add(root, "Équipe-old", 16);
+        add(sibling, "outside.txt", 0);
+        let independent = add(0, r"C:\Other\Indexed", 16);
+        let other = add(independent, "other.txt", 0);
+
+        let results = |folder: &str, query: &str, sort: &str| {
+            let opt = Options {
+                folder: Some(Path::new(folder).to_owned()),
+                sort: sort.into(),
+                ..Default::default()
+            };
+            let plan = plan(&db, query, &opt, None).unwrap();
+            let mut matches = Vec::new();
+            stream(&db, &plan, Default::default(), |id| {
+                matches.push(id);
+                Ok(())
+            })
+            .unwrap();
+            matches
+        };
+
+        assert_eq!(
+            results(r"\\?\C:\work\équipe\", "ext:txt", "path"),
+            [direct, nested]
+        );
+        assert_eq!(
+            results(r"C:\Work\Équipe", "", "id"),
+            [sub, direct, nested]
+        );
+        assert!(results(r"C:\Work\Unindexed", "ext:txt", "id").is_empty());
+        assert_eq!(results(r"C:\Other", "", "id"), [independent, other]);
+        assert_eq!(results(r"C:\Other\Indexed", "", "id"), [other]);
     }
 }

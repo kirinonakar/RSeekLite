@@ -27,6 +27,196 @@ fn raw_names_and_parent_updates() {
     );
 }
 #[test]
+fn file_filters_match_extensions_with_or_without_a_filename_query() {
+    use search::FileFilter;
+
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    index::schema(&db).unwrap();
+    let root = index::put(&db, 0, r"C:\Root".as_ref(), 16, None, None, None).unwrap();
+    let text = index::put(&db, root, "notes.TXT".as_ref(), 0, None, None, None).unwrap();
+    let log = index::put(&db, root, "archive.log".as_ref(), 0, None, None, None).unwrap();
+    let office = index::put(&db, root, "report.HWPX".as_ref(), 0, None, None, None).unwrap();
+    let pdf = index::put(&db, root, "manual.pdf".as_ref(), 0, None, None, None).unwrap();
+    let folder = index::put(&db, root, "folder.txt".as_ref(), 16, None, None, None).unwrap();
+
+    for (files, query, expected) in [
+        (vec![FileFilter::Text], "", vec![log, text]),
+        (vec![FileFilter::Office], "", vec![office]),
+        (vec![FileFilter::Pdf], "", vec![pdf]),
+        (vec![FileFilter::Text], "report OR notes", vec![text]),
+        (vec![FileFilter::Text], "ext:pdf", vec![]),
+        (
+            vec![FileFilter::Text, FileFilter::Pdf, FileFilter::Folders],
+            "",
+            vec![log, root, folder, pdf, text],
+        ),
+        (
+            vec![FileFilter::Office, FileFilter::Pdf],
+            "manual OR report OR notes",
+            vec![pdf, office],
+        ),
+        (
+            vec![FileFilter::Custom("*.TXT; .PDF".into())],
+            "",
+            vec![pdf, text],
+        ),
+        (vec![FileFilter::Files], "ext:txt", vec![text]),
+        (vec![FileFilter::Folders], "folder", vec![folder]),
+    ] {
+        let options = search::Options {
+            files,
+            ..Default::default()
+        };
+        let plan = search::plan(&db, query, &options, None).unwrap();
+        let mut ids = Vec::new();
+        search::stream(&db, &plan, Default::default(), |id| {
+            ids.push(id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, expected, "{query}");
+    }
+    let options = search::Options {
+        files: vec![FileFilter::Custom(";".into())],
+        ..Default::default()
+    };
+    assert!(search::plan(&db, "", &options, None).is_err());
+
+    let options = search::Options {
+        files: vec![FileFilter::Text, FileFilter::Pdf, FileFilter::Folders],
+        content: Some(search::ContentSearch::SelectedTypes("example".into())),
+        ..Default::default()
+    };
+    let plan = search::plan(&db, "", &options, None).unwrap();
+    let candidates = db
+        .prepare(&plan.sql)
+        .unwrap()
+        .query_map(rusqlite::params_from_iter(&plan.args), |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(candidates, [log, pdf, text]);
+}
+
+#[test]
+fn hidden_filter_checks_disk_when_the_index_omits_attributes() {
+    use std::{fs, os::windows::ffi::OsStrExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+
+    let root = tempfile::tempdir().unwrap();
+    let hidden_path = root.path().join("first-hidden.txt");
+    fs::write(&hidden_path, "hidden").unwrap();
+    fs::write(root.path().join("second-visible.txt"), "visible").unwrap();
+    let wide: Vec<_> = hidden_path.as_os_str().encode_wide().chain([0]).collect();
+    assert_ne!(
+        unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) },
+        0
+    );
+
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    index::schema(&db).unwrap();
+    let parent = index::put(&db, 0, root.path().as_os_str(), 16, None, None, None).unwrap();
+    let hidden = index::put(
+        &db,
+        parent,
+        "first-hidden.txt".as_ref(),
+        2,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let visible = index::put(
+        &db,
+        parent,
+        "second-visible.txt".as_ref(),
+        0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut opt = search::Options {
+        exclude_hidden: true,
+        ..Default::default()
+    };
+    let ids = |options: &search::Options, limit| {
+        let plan = search::plan(&db, "ext:txt", options, limit).unwrap();
+        let mut found = Vec::new();
+        search::stream(&db, &plan, Default::default(), |id| {
+            found.push(id);
+            Ok(())
+        })
+        .unwrap();
+        found
+    };
+    assert_eq!(ids(&opt, None), [visible]);
+
+    let c = config::Config {
+        attributes: false,
+        ..Default::default()
+    };
+    db.execute(
+        "INSERT INTO meta(key,value) VALUES('signature',?1)",
+        [index::signature(&c).unwrap()],
+    )
+    .unwrap();
+    db.execute("UPDATE files SET attr=0 WHERE id=?1", [hidden])
+        .unwrap();
+    assert_eq!(ids(&opt, Some(1)), [visible]);
+    opt.exclude_hidden = false;
+    assert_eq!(ids(&opt, None), [hidden, visible]);
+}
+
+#[test]
+fn dev_folder_filter_excludes_matching_subtrees_and_index_roots() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    index::schema(&db).unwrap();
+    let put = |parent, name: &str, attr| {
+        index::put(&db, parent, name.as_ref(), attr, None, None, None).unwrap()
+    };
+    let root = put(0, r"C:\Project", 16);
+    let separate_root = put(0, r"D:\Tools\.VENV\Lib", 16);
+    let modules = put(root, "Node_Modules", 16);
+    let nested = put(modules, "dist", 16);
+    let dist = put(root, "distilled", 16);
+    let direct = put(modules, "readme.md", 0);
+    let indirect = put(nested, "readme.md", 0);
+    let separate = put(separate_root, "readme.md", 0);
+    let visible_file = put(dist, "readme.md", 0);
+    let matching_file_name = put(root, "obj", 0);
+    index::finish(&db, false).unwrap();
+
+    let ids = |query, opt: &search::Options| {
+        let plan = search::plan(&db, query, opt, None).unwrap();
+        let mut matches = Vec::new();
+        search::stream(&db, &plan, Default::default(), |id| {
+            matches.push(id);
+            Ok(())
+        })
+        .unwrap();
+        matches
+    };
+    let mut opt = search::Options {
+        sort: "id".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids("readme", &opt),
+        [direct, indirect, separate, visible_file]
+    );
+    opt.exclude_dev = true;
+    assert_eq!(
+        ids("", &opt),
+        [root, dist, visible_file, matching_file_name]
+    );
+    opt.files = vec![search::FileFilter::Text];
+    assert_eq!(ids(r#"readme OR path:"C:\Project""#, &opt), [visible_file]);
+}
+
+#[test]
 fn usn_bounds_and_sequence_id() {
     let mut b = [0; 64];
     b[..4].copy_from_slice(&64u32.to_le_bytes());

@@ -1,22 +1,48 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
+
+pub const DEVELOPMENT_FOLDERS: &[&str] = &[
+    "venv",
+    ".venv",
+    "node_modules",
+    ".git",
+    "dist",
+    "obj",
+    "bin",
+    "build",
+    "target",
+    "__pycache__",
+    ".next",
+    ".nuxt",
+    ".gradle",
+    ".vs",
+];
+pub const TRAY_RELEASE_SECONDS: u32 = 10;
+
+pub const TEMP_PREFIX: &str = ".rseeklite-tmp-";
+pub const TEMP_RANDOM_LEN: usize = 6;
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Config {
     #[serde(skip)]
-    pub internal_exclude: Vec<PathBuf>,
+    pub app_home: PathBuf,
+    #[serde(skip)]
+    pub index_store: PathBuf,
     pub all_drives: bool,
     pub excluded_drives: Vec<PathBuf>,
     #[serde(skip)]
     pub targets: Vec<PathBuf>,
     pub roots: Vec<PathBuf>,
     pub exclude: Vec<PathBuf>,
+    pub excluded_folder_names: Vec<String>,
     pub index_dir: Option<PathBuf>,
     pub language: String,
     pub theme: String,
@@ -38,7 +64,6 @@ pub struct Config {
     pub icon_cache: usize,
     pub threads: u32,
     pub retain_seconds: u32,
-    pub release_maps: bool,
     pub checkpoint_pages: u32,
     pub history: Vec<String>,
     pub filters: Vec<String>,
@@ -56,8 +81,10 @@ impl Default for Config {
             all_drives: true,
             excluded_drives: vec![],
             targets: vec![],
-            internal_exclude: vec![],
+            app_home: PathBuf::new(),
+            index_store: PathBuf::new(),
             exclude: vec![],
+            excluded_folder_names: vec![],
             index_dir: None,
             language: "system".into(),
             theme: "system".into(),
@@ -77,8 +104,7 @@ impl Default for Config {
             cache_mib: 8,
             icon_cache: 128,
             threads: 1,
-            retain_seconds: 0,
-            release_maps: true,
+            retain_seconds: TRAY_RELEASE_SECONDS,
             checkpoint_pages: 1000,
             history: vec![],
             filters: vec![],
@@ -139,6 +165,10 @@ pub fn home() -> Result<PathBuf> {
     Ok(std::path::absolute(path)?)
 }
 impl Config {
+    pub fn retention(&self) -> u32 {
+        self.retain_seconds.clamp(TRAY_RELEASE_SECONDS, 600)
+    }
+
     pub fn load() -> Result<Self> {
         let mut config: Self = match fs::read(home()?.join("settings.json")) {
             Ok(b) => serde_json::from_slice(&b).context("Invalid settings.json")?,
@@ -149,18 +179,19 @@ impl Config {
         Ok(config)
     }
     pub fn resolve(&mut self) -> Result<()> {
-        self.internal_exclude = vec![home()?, self.store()?];
-        self.internal_exclude
-            .extend(self.excluded_drives.iter().cloned());
+        self.app_home = home()?;
+        self.index_store = self.store()?;
         self.targets = self.roots.clone();
         if self.all_drives {
             self.targets.extend(drives());
         }
+        let folder_names = &self.excluded_folder_names;
         self.targets.retain(|p| {
-            !self
-                .excluded_drives
-                .iter()
-                .any(|r| crate::index::within(p, r))
+            !folder_path_matches(p, folder_names)
+                && !self
+                    .excluded_drives
+                    .iter()
+                    .any(|r| crate::index::within(p, r))
         });
         self.targets.sort_by_key(|p| p.components().count());
         let mut unique = Vec::<PathBuf>::new();
@@ -171,6 +202,12 @@ impl Config {
         }
         self.targets = unique;
         Ok(())
+    }
+    pub fn excludes_folder_name(&self, name: &OsStr) -> bool {
+        folder_name_matches(name, &self.excluded_folder_names)
+    }
+    pub fn excludes_folder_path(&self, path: &Path) -> bool {
+        folder_path_matches(path, &self.excluded_folder_names)
     }
     pub fn save(&self) -> Result<()> {
         let home = home()?;
@@ -193,12 +230,32 @@ impl Config {
         }
     }
 }
+fn folder_name_matches(name: &OsStr, excluded_names: &[String]) -> bool {
+    excluded_names
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(OsStr::new(excluded)))
+}
+
+fn folder_path_matches(path: &Path, excluded_names: &[String]) -> bool {
+    !excluded_names.is_empty()
+        && path.components().any(|component| {
+            matches!(component, Component::Normal(name) if folder_name_matches(name, excluded_names))
+        })
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
+    let mut tmp = temp_file(path.parent().context("missing parent")?)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     Ok(())
+}
+
+pub fn temp_file(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .rand_bytes(TEMP_RANDOM_LEN)
+        .tempfile_in(dir)
 }
 
 pub fn drives() -> Vec<PathBuf> {

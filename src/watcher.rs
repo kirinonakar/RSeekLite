@@ -12,9 +12,9 @@ use std::{
     collections::HashSet,
     fs, io,
     os::windows::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
@@ -58,6 +58,12 @@ pub fn refresh(db: &Connection, c: &Config, p: &Path) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
+    if index::excluded_entry(c, p, m.file_attributes()) {
+        if let Some(id) = old {
+            index::remove(db, id)?;
+        }
+        return Ok(());
+    }
     let is_root = c.targets.iter().any(|r| r == p);
     let parent = if is_root {
         0
@@ -151,6 +157,9 @@ fn reconcile(db: &Connection, c: &Config, p: &Path) -> Result<()> {
             continue;
         };
         let name = e.file_name();
+        if index::excluded_entry(c, &child, m.file_attributes()) {
+            continue;
+        }
         let old = known.remove(&name);
         let attr = if c.attributes {
             m.file_attributes()
@@ -177,7 +186,7 @@ fn reconcile(db: &Connection, c: &Config, p: &Path) -> Result<()> {
             db.execute("INSERT OR IGNORE INTO seen VALUES(?)", [id])?;
         }
         if m.is_dir() && m.file_attributes() & 1024 == 0 {
-            db.execute("INSERT INTO pending VALUES(?)", [id])?;
+            db.execute("INSERT OR IGNORE INTO pending VALUES(?)", [id])?;
         }
     }
     if complete {
@@ -195,12 +204,52 @@ fn purge_children(db: &Connection, parent: i64) -> Result<()> {
     db.execute("WITH RECURSIVE gone(id) AS (SELECT id FROM files WHERE parent=? AND id NOT IN seen UNION SELECT f.id FROM files f JOIN gone g ON f.parent=g.id) DELETE FROM files WHERE id IN gone",[parent])?;
     Ok(())
 }
-fn offline(c: &Config, roots: &[std::path::PathBuf]) -> Result<()> {
+#[derive(Default)]
+struct Pending {
+    paths: HashSet<PathBuf>,
+    moves: Vec<(PathBuf, PathBuf)>,
+    rescan: HashSet<PathBuf>,
+}
+
+fn apply_changes(
+    db: &mut Connection,
+    c: &Config,
+    paths: HashSet<PathBuf>,
+    moves: Vec<(PathBuf, PathBuf)>,
+) -> Result<bool> {
+    let before = db.total_changes();
+    let tx = db.transaction()?;
+    for (old, new) in moves {
+        relocate(&tx, c, &old, &new)?;
+    }
+    for path in paths {
+        refresh(&tx, c, &path)?;
+    }
+    tx.commit()?;
+    Ok(db.total_changes() != before)
+}
+
+fn flush_changes(db: &mut Connection, c: &Config, pending: &Mutex<Pending>) -> Result<()> {
+    let (paths, moves) = {
+        let mut batch = pending.lock().unwrap();
+        (
+            std::mem::take(&mut batch.paths),
+            std::mem::take(&mut batch.moves),
+        )
+    };
+    if !paths.is_empty() && apply_changes(db, c, paths, moves)? {
+        index_changed();
+    }
+    Ok(())
+}
+
+fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<()> {
     let _lock = index::lock(c)?;
     let mut db = index::writer(c)?;
     db.execute_batch("CREATE TEMP TABLE pending(id INTEGER PRIMARY KEY);CREATE TEMP TABLE seen(id INTEGER PRIMARY KEY)")?;
     for root in roots {
         check_stop()?;
+        flush_changes(&mut db, c, pending)?;
         if !root.is_dir() {
             if let Some(id) = index::find(&db, c, root)? {
                 let tx = db.transaction()?;
@@ -234,18 +283,30 @@ fn offline(c: &Config, roots: &[std::path::PathBuf]) -> Result<()> {
         tx.commit()?;
         loop {
             check_stop()?;
+            // The watch queue can fill during a volume-wide scan. Apply changes
+            // between batches so new folders can be searched before the scan finishes.
+            flush_changes(&mut db, c, pending)?;
             let ids = db
-                .prepare("SELECT id FROM pending LIMIT 64")?
-                .query_map([], |r| r.get::<_, i64>(0))?
+                .prepare_cached(
+                    "SELECT p.id,coalesce((f.attr & (16 | 1024))=16,0)
+                     FROM pending p LEFT JOIN files f ON f.id=p.id LIMIT 64",
+                )?
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             if ids.is_empty() {
                 break;
             }
             let tx = db.transaction()?;
-            for id in ids {
+            let next_flush = Instant::now() + Duration::from_millis(50);
+            for (id, directory) in ids {
                 tx.execute("DELETE FROM pending WHERE id=?", [id])?;
-                let p = index::path(&tx, id)?;
-                reconcile(&tx, c, &p)?;
+                if directory {
+                    let p = index::path(&tx, id)?;
+                    reconcile(&tx, c, &p)?;
+                }
+                if Instant::now() >= next_flush && !pending.lock().unwrap().paths.is_empty() {
+                    break;
+                }
             }
             tx.commit()?;
         }
@@ -357,13 +418,7 @@ fn session(
     commands: u8,
 ) -> Result<bool> {
     let c = Config::load()?;
-    #[derive(Default)]
-    struct Pending {
-        paths: HashSet<std::path::PathBuf>,
-        moves: Vec<(std::path::PathBuf, std::path::PathBuf)>,
-        rescan: HashSet<std::path::PathBuf>,
-    }
-    let pending = Arc::new(std::sync::Mutex::new(Pending::default()));
+    let pending = Arc::new(Mutex::new(Pending::default()));
     let batch = pending.clone();
     let send = tx.clone();
     let exclusions = c.clone();
@@ -440,12 +495,12 @@ fn session(
             index::build_generation(&c, !force, |n| status(&format!("Indexing {n}")))?;
         if migrated {
             status("Ready · checking offline changes");
-            offline(&c, &c.targets)?;
+            offline(&c, &c.targets, &pending)?;
         }
         controls.building.store(false, Ordering::Release);
     } else {
         status("Ready · checking offline changes");
-        offline(&c, &c.targets)?;
+        offline(&c, &c.targets, &pending)?;
     }
     drop(_broker);
     status("Ready");
@@ -462,7 +517,7 @@ fn session(
         };
         match first {
             Ok(Msg::Rescan) => {
-                offline(&c, &c.targets)?;
+                offline(&c, &c.targets, &pending)?;
                 status("Ready");
                 index_changed();
             }
@@ -470,7 +525,7 @@ fn session(
             Err(RecvTimeoutError::Disconnected) => return Ok(false),
             Err(RecvTimeoutError::Timeout) => {
                 next = Instant::now() + Duration::from_secs(300);
-                offline(&c, &unsupported)?;
+                offline(&c, &unsupported, &pending)?;
                 status("Ready");
                 index_changed();
             }
@@ -487,40 +542,34 @@ fn session(
             moves,
             rescan,
         } = std::mem::take(&mut *pending.lock().unwrap());
+        paths.retain(|p| !rescan.iter().any(|r| index::within(p, r)));
+        if !paths.is_empty() {
+            let _lock = index::lock(&c)?;
+            let mut db = index::writer(&c)?;
+            if apply_changes(&mut db, &c, paths, moves)? {
+                status("Ready");
+                index_changed();
+            }
+        }
         if !rescan.is_empty() {
-            let roots = rescan.into_iter().collect::<Vec<_>>();
-            offline(&c, &roots)?;
-            paths.retain(|p| !roots.iter().any(|r| index::within(p, r)));
-            status("Ready");
-            index_changed();
-        }
-        if paths.is_empty() {
-            continue;
-        }
-        let _lock = index::lock(&c)?;
-        let mut db = index::writer(&c)?;
-        let txn = db.transaction()?;
-        for (old, new) in moves {
-            relocate(&txn, &c, &old, &new)?;
-        }
-        for p in paths {
-            refresh(&txn, &c, &p)?;
-        }
-        let changed = txn.total_changes() > 0;
-        txn.commit()?;
-        if changed {
+            offline(&c, &rescan.into_iter().collect::<Vec<_>>(), &pending)?;
             status("Ready");
             index_changed();
         }
     }
 }
 fn relocate(db: &Connection, c: &Config, old: &Path, new: &Path) -> Result<()> {
-    if index::excluded(c, new) {
-        return Ok(());
-    }
-    if let (Some(id), Some(dir), Some(name)) =
+    let (Some(id), Some(dir), Some(name)) =
         (index::find(db, c, old)?, new.parent(), new.file_name())
-        && let Some(parent) = index::find(db, c, dir)?
+    else {
+        return Ok(());
+    };
+    let attributes = db.query_row("SELECT attr FROM files WHERE id=?", [id], |r| r.get(0))?;
+    if index::excluded(c, new) || index::excluded_entry(c, new, attributes) {
+        // Drop the subtree so a move back out in the same batch scans it from disk.
+        return index::remove(db, id);
+    }
+    if let Some(parent) = index::find(db, c, dir)?
         && index::find(db, c, new)?.is_none()
     {
         index::relocate(db, id, parent, name)?;

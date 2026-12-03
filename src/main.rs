@@ -23,7 +23,7 @@ const HELP:&str="RSeekLite — Fast file search. Minimal memory. Powered by Rust
 RSeekLite [--tray | --ui] [--data-dir DIRECTORY]
 RSeekLite --search QUERY [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date] [--desc]
 RSeekLite --reindex [--root PATH ...] | --indexer | --status | --quit
-RSeekLite --content TEXT [--types text|office|all] [--ext txt;md] [--limit N] [--json]
+RSeekLite --content TEXT [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
 RSeekLite --install-service | --uninstall-service
 RSeekLite --indexer                  One-shot elevated NTFS indexing
 RSeekLite --service                  Service Control Manager entry point
@@ -80,6 +80,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             } else {
                 Some(ntfs::service::TemporaryBroker::start()?)
             };
+            index::temp_dir()?;
             let c = config::Config::load()?;
             watcher::status("Indexing NTFS");
             let result = index::rebuild(&c, |n| watcher::status(&format!("Indexing {n}")));
@@ -236,7 +237,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 }
             }
             if cmd == "--content" || !body.text.is_empty() {
-                opt.content = Some(body);
+                opt.content = Some(search::ContentSearch::Preset(body));
             }
             let c = config::Config::load()?;
             let db = index::reader(&c)?;

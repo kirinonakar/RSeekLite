@@ -128,7 +128,7 @@ pub fn install(remove: bool) -> Result<()> {
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .open(std::env::current_exe()?)?;
-    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+    let mut temp = crate::config::temp_file(folder)?;
     io::copy(&mut &source, &mut temp)?;
     temp.as_file().sync_all()?;
     temp.persist(&dest)?;

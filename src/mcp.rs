@@ -23,10 +23,10 @@ fn definitions() -> Value {
     );
     props["text"] =
         json!({"type":"string","description":"Literal text to find inside candidate files"});
-    props["types"] = json!({"enum":["text","office","all","custom"]});
+    props["types"] = json!({"enum":["text","office","pdf","all","custom"]});
     props["extensions"] =
         json!({"type":"string","description":"Semicolon-separated list for the custom preset"});
-    json!({"tools":[names,tool("search_content","Read matching text or Office files locally, using the current user's permissions.",props,json!(["text"])),tool("index_status","Inspect configured roots, index availability, and engine state.",json!({}),json!([]))]})
+    json!({"tools":[names,tool("search_content","Read matching text, Office, or PDF files locally, using the current user's permissions.",props,json!(["text"])),tool("index_status","Inspect configured roots, index availability, and engine state.",json!({}),json!([]))]})
 }
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -68,11 +68,11 @@ fn call(params: &Value, cancel: Arc<AtomicBool>) -> Result<Value> {
             ensure!(!a.query.trim().is_empty(), "Enter a filename query");
             None
         }
-        "search_content" => Some(Request {
+        "search_content" => Some(search::ContentSearch::Preset(Request {
             text: a.text,
             types: a.types,
             extensions: a.extensions,
-        }),
+        })),
         _ => anyhow::bail!("Unknown tool"),
     };
     let opts = search::Options {

@@ -1,8 +1,8 @@
 use crate::{
-    Column, DriveChoice, FileRow, MainWindow,
-    config::{self, Config},
+    Column, DriveChoice, FileRow, FolderChoice, MainWindow,
+    config::{self, Config, TRAY_RELEASE_SECONDS},
     index,
-    search::{self, Hit, Options},
+    search::{self, ContentSearch, FileFilter, Hit, Options},
     shell, tray,
 };
 use anyhow::{Context, Result, ensure};
@@ -15,9 +15,11 @@ use slint::{
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
+    ffi::OsStr,
     fs::{self, File},
     hash::{Hash, Hasher},
-    io::{BufWriter, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    ops::Range,
     os::windows::fs::FileExt,
     path::{Path, PathBuf},
     rc::Rc,
@@ -29,6 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 const PAGE: usize = 48;
+const SORT_COLUMNS: [&str; 4] = ["name", "path", "size", "date"];
 #[derive(Clone, Default)]
 struct Selection {
     ranges: BTreeMap<usize, usize>,
@@ -78,7 +81,53 @@ enum Req {
     Page(usize),
     Copy(Selection, bool),
     Export(PathBuf),
+    Sort(SortRequest),
+    ReplaceOrder(ResultSpool, SortOrder, u64),
     Stop,
+}
+#[derive(Clone, Copy)]
+struct SortOrder {
+    column: &'static str,
+    descending: bool,
+}
+struct SortRequest {
+    order: SortOrder,
+    visible_rows: usize,
+    cancel: Arc<AtomicBool>,
+}
+struct ResultSpool {
+    file: File,
+    temp: tempfile::NamedTempFile,
+}
+impl ResultSpool {
+    fn new(scratch: &Path) -> Result<Self> {
+        let temp = config::temp_file(scratch)?;
+        // Windows positional reads can move the file cursor. Reopen for an independent cursor.
+        let file = temp.reopen()?;
+        Ok(Self { file, temp })
+    }
+
+    fn reverse(
+        &self,
+        mut remaining: usize,
+        cancel: &AtomicBool,
+        mut emit: impl FnMut(i64) -> Result<()>,
+    ) -> Result<()> {
+        let mut input = self.temp.reopen()?;
+        let mut block = [0; 8192];
+        while remaining > 0 {
+            ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+            let items = remaining.min(block.len() / 8);
+            remaining -= items;
+            input.seek(SeekFrom::Start(remaining as u64 * 8))?;
+            let bytes = &mut block[..items * 8];
+            input.read_exact(bytes)?;
+            for id in bytes.as_chunks::<8>().0.iter().rev() {
+                emit(i64::from_le_bytes(*id))?;
+            }
+        }
+        Ok(())
+    }
 }
 struct Data {
     hit: Hit,
@@ -110,8 +159,13 @@ impl Rows {
             tx.send(r).ok();
         }
     }
+    fn stop_worker(&self) {
+        if let Some(tx) = self.send.take() {
+            tx.send(Req::Stop).ok();
+        }
+    }
     fn reset(&self) {
-        self.msg(Req::Stop);
+        self.stop_worker();
         self.count.set(0);
         self.fingerprint.set(None);
         self.pages.borrow_mut().clear();
@@ -126,6 +180,12 @@ impl Rows {
         }
     }
     fn page(&self, start: usize, items: Vec<Data>) {
+        let changed = self.cache_page(start, items);
+        for i in changed {
+            self.notify.row_changed(i)
+        }
+    }
+    fn cache_page(&self, start: usize, items: Vec<Data>) -> Range<usize> {
         self.waiting.borrow_mut().remove(&start);
         let values = items
             .into_iter()
@@ -185,9 +245,23 @@ impl Rows {
             }
             pages.insert(start, values);
         }
-        for i in start..start + n {
-            self.notify.row_changed(i)
+        start..start + n
+    }
+    fn replace_results(
+        &self,
+        count: usize,
+        fingerprint: Option<u64>,
+        pages: Vec<(usize, Vec<Data>)>,
+    ) {
+        self.count.set(count);
+        self.fingerprint.set(fingerprint);
+        self.pages.borrow_mut().clear();
+        self.waiting.borrow_mut().clear();
+        *self.sel.borrow_mut() = Default::default();
+        for (start, items) in pages.into_iter().rev() {
+            self.cache_page(start, items);
         }
+        self.notify.reset();
     }
     fn update_selection(&self) {
         let pages = self.pages.borrow();
@@ -238,15 +312,53 @@ struct State {
     ui: slint::Weak<MainWindow>,
     rows: Rc<Rows>,
     config: RefCell<Config>,
+    search_folder: RefCell<Option<PathBuf>>,
+    preload: RefCell<Option<IndexPreload>>,
     generation: Cell<u64>,
     cancel: RefCell<Arc<AtomicBool>>,
     debounce: slint::Timer,
     refresh_timer: slint::Timer,
     searching: Cell<bool>,
-    refreshing: Cell<bool>,
+    refreshing: RefCell<Option<Arc<AtomicBool>>>,
+    sorting: RefCell<Option<Arc<AtomicBool>>>,
+    pending_sort: Cell<Option<SortOrder>>,
     refresh_again: Cell<bool>,
     idle: slint::Timer,
+    release: slint::Timer,
     hidden: Cell<bool>,
+}
+
+struct IndexPreload {
+    path: PathBuf,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for IndexPreload {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+fn warm_index(s: &State) {
+    let Ok(path) = index::active(&s.config.borrow()) else {
+        s.preload.take();
+        return;
+    };
+    if s.preload
+        .borrow()
+        .as_ref()
+        .is_some_and(|warm| warm.path == path)
+    {
+        return;
+    }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    s.preload.replace(Some(IndexPreload {
+        path: path.clone(),
+        cancelled: cancelled.clone(),
+    }));
+    std::thread::spawn(move || {
+        let _ = index::prefetch(&path, &cancelled);
+    });
 }
 thread_local! {static STATE:RefCell<Option<Rc<State>>>=const{RefCell::new(None)};}
 fn state(f: impl FnOnce(&State, &MainWindow)) {
@@ -280,6 +392,10 @@ fn localized_error(w: &MainWindow, e: &anyhow::Error) -> String {
         ),
         ("Unclosed quote", "검색어의 따옴표를 닫아 주세요"),
         ("Missing operand", "검색 조건을 입력하세요"),
+        (
+            "Enter extensions separated by semicolons",
+            "확장자를 세미콜론으로 구분해 입력하세요 (예: txt;md;log)",
+        ),
         (
             "Use absolute indexing paths",
             "검색 대상과 제외 경로는 절대 경로로 입력하세요",
@@ -316,6 +432,38 @@ fn id_at(file: &File, i: usize) -> Result<i64> {
         pos += n;
     }
     Ok(i64::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+#[test]
+fn filtering_replaces_the_result_count_and_first_page() {
+    let data = |id, name: &str| Data {
+        hit: Hit {
+            id,
+            name: name.into(),
+            path: name.into(),
+            directory: false,
+            size: None,
+            modified: None,
+            native: name.into(),
+        },
+        pixels: None,
+    };
+    let rows = Rows::new();
+    rows.size(2);
+    rows.page(0, vec![data(1, "notes.txt"), data(2, "report.docx")]);
+    rows.sel.borrow_mut().choose(0, false, false);
+
+    rows.stop_worker();
+    assert_eq!(rows.row_count(), 2);
+    assert_eq!(rows.row_data(0).unwrap().name, "notes.txt");
+
+    rows.replace_results(1, None, vec![(0, vec![data(2, "report.docx")])]);
+    assert_eq!(rows.row_count(), 1);
+    let first = rows.row_data(0).unwrap();
+    assert_eq!(first.name, "report.docx");
+    assert!(!first.selected);
+    assert!(rows.row_data(1).is_none());
 }
 
 #[cfg(test)]
@@ -393,6 +541,7 @@ fn task(
 ) -> Result<bool> {
     match req {
         Req::Stop => return Ok(false),
+        Req::Sort(_) | Req::ReplaceOrder(..) => unreachable!("Handled by the result worker"),
         Req::Page(start) => page(db, file, start, n, icons, generation)?,
         Req::Copy(sel, name) => {
             let mut text = String::new();
@@ -416,7 +565,7 @@ fn task(
         }
         Req::Export(dest) => {
             let parent = dest.parent().context("No export directory")?;
-            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            let mut tmp = config::temp_file(parent)?;
             {
                 let mut w = BufWriter::new(tmp.as_file_mut());
                 w.write_all(b"\xef\xbb\xbfName\tPath\tBytes\tModified\r\n")?;
@@ -455,6 +604,237 @@ struct Refresh {
     sender: Sender<Req>,
     cached: Vec<(usize, Vec<Hit>)>,
 }
+
+enum ResultUpdate {
+    Stream,
+    Filter(Sender<Req>),
+    Refresh(Refresh),
+}
+
+fn show_filtered_results(
+    s: &State,
+    w: &MainWindow,
+    sender: Sender<Req>,
+    n: usize,
+    first: Vec<Data>,
+) {
+    s.rows.send.replace(Some(sender));
+    w.set_current(-1);
+    s.rows.replace_results(n, None, vec![(0, first)]);
+    if let Some(order) = s.pending_sort.take() {
+        request_sort(s, w, order);
+    }
+    w.invoke_scroll_results_to_top();
+}
+
+struct SortedResults {
+    spool: ResultSpool,
+    fingerprint: u64,
+    pages: Vec<(usize, Vec<Data>)>,
+}
+
+fn sort_results(
+    db: &Connection,
+    spool: &ResultSpool,
+    n: usize,
+    request: &SortRequest,
+    ids_loaded: &mut bool,
+    icons: &mut Icons,
+    reverse: bool,
+) -> Result<SortedResults> {
+    if !reverse && !*ids_loaded {
+        db.execute_batch(
+            "DROP TABLE IF EXISTS temp.result_ids; CREATE TEMP TABLE result_ids (id INTEGER NOT NULL);",
+        )?;
+        let mut insert = db.prepare("INSERT INTO result_ids (id) VALUES (?1)")?;
+        let mut input = BufReader::new(spool.temp.reopen()?);
+        for _ in 0..n {
+            ensure!(!request.cancel.load(Ordering::Relaxed), "Cancelled");
+            let mut bytes = [0; 8];
+            input.read_exact(&mut bytes)?;
+            insert.execute([i64::from_le_bytes(bytes)])?;
+        }
+        *ids_loaded = true;
+    }
+
+    ensure!(!request.cancel.load(Ordering::Relaxed), "Cancelled");
+    let scratch = spool
+        .temp
+        .path()
+        .parent()
+        .context("No result spool directory")?;
+    let sorted = ResultSpool::new(scratch)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut out = BufWriter::new(sorted.temp.as_file());
+    let emit = |id: i64| {
+        id.hash(&mut hasher);
+        out.write_all(&id.to_le_bytes())?;
+        Ok(())
+    };
+    if reverse {
+        spool.reverse(n, &request.cancel, emit)?;
+    } else {
+        let cancel = request.cancel.clone();
+        db.progress_handler(1024, Some(move || cancel.load(Ordering::Relaxed)));
+        search::order_results(db, request.order.column, request.order.descending, emit)?;
+    }
+    out.flush()?;
+    drop(out);
+    let pages = (0..n.min(request.visible_rows.max(PAGE)))
+        .step_by(PAGE)
+        .map(|start| Ok((start, load_page(db, &sorted.file, start, n, icons)?)))
+        .collect::<Result<_>>()?;
+    Ok(SortedResults {
+        spool: sorted,
+        fingerprint: hasher.finish(),
+        pages,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn sorting_replaces_loaded_pages_with_the_same_matches() {
+    use std::ffi::OsStr;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let index_path = scratch.path().join("index.db");
+    let db = Connection::open(&index_path).unwrap();
+    index::schema(&db).unwrap();
+    let roots = ["C:\\Batch A", "C:\\Batch B"]
+        .map(|name| index::upsert(&db, 0, OsStr::new(name), 16, None, None, None).unwrap());
+    db.execute_batch("BEGIN").unwrap();
+    for i in 0..1100 {
+        index::upsert(
+            &db,
+            roots[i % 2],
+            OsStr::new(&format!("hit-{i:04}.txt")),
+            0,
+            (i % 17 != 0).then_some(i as i64 / 2),
+            Some(1100 - i as i64),
+            None,
+        )
+        .unwrap();
+    }
+    index::upsert(
+        &db,
+        roots[0],
+        OsStr::new("unmatched.md"),
+        0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    db.execute_batch("COMMIT").unwrap();
+    drop(db);
+    let db = Connection::open_with_flags(&index_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    db.execute_batch("PRAGMA temp_store=FILE; BEGIN").unwrap();
+    let matches = |sort: &str, desc| {
+        let opt = Options {
+            sort: sort.into(),
+            desc,
+            ..Default::default()
+        };
+        let plan = search::plan(&db, "ext:txt", &opt, None).unwrap();
+        let mut ids = Vec::new();
+        search::stream(&db, &plan, Default::default(), |id| {
+            ids.push(id);
+            Ok(())
+        })
+        .unwrap();
+        ids
+    };
+    let initial = matches("name", false);
+    let mut spool = ResultSpool::new(scratch.path()).unwrap();
+    let mut out = BufWriter::new(spool.temp.as_file());
+    for id in &initial {
+        out.write_all(&id.to_le_bytes()).unwrap();
+    }
+    out.flush().unwrap();
+    drop(out);
+    let rows = Rows::new();
+    let n = initial.len();
+    rows.size(n);
+    let mut icons = Icons {
+        map: HashMap::from([(("txt".into(), false), None)]),
+        limit: 1,
+    };
+    rows.page(0, load_page(&db, &spool.file, 0, n, &mut icons).unwrap());
+    assert_eq!(rows.selected(0).unwrap().id, initial[0]);
+    let mut ids_loaded = false;
+    for (column, descending, reverse) in [
+        ("name", true, true),
+        ("path", false, false),
+        ("size", true, false),
+        ("size", false, true),
+        ("date", true, false),
+    ] {
+        let expected = matches(column, descending);
+        let request = SortRequest {
+            order: SortOrder { column, descending },
+            visible_rows: PAGE + 1,
+            cancel: Default::default(),
+        };
+        let sorted = sort_results(
+            &db,
+            &spool,
+            n,
+            &request,
+            &mut ids_loaded,
+            &mut icons,
+            reverse,
+        )
+        .unwrap();
+        assert!(!db.is_autocommit());
+        for (i, id) in expected.iter().enumerate() {
+            assert_eq!(id_at(&sorted.spool.file, i).unwrap(), *id);
+        }
+        rows.replace_results(n, Some(sorted.fingerprint), sorted.pages);
+        assert_eq!(rows.row_count(), n);
+        assert_eq!(rows.selected(0).unwrap().id, expected[0]);
+        assert_eq!(rows.selected(PAGE).unwrap().id, expected[PAGE]);
+        spool = sorted.spool;
+    }
+}
+
+fn finish_sort(s: &State) {
+    s.sorting.take();
+    if s.refresh_again.replace(false) {
+        schedule_refresh(s);
+    }
+}
+
+fn request_sort(s: &State, w: &MainWindow, order: SortOrder) {
+    cancel_work(&s.sorting);
+    let sender = s.rows.send.borrow();
+    let Some(tx) = sender.as_ref() else {
+        s.pending_sort.set(s.searching.get().then_some(order));
+        return;
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let req = Req::Sort(SortRequest {
+        order,
+        visible_rows: w.get_visible_result_rows().max(1) as usize,
+        cancel: cancel.clone(),
+    });
+    if tx.send(req).is_ok() {
+        s.sorting.replace(Some(cancel));
+        if cancel_work(&s.refreshing) || s.refresh_timer.running() {
+            s.refresh_again.set(true);
+        }
+        s.refresh_timer.stop();
+    }
+}
+
+fn cancel_work(slot: &RefCell<Option<Arc<AtomicBool>>>) -> bool {
+    if let Some(cancel) = slot.take() {
+        cancel.store(true, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
 fn worker(
     c: Config,
     q: String,
@@ -462,16 +842,15 @@ fn worker(
     mut generation: u64,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Req>,
-    refresh: Option<Refresh>,
+    update: ResultUpdate,
 ) -> Result<()> {
     let _cleanup = index::ReaderCleanup(&c);
     let db = index::reader(&c)?;
     db.execute_batch("BEGIN")?;
     let plan = search::plan(&db, &q, &opt, None)?;
-    let temp = tempfile::NamedTempFile::new_in(config::home()?.join("scratch"))?;
-    let file = temp.reopen()?;
-    // Windows positional reads can move the handle's file pointer. Reopen gives a separate cursor.
-    let mut out = BufWriter::new(temp.as_file());
+    let scratch = config::home()?.join("scratch");
+    let mut spool = ResultSpool::new(&scratch)?;
+    let mut out = BufWriter::new(spool.temp.as_file());
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let mut n = 0;
     let mut last = Instant::now();
@@ -480,22 +859,35 @@ fn worker(
         limit: c.icon_cache.clamp(1, 2048),
     };
     let mut later = vec![];
+    let (refresh, mut replacement) = match update {
+        ResultUpdate::Stream => (None, None),
+        ResultUpdate::Filter(sender) => (None, Some(sender)),
+        ResultUpdate::Refresh(refresh) => (Some(refresh), None),
+    };
     let (_, _, elapsed, skipped) = search::stream(&db, &plan, cancel.clone(), |id| {
         id.hash(&mut hasher);
         out.write_all(&id.to_le_bytes())?;
         n += 1;
-        if refresh.is_none() && (n == 1 || n == PAGE || last.elapsed() >= Duration::from_millis(65))
+        if refresh.is_none()
+            && (n == PAGE
+                || last.elapsed() >= Duration::from_millis(65)
+                || (replacement.is_none() && n == 1))
         {
             out.flush()?;
             let count = n;
-            post(generation, move |s, _| s.rows.size(count));
-            if n == 1 || n == PAGE {
-                page(&db, &file, 0, n, &mut icons, generation)?;
+            if let Some(sender) = replacement.take() {
+                let first = load_page(&db, &spool.file, 0, n, &mut icons)?;
+                post(generation, move |s, w| show_filtered_results(s, w, sender, count, first));
+            } else {
+                post(generation, move |s, _| s.rows.size(count));
+                if n == 1 || n == PAGE {
+                    page(&db, &spool.file, 0, n, &mut icons, generation)?;
+                }
             }
             for req in rx.try_iter().take(32) {
                 match req {
                     Req::Page(_) => {
-                        task(&db, &file, n, req, &mut icons, generation, &cancel)?;
+                        task(&db, &spool.file, n, req, &mut icons, generation, &cancel)?;
                     }
                     Req::Stop => anyhow::bail!("Cancelled"),
                     _ => later.push(req),
@@ -506,25 +898,29 @@ fn worker(
         Ok(())
     })?;
     out.flush()?;
+    drop(out);
     let fingerprint = hasher.finish();
     if let Some(refresh) = refresh {
         let mut updated_pages = Vec::new();
         for (start, previous) in refresh.cached {
             let unchanged = previous.iter().enumerate().all(|(offset, old)| {
-                id_at(&file, start + offset)
+                id_at(&spool.file, start + offset)
                     .ok()
                     .and_then(|id| search::hit(&db, id).ok())
                     .as_ref()
                     == Some(old)
             });
             if !unchanged {
-                updated_pages.push((start, load_page(&db, &file, start, n, &mut icons)?));
+                updated_pages.push((start, load_page(&db, &spool.file, start, n, &mut icons)?));
             }
         }
         let (chosen, reply) = mpsc::sync_channel(1);
         let candidate = cancel.clone();
         post(generation, move |s, w| {
-            s.refreshing.set(false);
+            if candidate.load(Ordering::Relaxed) {
+                return;
+            }
+            s.refreshing.take();
             let same = s.rows.count.get() == n && s.rows.fingerprint.get() == Some(fingerprint);
             if !same {
                 s.rows.reset();
@@ -553,8 +949,17 @@ fn worker(
             .recv_timeout(Duration::from_secs(2))
             .context("Search updated")?;
     }
+    let replacement = if let Some(sender) = replacement {
+        Some((sender, load_page(&db, &spool.file, 0, n, &mut icons)?))
+    } else {
+        None
+    };
     post(generation, move |s, w| {
-        s.rows.size(n);
+        if let Some((sender, first)) = replacement {
+            show_filtered_results(s, w, sender, n, first);
+        } else {
+            s.rows.size(n);
+        }
         s.rows.fingerprint.set(Some(fingerprint));
         s.searching.set(false);
         if s.refresh_again.replace(false) {
@@ -584,34 +989,113 @@ fn worker(
         );
     });
 
+    let mut ids_loaded = false;
+    let mut order = (opt.sort.as_str(), opt.desc);
     for req in later.into_iter().chain(rx) {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        match task(&db, &file, n, req, &mut icons, generation, &cancel) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(e) => post(generation, move |_, w| w.set_status(e.to_string().into())),
+        match req {
+            Req::Sort(request) => {
+                if request.cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let requested = (request.order.column, request.order.descending);
+                if order == requested || n <= 1 {
+                    post(generation, move |s, _| {
+                        if !request.cancel.load(Ordering::Relaxed) {
+                            finish_sort(s);
+                        }
+                    });
+                    continue;
+                }
+                let sorted = sort_results(
+                    &db,
+                    &spool,
+                    n,
+                    &request,
+                    &mut ids_loaded,
+                    &mut icons,
+                    order.0 == requested.0,
+                );
+                let stop_worker = cancel.clone();
+                db.progress_handler(1024, Some(move || stop_worker.load(Ordering::Relaxed)));
+                post(generation, move |s, w| {
+                    if request.cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match sorted {
+                        Ok(sorted) => {
+                            let next = generation + 1;
+                            // Requests already queued refer to the old order.
+                            s.rows
+                                .msg(Req::ReplaceOrder(sorted.spool, request.order, next));
+                            s.generation.set(next);
+                            w.set_current(-1);
+                            s.rows
+                                .replace_results(n, Some(sorted.fingerprint), sorted.pages);
+                            w.invoke_scroll_results_to_top();
+                        }
+                        Err(e) => w.set_status(localized_error(w, &e).into()),
+                    }
+                    finish_sort(s);
+                });
+            }
+            Req::ReplaceOrder(sorted, sorted_by, next) => {
+                spool = sorted;
+                order = (sorted_by.column, sorted_by.descending);
+                generation = next;
+            }
+            _ => match task(&db, &spool.file, n, req, &mut icons, generation, &cancel) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => post(generation, move |_, w| w.set_status(e.to_string().into())),
+            },
         }
     }
     Ok(())
 }
+#[derive(Clone, Copy)]
+enum SearchMode {
+    Query,
+    Filter { typing: bool },
+    Refresh,
+}
+
 fn search(s: &State, w: &MainWindow) {
+    start_search(s, w, SearchMode::Query);
+}
+
+fn start_search(s: &State, w: &MainWindow, mode: SearchMode) {
     if s.hidden.get() {
         return;
     }
     s.cancel.borrow().store(true, Ordering::Relaxed);
-    s.rows.reset();
-    w.set_current(-1);
+    if matches!(mode, SearchMode::Filter { .. }) {
+        s.rows.stop_worker();
+    } else {
+        s.rows.reset();
+        w.set_current(-1);
+    }
     s.generation.set(s.generation.get() + 1);
     s.searching.set(false);
-    s.refreshing.set(false);
+    cancel_work(&s.refreshing);
+    cancel_work(&s.sorting);
+    s.pending_sort.take();
     s.refresh_again.set(false);
     s.refresh_timer.stop();
-    run_search(s, w, false);
+    run_search(s, w, mode);
+}
+fn has_file_search(w: &MainWindow) -> bool {
+    !w.get_search_folder().is_empty()
+        || w.get_filter_text()
+        || w.get_filter_office()
+        || w.get_filter_pdf()
+        || w.get_filter_custom()
+        || !w.get_query().trim().is_empty()
 }
 fn schedule_refresh(s: &State) {
-    if s.refreshing.get() || s.searching.get() {
+    if s.refreshing.borrow().is_some() || s.sorting.borrow().is_some() || s.searching.get() {
         s.refresh_again.set(true);
         return;
     }
@@ -623,11 +1107,11 @@ fn schedule_refresh(s: &State) {
                 state(|s, w| {
                     if !s.hidden.get()
                         && !w.get_settings()
-                        && !w.get_query().trim().is_empty()
+                        && has_file_search(w)
                         && !w.get_body_enabled()
                     {
                         if s.rows.fingerprint.get().is_some() {
-                            run_search(s, w, true);
+                            run_search(s, w, SearchMode::Refresh);
                         } else if s.debounce.running() {
                             schedule_refresh(s);
                         } else {
@@ -639,15 +1123,19 @@ fn schedule_refresh(s: &State) {
         );
     }
 }
-fn run_search(s: &State, w: &MainWindow, refreshing: bool) {
+fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
     let generation = s.generation.get();
     let q = w.get_query().to_string();
     let c = s.config.borrow().clone();
     s.debounce.stop();
     let body = w.get_body_query().to_string();
-    if (q.trim().is_empty() && !w.get_body_enabled())
+    if (!has_file_search(w) && !w.get_body_enabled())
         || (w.get_body_enabled() && body.trim().is_empty())
     {
+        if matches!(mode, SearchMode::Filter { .. }) {
+            s.rows.reset();
+            w.set_current(-1);
+        }
         w.set_status(
             if w.get_ko() {
                 if w.get_body_enabled() {
@@ -664,14 +1152,27 @@ fn run_search(s: &State, w: &MainWindow, refreshing: bool) {
         );
         return;
     }
-    let request = w.get_body_enabled().then(|| crate::content::Request {
-        text: body,
-        types: ["text", "office", "all", "custom"][w.get_body_preset() as usize].into(),
-        extensions: w.get_body_extensions().to_string(),
-    });
+    let request = w
+        .get_body_enabled()
+        .then_some(ContentSearch::SelectedTypes(body));
+    let files = [
+        w.get_filter_files().then_some(FileFilter::Files),
+        w.get_filter_folders().then_some(FileFilter::Folders),
+        w.get_filter_text().then_some(FileFilter::Text),
+        w.get_filter_office().then_some(FileFilter::Office),
+        w.get_filter_pdf().then_some(FileFilter::Pdf),
+        w.get_filter_custom()
+            .then(|| FileFilter::Custom(w.get_filter_extensions().to_string())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let opt = Options {
         content: request,
-        kind: w.get_kind(),
+        files,
+        folder: s.search_folder.borrow().clone(),
+        exclude_dev: w.get_exclude_dev(),
+        exclude_hidden: w.get_exclude_hidden(),
         case: w.get_sensitive(),
         word: w.get_whole(),
         regex: w.get_regex_mode(),
@@ -681,8 +1182,8 @@ fn run_search(s: &State, w: &MainWindow, refreshing: bool) {
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
-    if refreshing {
-        s.refreshing.set(true);
+    if matches!(mode, SearchMode::Refresh) {
+        s.refreshing.replace(Some(cancel.clone()));
         let cached = s
             .rows
             .pages
@@ -692,9 +1193,22 @@ fn run_search(s: &State, w: &MainWindow, refreshing: bool) {
             .collect();
         let refresh = Refresh { sender: tx, cached };
         std::thread::spawn(move || {
-            if worker(c, q, opt, generation, cancel, rx, Some(refresh)).is_err() {
-                post(generation, |s, _| {
-                    s.refreshing.set(false);
+            if worker(
+                c,
+                q,
+                opt,
+                generation,
+                cancel.clone(),
+                rx,
+                ResultUpdate::Refresh(refresh),
+            )
+            .is_err()
+            {
+                post(generation, move |s, _| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    s.refreshing.take();
                     if s.refresh_again.replace(false) {
                         schedule_refresh(s);
                     }
@@ -705,8 +1219,12 @@ fn run_search(s: &State, w: &MainWindow, refreshing: bool) {
     }
     s.searching.set(true);
     *s.cancel.borrow_mut() = cancel.clone();
-    s.rows.send.replace(Some(tx));
-    let rx = RefCell::new(Some(rx));
+    let update = if matches!(mode, SearchMode::Filter { .. }) {
+        ResultUpdate::Filter(tx)
+    } else {
+        s.rows.send.replace(Some(tx));
+        ResultUpdate::Stream
+    };
     w.set_status(
         if w.get_ko() {
             "검색 중…"
@@ -715,29 +1233,37 @@ fn run_search(s: &State, w: &MainWindow, refreshing: bool) {
         }
         .into(),
     );
-    s.debounce.start(
-        slint::TimerMode::SingleShot,
-        Duration::from_millis(35),
-        move || {
-            let (c, q, opt, cancel) = (c.clone(), q.clone(), opt.clone(), cancel.clone());
-            let rx = rx.borrow_mut().take();
-            if let Some(rx) = rx {
-                std::thread::spawn(move || {
-                    if let Err(e) = worker(c, q, opt, generation, cancel.clone(), rx, None)
-                        && !cancel.load(Ordering::Relaxed)
-                    {
-                        post(generation, move |s, w| {
-                            s.searching.set(false);
-                            if s.refresh_again.replace(false) {
-                                schedule_refresh(s);
-                            }
-                            w.set_status(localized_error(w, &e).into())
-                        });
-                    }
-                });
-            }
-        },
-    );
+    let pending = RefCell::new(Some((c, q, opt, cancel, rx, update)));
+    let spawn = move || {
+        if let Some((c, q, opt, cancel, rx, update)) = pending.take() {
+            std::thread::spawn(move || {
+                if let Err(e) = worker(c, q, opt, generation, cancel.clone(), rx, update)
+                    && !cancel.load(Ordering::Relaxed)
+                {
+                    post(generation, move |s, w| {
+                        s.searching.set(false);
+                        cancel_work(&s.sorting);
+                        s.pending_sort.take();
+                        if matches!(mode, SearchMode::Filter { .. })
+                            && s.rows.send.borrow().is_none()
+                        {
+                            s.rows.reset();
+                            w.set_current(-1);
+                        }
+                        if s.refresh_again.replace(false) {
+                            schedule_refresh(s);
+                        }
+                        w.set_status(localized_error(w, &e).into())
+                    });
+                }
+            });
+        }
+    };
+    if matches!(mode, SearchMode::Filter { typing: false }) {
+        spawn();
+    } else {
+        s.debounce.start(slint::TimerMode::SingleShot, Duration::from_millis(35), spawn);
+    }
 }
 fn strings(label: &str, v: &[String]) -> ModelRc<SharedString> {
     Rc::new(VecModel::from(
@@ -748,27 +1274,29 @@ fn strings(label: &str, v: &[String]) -> ModelRc<SharedString> {
     ))
     .into()
 }
-fn columns(w: &MainWindow, c: &Config) {
-    let keys = ["name", "path", "size", "date"];
+fn column_labels(w: &MainWindow, c: &Config) -> [SharedString; 4] {
     let labels = if w.get_ko() {
         ["파일명", "경로", "크기", "수정 날짜"]
     } else {
         ["Name", "Path", "Size", "Modified"]
     };
+    std::array::from_fn(|i| {
+        let arrow = if SORT_COLUMNS[i] == c.sort {
+            if c.descending { " ▼" } else { " ▲" }
+        } else {
+            ""
+        };
+        format!("{}{arrow}", labels[i]).into()
+    })
+}
+fn columns(w: &MainWindow, c: &Config) {
     w.set_columns(
         Rc::new(VecModel::from(
-            (0..4)
-                .map(|i| Column {
-                    label: format!(
-                        "{}{}",
-                        labels[i],
-                        if keys[i] == c.sort {
-                            if c.descending { " ▼" } else { " ▲" }
-                        } else {
-                            ""
-                        }
-                    )
-                    .into(),
+            column_labels(w, c)
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| Column {
+                    label,
                     shown: c.columns[i],
                     width: c.widths[i].clamp(48, 1600) as f32,
                 })
@@ -807,6 +1335,15 @@ fn setup(w: &MainWindow, c: &Config) {
     );
     w.set_roots(join(&c.roots));
     w.set_excludes(join(&c.exclude));
+    w.set_folder_choices(ModelRc::new(VecModel::from(
+        config::DEVELOPMENT_FOLDERS
+            .iter()
+            .map(|&name| FolderChoice {
+                name: name.into(),
+                excluded: c.excludes_folder_name(name.as_ref()),
+            })
+            .collect::<Vec<_>>(),
+    )));
     w.set_store_path(
         c.index_dir
             .as_deref()
@@ -859,8 +1396,7 @@ fn setup(w: &MainWindow, c: &Config) {
     w.set_cache_mib(c.cache_mib.to_string().into());
     w.set_icon_cache(c.icon_cache.to_string().into());
     w.set_threads(c.threads.to_string().into());
-    w.set_retention(c.retain_seconds.to_string().into());
-    w.set_release_maps(c.release_maps);
+    w.set_retention(c.retention().to_string().into());
     w.set_checkpoint(c.checkpoint_pages.to_string().into());
     w.set_history(strings(
         if w.get_ko() {
@@ -891,6 +1427,12 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
     };
     c.roots = split(w.get_roots());
     c.exclude = split(w.get_excludes());
+    c.excluded_folder_names = w
+        .get_folder_choices()
+        .iter()
+        .filter(|folder| folder.excluded)
+        .map(|folder| folder.name.to_string())
+        .collect();
     c.all_drives = w.get_all_drives();
     c.excluded_drives = w
         .get_drive_choices()
@@ -908,9 +1450,8 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
     c.cache_mib = w.get_cache_mib().parse::<u32>()?.clamp(1, 256);
     c.icon_cache = w.get_icon_cache().parse::<usize>()?.clamp(1, 2048);
     c.threads = w.get_threads().parse::<u32>()?.clamp(1, 8);
-    c.retain_seconds = w.get_retention().parse::<u32>()?.min(600);
+    c.retain_seconds = w.get_retention().parse::<u32>()?.clamp(TRAY_RELEASE_SECONDS, 600);
     c.checkpoint_pages = w.get_checkpoint().parse::<u32>()?.clamp(32, 16384);
-    c.release_maps = w.get_release_maps();
     c.hotkey = w.get_hotkey().to_string();
     tray::hotkey(&c.hotkey)?;
     c.language = ["system", "ko", "en"][w.get_language() as usize].into();
@@ -953,6 +1494,7 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
         &fs::read_to_string(config::home()?.join("engine.txt")).unwrap_or_default(),
     );
     tray::signal(if reindex { "reload" } else { "preferences" })?;
+    warm_index(s);
     search(s, w);
     Ok(())
 }
@@ -993,6 +1535,14 @@ fn native(s: &State, i: usize) -> Result<Hit> {
     ensure!(h.path.try_exists()?, "File or folder no longer exists");
     Ok(h)
 }
+fn set_search_folder(s: &State, w: &MainWindow, folder: Option<PathBuf>) {
+    let label = folder
+        .as_deref()
+        .map_or_else(SharedString::default, |path| path.to_string_lossy().as_ref().into());
+    w.set_search_folder(label);
+    s.search_folder.replace(folder);
+}
+
 fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
     let i = w.get_current().max(0) as usize;
     match id {
@@ -1006,6 +1556,26 @@ fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
             shell::exec("open", h.path.parent().unwrap_or(&h.path).as_os_str(), None)?;
         }
         "location" => shell::location(&native(s, i)?.path)?,
+        "about" => w.invoke_open_about(),
+        "pick-folder" => {
+            let initial = s.search_folder.borrow().clone();
+            let title = if w.get_ko() {
+                "검색할 폴더 선택"
+            } else {
+                "Select a folder to search"
+            };
+            if let Some(folder) = shell::pick_folder(title, initial.as_deref())? {
+                set_search_folder(s, w, Some(folder));
+                search(s, w);
+            }
+            w.invoke_focus_query();
+        }
+        "clear-folder" => {
+            set_search_folder(s, w, None);
+            search(s, w);
+            w.invoke_focus_query();
+        }
+        "open-repository" => shell::exec("open", OsStr::new(env!("CARGO_PKG_REPOSITORY")), None)?,
         "copy" | "name" => {
             s.rows
                 .msg(Req::Copy(s.rows.sel.borrow().clone(), id == "name"));
@@ -1089,8 +1659,11 @@ fn watch_status() -> Result<RecommendedWatcher> {
             last_revision = Some(bytes);
             let _ = slint::invoke_from_event_loop(|| {
                 state(|s, w| {
-                    if !w.get_query().trim().is_empty() && !w.get_body_enabled() {
-                        schedule_refresh(s);
+                    if !s.hidden.get() {
+                        warm_index(s);
+                        if has_file_search(w) && !w.get_body_enabled() {
+                            schedule_refresh(s);
+                        }
                     }
                 })
             });
@@ -1166,6 +1739,8 @@ pub fn run(bench: Option<String>) -> Result<()> {
 }
 fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Result<()> {
     let w = MainWindow::new()?;
+    w.set_app_version(env!("CARGO_PKG_VERSION").into());
+    w.set_repository_url(env!("CARGO_PKG_REPOSITORY").into());
     let rows = Rc::new(Rows::new());
     w.set_rows(rows.clone().into());
     setup(&w, &c);
@@ -1173,20 +1748,39 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
         ui: w.as_weak(),
         rows,
         config: RefCell::new(c.clone()),
+        search_folder: Default::default(),
+        preload: Default::default(),
         generation: Cell::new(0),
         cancel: Default::default(),
         debounce: Default::default(),
         refresh_timer: Default::default(),
         searching: Cell::new(false),
-        refreshing: Cell::new(false),
+        refreshing: Default::default(),
+        sorting: Default::default(),
+        pending_sort: Default::default(),
         refresh_again: Cell::new(false),
         idle: Default::default(),
+        release: Default::default(),
         hidden: Cell::new(false),
     });
     STATE.with(|v| *v.borrow_mut() = Some(s.clone()));
     w.on_native_theme(|theme| state(|_, w| native_theme(w, theme)));
     w.on_search(|| state(search));
-    w.on_action(|id| state(|s, w| error(act(s, w, &id))));
+    w.on_filter_search(|typing| state(|s, w| start_search(s, w, SearchMode::Filter { typing })));
+    w.on_action(|id| {
+        if matches!(id.as_str(), "about" | "pick-folder") {
+            // Let Slint close the menu and restore focus before opening another popup.
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                state(|s, w| {
+                    if !s.hidden.get() {
+                        error(act(s, w, &id));
+                    }
+                });
+            });
+        } else {
+            state(|s, w| error(act(s, w, &id)));
+        }
+    });
     w.on_save_config(|| state(|s, w| error(save(s, w))));
     w.on_record_query(|| state(|s, w| error(remember(s, w, false))));
     w.on_select_row(|i, ctrl, shift| {
@@ -1209,14 +1803,30 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
     });
     w.on_sorting(|i| {
         state(|s, w| {
-            let col = ["name", "path", "size", "date"][i as usize];
-            {
+            let col = SORT_COLUMNS[i as usize];
+            let descending = {
                 let mut c = s.config.borrow_mut();
                 c.descending = c.sort == col && !c.descending;
                 c.sort = col.into();
-                columns(w, &c);
-            }
-            search(s, w);
+                let model = w.get_columns();
+                for (i, label) in column_labels(w, &c).into_iter().enumerate() {
+                    if let Some(mut column) = model.row_data(i)
+                        && column.label != label
+                    {
+                        column.label = label;
+                        model.set_row_data(i, column);
+                    }
+                }
+                c.descending
+            };
+            request_sort(
+                s,
+                w,
+                SortOrder {
+                    column: col,
+                    descending,
+                },
+            );
         })
     });
     w.on_resizing(|i, d| {
@@ -1330,6 +1940,7 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
     w.invoke_focus_query();
     search(&s, &w);
     w.show()?;
+    warm_index(&s);
     let weak = w.as_weak();
     slint::spawn_local(async move {
         use slint::winit_030::WinitWindowAccessor;
@@ -1348,8 +1959,7 @@ fn window(c: &Config, bench: Option<&str>, start: Instant, pass: usize) -> Resul
     if bench.is_none() {
         c.save()?;
     }
-    s.cancel.borrow().store(true, Ordering::Relaxed);
-    s.rows.msg(Req::Stop);
+    release_search(&s, &w);
     STATE.with(|v| v.borrow_mut().take());
     Ok(())
 }
@@ -1420,28 +2030,47 @@ fn native_theme(w: &MainWindow, theme: i32) {
         }
     });
 }
+fn release_search(s: &State, w: &MainWindow) {
+    s.preload.take();
+    s.generation.set(s.generation.get() + 1);
+    s.cancel.borrow().store(true, Ordering::Relaxed);
+    cancel_work(&s.refreshing);
+    cancel_work(&s.sorting);
+    s.pending_sort.take();
+    s.debounce.stop();
+    s.refresh_timer.stop();
+    s.searching.set(false);
+    s.refresh_again.set(false);
+    s.rows.reset();
+    w.set_current(-1);
+}
+
 fn hide(s: &State, w: &MainWindow) -> Result<()> {
+    if s.hidden.get() {
+        return Ok(());
+    }
     let mut c = s.config.borrow_mut();
-    if !s.hidden.replace(true) {
-        let p = w.window().position();
-        let size = w.window().size();
-        if !w.window().is_minimized() {
-            c.geometry = Some([p.x, p.y, size.width as i32, size.height as i32]);
-        }
+    let p = w.window().position();
+    let size = w.window().size();
+    if !w.window().is_minimized() {
+        c.geometry = Some([p.x, p.y, size.width as i32, size.height as i32]);
     }
-    if c.retain_seconds == 0 {
-        return Ok(slint::quit_event_loop()?);
-    }
+    let retention = c.retention();
+    drop(c);
+    w.invoke_close_about();
     w.hide()?;
-    if c.release_maps {
-        s.generation.set(s.generation.get() + 1);
-        s.cancel.borrow().store(true, Ordering::Release);
-        s.debounce.stop();
-        s.rows.reset();
+    s.hidden.set(true);
+    s.refresh_timer.stop();
+    if retention > TRAY_RELEASE_SECONDS {
+        s.release.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_secs(TRAY_RELEASE_SECONDS.into()),
+            || state(release_search),
+        );
     }
     s.idle.start(
         slint::TimerMode::SingleShot,
-        Duration::from_secs(c.retain_seconds as u64),
+        Duration::from_secs(retention.into()),
         || {
             let _ = slint::quit_event_loop();
         },
@@ -1476,10 +2105,12 @@ fn listen() -> Result<std::thread::JoinHandle<()>> {
                 state(|s, w| match i {
                     0 => {
                         s.idle.stop();
+                        s.release.stop();
                         if s.hidden.replace(false) {
                             w.set_query("".into());
                             w.set_body_query("".into());
                             let _ = w.show();
+                            warm_index(s);
                             search(s, w);
                         }
                         w.window().set_minimized(false);

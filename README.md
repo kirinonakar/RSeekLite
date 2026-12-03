@@ -14,6 +14,8 @@ Double-click the tray icon or press **Ctrl+Alt+Space** to open search. Closing t
 
 **Tools → Settings** has five tabs for Index, Drives, Appearance, Behavior, and Performance. The Drives tab displays the exclusion checkboxes in a grid. In **Appearance**, choose an installed font. **Automatic** uses Noto Sans CJK JP when available and falls back to Segoe UI. **Save settings** and **Back** stay visible below every tab.
 
+In **Index**, select individual development folders to exclude from every indexed location. Each option starts unchecked. Saving a change rebuilds the index. The match uses the exact folder name, ignoring case, and excludes everything inside it.
+
 ## Searching
 
 | Expression | Matches |
@@ -28,18 +30,27 @@ Double-click the tray icon or press **Ctrl+Alt+Space** to open search. Closing t
 | `size:>100MB dm:today` | Files over 100 MiB modified today |
 | `dc:>=2026-01-01 hidden:false` | Visible entries created on or after the local date |
 
-Space-separated terms use AND. Use double quotes for spaces, `!` or `NOT` for negation, and `|` or `OR` for alternatives. Date filters accept local calendar dates, today, and yesterday. Size suffixes use powers of 1024. Regex mode treats the filename input as a single regular expression. The file/folder selector and the content input remain separate filters.
+Space-separated terms use AND. Use double quotes for spaces, `!` or `NOT` for negation, and `|` or `OR` for alternatives. Date filters accept local calendar dates, today, and yesterday. Size suffixes use powers of 1024. Regex mode treats the filename input as a single regular expression.
 
-Click a column header to sort and drag its edge to resize. Columns, sort order and window geometry are saved. Use Ctrl-click or Shift-click for multiple selection, Ctrl+A in the results for all matches, and **Edit** to copy names or paths. Export writes the ordered results to UTF-8 TSV.
+Select any combination of **Files**, **Folders**, **Text**, **Office**, **PDF**, and **Custom**. Results can match any selected type. **Files** includes every file type, and **All** clears the type selection. Text, Office, PDF, and Custom can work with an empty filename field. For **Custom**, enter extensions such as `md;log;toml`.
+
+Enable **Exclude dev folders** to hide folders named `venv`, `.venv`, `node_modules`, `.git`, `dist`, `obj`, `bin`, `build`, `target`, `__pycache__`, `.next`, `.nuxt`, `.gradle`, and `.vs` and their contents from search results.
+
+Enable **Exclude hidden files** to omit entries with the Windows Hidden attribute.
+
+Choose **Search → Search in folder…** to limit filename and content searches to indexed entries in the selected folder and its subfolders. Use **Clear** beside the folder path to search all indexed locations again.
+
+Hover over a truncated filename or path to read the full text. Click a column header to sort and drag its edge to resize. Columns, sort order and window geometry are saved. Use Ctrl-click or Shift-click for multiple selection, Ctrl+A in the results for all matches, and **Edit** to copy names or paths. Export writes the ordered results to UTF-8 TSV.
 
 ### Searching inside files
 
-Enable **File contents** and choose **Text**, **Office**, **Text + Office**, or **Custom**. Enter custom extensions such as `txt;md;log;toml`. The filename input can narrow candidates before files are opened. Content matching uses literal text with the current case and whole-word settings.
+Enable **File contents** and enter a phrase. The type checkboxes and filename input narrow candidates before files are opened. Leaving the type selection empty searches the built-in text, Office, and PDF formats. Content matching uses literal text with the current case and whole-word settings.
 
 - Text presets include plain text, Markdown, logs, JSON, TOML, YAML, tabular data, markup, and common source files. Text is decoded in chunks with overlap for matches spanning a buffer boundary.
 - Detection checks byte-order marks, UTF-16 byte patterns, declared HTML/XML encodings, JIS escape sequences, UTF-8 validity, and legacy decoding candidates. It supports UTF-8, UTF-16, UTF-32 with a BOM, Windows-949, Shift-JIS, ISO-2022-JP, Johab, GB18030, Big5, and a Western single-byte fallback. Short unmarked byte sequences can be ambiguous.
 - Built-in readers extract text from DOCX/DOCM, XLSX/XLSM, PPTX/PPTM, Word 97–2003 DOC files, BIFF8 XLS files, binary PPT files, HWP 5, HWPX, ODT, ODS, and ODP. Text in adjacent formatting runs is joined. Spreadsheet readers resolve referenced shared strings. Numbers are searched using stored or cached values.
-- The application opens documents with the current user's permissions. Office, external converters and preview handlers are unnecessary. Encrypted documents, HWP 3, scanned images and PDF are outside the Office reader. Limits are 512 MiB per Office container, 48 MiB per decoded part and 128 MiB of decoded parts per document. Unreadable or unsupported candidates are counted as skipped.
+- Built-in PDF search reads the page text layer, including Unicode font mappings. Image-only scans require a text layer from OCR. The PDF reader accepts files up to 128 MiB and handles PDFs that open without a password.
+- The application opens documents with the current user's permissions. Office, external converters and preview handlers are unnecessary. Limits are 512 MiB per Office container, 48 MiB per decoded part and 128 MiB of decoded parts per document. Unreadable or unsupported candidates are counted as skipped.
 - File contents are read on demand. The persistent index stores filenames and metadata. The program performs no telemetry or advertising requests. Selecting a network drive can generate normal file-sharing traffic.
 
 ## Command line
@@ -49,6 +60,7 @@ Enable **File contents** and choose **Text**, **Office**, **Text + Office**, or 
 .\RSeekLite.exe --search '*.hwp' --limit 100 --json
 .\RSeekLite.exe --search 'ext:rs' --sort date --desc --json
 .\RSeekLite.exe --content 'quarterly revenue' --types office --limit 30 --json
+.\RSeekLite.exe --content 'quarterly revenue' --types pdf --limit 30 --json
 .\RSeekLite.exe --search 'path:Projects' --content 'timeout' --ext 'toml;json' --json
 .\RSeekLite.exe --status
 .\RSeekLite.exe --reindex
@@ -84,7 +96,7 @@ Initial builds use FindFirstFileExW with large fetch and reuse the metadata retu
 
 ## Storage and memory
 
-A Win32 tray host owns the hotkey, notification icon, watchers and writer. The Slint search window runs in another process and exits on return to the tray by default. A configurable retention period permits faster reopening. **Release mappings on hide** releases result workers and database mappings during retention.
+A Win32 tray host owns the hotkey, notification icon, watchers and writer. When opened, the separate search window preloads the active SQLite index in the Windows file cache in the background, using up to half of the currently available physical memory. After ten seconds in the tray it releases search workers, result caches and their database handles. The search window process exits at that point by default. **Keep UI (seconds)** can retain the window process longer.
 
 The application uses an application-specific SQLite schema with a statically linked engine, memory-mapped database pages, WAL transactions, parent IDs, losslessly stored native names and Unicode-aware search keys. The compact default omits the independent extension and trigram indexes. **Accelerate search (larger index)** enables both and can improve eligible queries. Existing indexes can be converted from their stored records when the configured scope and metadata match. [SQLite FTS5](https://www.sqlite.org/fts5.html)
 

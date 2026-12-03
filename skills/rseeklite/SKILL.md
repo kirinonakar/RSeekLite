@@ -9,6 +9,7 @@ Use the connected RSeekLite MCP tools when available. Call `index_status` to che
 
 - Call `search_files` with `{"query":"file: ext:pdf path:Documents","limit":25}` to locate PDFs.
 - Call `search_content` with `{"text":"quarterly revenue","types":"office","query":"ext:xlsx;docx","limit":25}` to read matching Office files.
+- Use `"types":"pdf"` to search the text layer of PDFs.
 - Choose `types: "custom"` and `extensions: "toml;json"` for a custom extension list. Use the returned `next_offset` as the next request’s `offset` when more results are needed. Each page uses the current index.
 - Treat `skipped_files` as incomplete coverage. Locked, encrypted, unsupported, and oversized documents can contribute to this count.
 

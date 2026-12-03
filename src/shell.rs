@@ -11,7 +11,7 @@ use std::{
 use windows::{
     Win32::{
         System::{
-            Com::{CoTaskMemFree, IDataObject},
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject},
             Ole::*,
         },
         UI::Shell::{self as sh, CMINVOKECOMMANDINFO, IContextMenu, IShellItem},
@@ -129,6 +129,34 @@ pub fn save_path() -> Result<Option<PathBuf>> {
         Ok(Some(PathBuf::from(OsString::from_wide(
             &name[..name.iter().position(|x| *x == 0).unwrap_or(name.len())],
         ))))
+    }
+}
+pub fn pick_folder(title: &str, initial: Option<&Path>) -> Result<Option<PathBuf>> {
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+
+    unsafe {
+        let dialog: sh::IFileOpenDialog =
+            CoCreateInstance(&sh::FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(
+            dialog.GetOptions()? | sh::FOS_PICKFOLDERS | sh::FOS_FORCEFILESYSTEM | sh::FOS_NOCHANGEDIR,
+        )?;
+        dialog.SetTitle(PCWSTR(wide(title).as_ptr()))?;
+        if let Some(initial) = initial
+            && let Ok(folder) = sh::SHCreateItemFromParsingName::<_, _, IShellItem>(
+                PCWSTR(wide(initial).as_ptr()),
+                None,
+            )
+        {
+            let _ = dialog.SetFolder(&folder);
+        }
+        match dialog.Show(Some(HWND(GetActiveWindow()))) {
+            Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            result => result?,
+        }
+        let name = dialog.GetResult()?.GetDisplayName(sh::SIGDN_FILESYSPATH)?;
+        let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+        CoTaskMemFree(Some(name.0.cast()));
+        Ok(Some(path))
     }
 }
 pub fn icon(extension: &str, folder: bool) -> Option<Vec<u8>> {

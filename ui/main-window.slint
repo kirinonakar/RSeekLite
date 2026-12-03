@@ -1,6 +1,7 @@
 import { LineEdit, Button, CheckBox, ComboBox, ListView, Palette, TabWidget } from "std-widgets.slint";
 export struct FileRow { name:string, path:string, size:string, date:string, icon:image, selected:bool }
 export struct DriveChoice {path:string,excluded:bool}
+export struct FolderChoice {name:string,excluded:bool}
 export struct Column { label:string, width:length, shown:bool }
 component Heading inherits Rectangle {
     in property <string> label; callback sort(); callback resize(length);
@@ -16,6 +17,26 @@ component SettingLabel inherits Text {
     overflow:elide;
 }
 
+component ElidedText inherits Text {
+    in property <bool> show-tooltip: true;
+    in property <length> visible-width: self.width;
+    overflow: elide;
+    if root.show-tooltip && root.preferred-width > root.visible-width: Tooltip {
+        Rectangle {
+            width: min(root.preferred-width + 18px, 520px);
+            background: Palette.alternate-background;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: Palette.border;
+            VerticalLayout {
+                padding-left: 9px; padding-right: 9px;
+                padding-top: 6px; padding-bottom: 6px;
+                Text { text: root.text; wrap: char-wrap; color: Palette.foreground; }
+            }
+        }
+    }
+}
+
 component SettingsPage inherits VerticalLayout {
     padding-left:16px; padding-right:16px;
     padding-top:12px; padding-bottom:12px;
@@ -29,6 +50,9 @@ export component MainWindow inherits Window {
     default-font-family:root.font-family; default-font-size:13px; background:Palette.background;
     in-out property <int> language:0;
     in property <bool> system-ko;
+    in property <string> app-version;
+    in property <string> repository-url;
+    in property <string> search-folder;
     out property <bool> ko: language==1 || (language==0 && system-ko);
     out property <color> canvas-color:Palette.background;
     out property <length> results-top:results.absolute-position.y;
@@ -54,11 +78,18 @@ export component MainWindow inherits Window {
     in-out property <string> query <=> input.text;
     in-out property <bool> body-enabled;
     in-out property <string> body-query;
-    in-out property <int> body-preset;
-    in-out property <string> body-extensions:"txt;md;log";
     in-out property <bool> all-drives; in-out property <[DriveChoice]> drive-choices;
     in-out property <bool> sensitive; in-out property <bool> whole; in-out property <bool> regex-mode; in-out property <bool> full-path;
-    in-out property <int> kind:0;
+    in-out property <bool> filter-files;
+    in-out property <bool> filter-folders;
+    in-out property <bool> filter-text;
+    in-out property <bool> filter-office;
+    in-out property <bool> filter-pdf;
+    in-out property <bool> filter-custom;
+    private property <bool> has-type-filters: filter-files || filter-folders || filter-text || filter-office || filter-pdf || filter-custom;
+    in-out property <string> filter-extensions;
+    in-out property <bool> exclude-dev;
+    in-out property <bool> exclude-hidden;
     in property <[FileRow]> rows;
     in-out property <[Column]> columns;
     in-out property <int> current:-1; in-out property <bool> plain-selection:true;
@@ -66,6 +97,7 @@ export component MainWindow inherits Window {
     in-out property <string> engine-status;
     in-out property <bool> settings;
     in-out property <string> roots; in-out property <string> excludes;
+    in-out property <[FolderChoice]> folder-choices;
     in-out property <bool> startup; in-out property <bool> hidden-start;
     in-out property <bool> close-tray; in-out property <bool> esc-tray;
     in-out property <bool> top; always-on-top:top;
@@ -74,11 +106,19 @@ export component MainWindow inherits Window {
     in-out property <int> mode; in-out property <int> renderer; in-out property <int> theme;
     in property <[string]> saved; in property <[string]> history;
     changed theme => { Palette.color-scheme = theme==2 ? ColorScheme.dark : theme==1 ? ColorScheme.light : ColorScheme.unknown; root.native-theme(theme); }
-    in-out property <string> cache-mib; in-out property <string> icon-cache; in-out property <string> threads; in-out property <string> retention; in-out property <string> checkpoint; in-out property <bool> release-maps;
-    callback search(); callback action(string); callback select-row(int,bool,bool);
+    in-out property <string> cache-mib; in-out property <string> icon-cache; in-out property <string> threads; in-out property <string> retention; in-out property <string> checkpoint;
+    callback search(); callback filter-search(bool); callback action(string); callback select-row(int,bool,bool);
+    function update_type_filters() {
+        all-types.checked = !root.has-type-filters;
+        root.filter-search(false);
+    }
     callback sorting(int); callback resizing(int,length); callback context(int); callback drag(int);
     callback save-config(); callback record-query();
     public function focus-query() { input.focus(); }
+    public function open-about() { about.show(); }
+    public function close-about() { about.close(); }
+    out property <int> visible-result-rows: Math.ceil(view.visible-height / 26px) + 1;
+    public function scroll-results-to-top() { view.content-y = 0px; }
     public function move-row(delta:int) {
         if root.rows.length > 0 {
             root.current=max(0,min(root.rows.length - 1,root.current + delta));
@@ -101,6 +141,7 @@ export component MainWindow inherits Window {
             MenuItem { title:root.ko?"파일명 복사":"Copy name"; activated=>{root.action("name");} }
         }
         Menu { title:root.ko?"검색":"Search";
+            MenuItem { title:root.ko?"폴더 내 검색…":"Search in folder…"; activated=>{root.action("pick-folder");} }
             MenuItem { title:root.ko?"현재 필터 저장":"Save current filter"; activated=>{root.action("bookmark");} }
             MenuItem { title:root.ko?"새로 고침":"Refresh"; activated=>{root.search();} }
         }
@@ -111,6 +152,9 @@ export component MainWindow inherits Window {
             MenuItem { title:root.ko?"NTFS 서비스 제거…":"Remove NTFS service…"; activated=>{root.action("uninstall-service");} }
             MenuItem { title:root.ko?"NTFS 고속 인덱싱 (관리자)…":"Index NTFS volumes (administrator)…"; activated=>{root.action("elevate");} }
         }
+        Menu { title:root.ko?"정보":"About";
+            MenuItem { title:root.ko?"RSeekLite 정보":"About RSeekLite"; activated=>{root.action("about");} }
+        }
     }
     VerticalLayout {
         pane := Rectangle { vertical-stretch:1;
@@ -120,21 +164,52 @@ export component MainWindow inherits Window {
                 edited=>{root.search();} accepted=>{root.record-query();root.action("open");}
                 key-pressed(e)=>{if e.text==Key.DownArrow{root.move-row(1);keys.focus();return accept;} if e.text==Key.Escape{root.action("escape");return accept;}return reject;}
             }
-            CheckBox { text:root.ko?"본문 검색":"File contents";checked<=>root.body-enabled;toggled=>{root.search();} }
-            ComboBox { model:root.ko?["모두","파일","폴더"]:["All","Files","Folders"]; current-index<=>root.kind;selected(v)=>{root.search();} }
+            CheckBox { text:root.ko?"본문 검색":"File contents";checked<=>root.body-enabled;toggled=>{root.filter-search(false);} }
+            CheckBox { text:root.ko?"개발 폴더 제외":"Exclude dev folders";checked<=>root.exclude-dev;toggled=>{root.filter-search(false);} }
+            CheckBox { text:root.ko?"숨김 파일 제외":"Exclude hidden files";checked<=>root.exclude-hidden;toggled=>{root.filter-search(false);} }
+        }
+        if root.search-folder != "": HorizontalLayout {
+            padding-left: 8px; padding-right: 6px; spacing: 8px;
+            Text { text: root.ko ? "검색 폴더" : "Search folder"; color: Palette.foreground; vertical-alignment: center; }
+            ElidedText { text: root.search-folder; color: Palette.foreground; vertical-alignment: center; horizontal-stretch: 1; }
+            Button { text: root.ko ? "변경…" : "Change…"; clicked => { root.action("pick-folder"); } }
+            Button { text: root.ko ? "해제" : "Clear"; clicked => { root.action("clear-folder"); } }
+        }
+        HorizontalLayout { padding-left:8px; padding-right:6px; spacing:12px; alignment:start;
+            all-types := CheckBox {
+                text:root.ko?"모두":"All"; checked:true; enabled:root.has-type-filters;
+                toggled=>{
+                    root.filter-files=false;
+                    root.filter-folders=false;
+                    root.filter-text=false;
+                    root.filter-office=false;
+                    root.filter-pdf=false;
+                    root.filter-custom=false;
+                    root.update_type_filters();
+                }
+            }
+            CheckBox { text:root.ko?"파일":"Files"; checked<=>root.filter-files; toggled=>{root.update_type_filters();} }
+            CheckBox { text:root.ko?"폴더":"Folders"; checked<=>root.filter-folders; toggled=>{root.update_type_filters();} }
+            CheckBox { text:root.ko?"텍스트":"Text"; checked<=>root.filter-text; toggled=>{root.update_type_filters();} }
+            CheckBox { text:root.ko?"오피스":"Office"; checked<=>root.filter-office; toggled=>{root.update_type_filters();} }
+            CheckBox { text:"PDF"; checked<=>root.filter-pdf; toggled=>{root.update_type_filters();} }
+            CheckBox { text:root.ko?"커스텀":"Custom"; checked<=>root.filter-custom; toggled=>{root.update_type_filters();} }
+            if root.filter-custom: LineEdit {
+                width:124px; text<=>root.filter-extensions;
+                placeholder-text:"txt;md;log";
+                edited=>{root.filter-search(true);}
+            }
         }
         if root.body-enabled: HorizontalLayout {padding-left:6px;padding-right:6px;spacing:6px;
             LineEdit {text<=>root.body-query;placeholder-text:root.ko?"파일 내용에서 찾을 텍스트":"Text to find inside files";horizontal-stretch:1;edited=>{root.search();}}
-            ComboBox {model:root.ko?["텍스트","오피스","텍스트 + 오피스","직접 지정"]:["Text","Office","Text + Office","Custom"];current-index<=>root.body-preset;selected(v)=>{root.search();}}
-            if root.body-preset==3: LineEdit{text<=>root.body-extensions;placeholder-text:"txt;md;log";edited=>{root.search();}}
         }
         if !root.settings: HorizontalLayout { padding-left:8px; padding-right:6px; spacing:12px; height:32px; alignment:start;
-            CheckBox { text:root.ko?"대소문자":"Match case";checked<=>root.sensitive;toggled=>{root.search();} }
-            CheckBox { text:root.ko?"단어":"Whole word";checked<=>root.whole;toggled=>{root.search();} }
-            CheckBox { text:root.ko?"정규식":"Regex";checked<=>root.regex-mode;toggled=>{root.search();} }
-            CheckBox { text:root.ko?"전체 경로":"Full path";checked<=>root.full-path;toggled=>{root.search();} }
+            CheckBox { text:root.ko?"대소문자":"Match case";checked<=>root.sensitive;toggled=>{root.filter-search(false);} }
+            CheckBox { text:root.ko?"단어":"Whole word";checked<=>root.whole;toggled=>{root.filter-search(false);} }
+            CheckBox { text:root.ko?"정규식":"Regex";checked<=>root.regex-mode;toggled=>{root.filter-search(false);} }
+            CheckBox { text:root.ko?"전체 경로":"Full path";checked<=>root.full-path;toggled=>{root.filter-search(false);} }
             ComboBox { model:root.history; current-index:0;selected(v)=>{if(self.current-index>0){root.query=v;root.search();self.current-index=0;}} }
-            ComboBox { model:root.saved;current-index:0;selected(v)=>{if(self.current-index>0){root.query=v;root.search();self.current-index=0;}} }
+            ComboBox { model:root.saved;current-index:0;selected(v)=>{if(self.current-index>0){root.query=v;root.filter-search(false);self.current-index=0;}} }
         }
         if !root.settings: Rectangle { height:28px;background:Palette.alternate-background;
             HorizontalLayout { spacing:0px; alignment:start;
@@ -145,18 +220,20 @@ export component MainWindow inherits Window {
             view := ListView { for row[i] in root.rows: Rectangle { height:26px;
                 background:(root.plain-selection?root.current==i:row.selected)?Palette.selection-background:Palette.background;
                 accessible-role:list-item; accessible-label:row.name;
-                HorizontalLayout { spacing:0px; alignment:start;
-                    for col[j] in root.columns: Rectangle { visible:col.shown; width:col.shown?col.width:0px; clip:true;
-                        if j==0: Image { x:6px;y:5px; width:16px;height:16px;source:row.icon;image-fit:contain; }
-                        Text { x:j==0?28px:8px;width:parent.width - self.x - 6px;vertical-alignment:center;overflow:elide;
-                            color:(root.plain-selection?root.current==i:row.selected)?Palette.selection-foreground:Palette.foreground;text:j==0?row.name:j==1?row.path:j==2?row.size:row.date;}
-                    }
-                }
                 touch := TouchArea {
                     pointer-event(e)=>{if e.kind==PointerEventKind.down {if e.button==PointerEventButton.left {root.current=i;root.select-row(i,e.modifiers.control,e.modifiers.shift);keys.focus();}
                         if e.button==PointerEventButton.right {root.context(i);} }}
                     moved=>{if self.pressed && abs(self.mouse-x - self.pressed-x)+abs(self.mouse-y - self.pressed-y)>8px {root.drag(i);} }
                     double-clicked=>{if root.columns[1].shown && self.mouse-x>=root.columns[0].width && self.mouse-x<root.columns[0].width+root.columns[1].width {root.action("parent");}else{root.action("open");}}
+                }
+                HorizontalLayout { spacing:0px; alignment:start;
+                    for col[j] in root.columns: Rectangle { visible:col.shown; width:col.shown?col.width:0px; clip:true;
+                        if j==0: Image { x:6px;y:5px; width:16px;height:16px;source:row.icon;image-fit:contain; }
+                        ElidedText { x:j==0?28px:8px;width:max(0px, parent.width - self.x - 6px);height:parent.height;vertical-alignment:center;
+                            visible-width: max(0px, min(self.width, view.absolute-position.x + view.visible-width - self.absolute-position.x));
+                            show-tooltip: j<=1 && col.shown;
+                            color:(root.plain-selection?root.current==i:row.selected)?Palette.selection-foreground:Palette.foreground;text:j==0?row.name:j==1?row.path:j==2?row.size:row.date;}
+                    }
                 }
             }}
             keys := FocusScope { focus-on-click:false; key-pressed(e)=>{
@@ -181,6 +258,20 @@ export component MainWindow inherits Window {
                     SettingsPage {
                         HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"추가 폴더 ( | 로 구분)":"Additional folders (use |)";}LineEdit{text<=>root.roots;horizontal-stretch:1;}}
                         HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"제외 경로":"Excluded paths";}LineEdit{text<=>root.excludes;horizontal-stretch:1;}}
+                        Text{text:root.ko?"색인에서 제외할 개발 폴더":"Development folders to exclude";color:Palette.foreground;}
+                        for row in Math.ceil(root.folder-choices.length / 7.0): HorizontalLayout {
+                            alignment:start; spacing:4px;
+                            for col in 7: Rectangle {
+                                width:col == 2 ? 122px : 65px;
+                                height:26px;
+                                property <int> folder-index:row * 7 + col;
+                                if self.folder-index < root.folder-choices.length: CheckBox {
+                                    text:root.folder-choices[parent.folder-index].name;
+                                    checked:root.folder-choices[parent.folder-index].excluded;
+                                    toggled=>{root.folder-choices[parent.folder-index].excluded=self.checked;}
+                                }
+                            }
+                        }
                         HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"색인 저장 폴더":"Index folder";}LineEdit{text<=>root.store-path;horizontal-stretch:1;}}
                         HorizontalLayout {alignment:start;spacing:12px;
                             CheckBox{text:root.ko?"크기":"Size";checked<=>root.sizes;}
@@ -265,7 +356,6 @@ export component MainWindow inherits Window {
                             SettingLabel{text:root.ko?"UI 유지 (초)":"Keep UI (seconds)";}LineEdit{width:80px;text<=>root.retention;}
                         }
                         HorizontalLayout {spacing:8px;alignment:start;SettingLabel{text:root.ko?"WAL 병합 (페이지)":"WAL checkpoint (pages)";}LineEdit{width:80px;text<=>root.checkpoint;}}
-                        CheckBox{text:root.ko?"숨기면 검색 매핑 해제":"Release mappings on hide";checked<=>root.release-maps;}
                         performance-end := Rectangle {height:0px;}
                     }
                 }
@@ -309,6 +399,41 @@ export component MainWindow inherits Window {
         status-bar := Rectangle {height:25px;background:Palette.alternate-background;
             HorizontalLayout {padding-left:8px;padding-right:8px;Text{text:root.status;vertical-alignment:center;overflow:elide;horizontal-stretch:1;}
                 Text{text:root.engine-status;vertical-alignment:center;} }
+        }
+    }
+
+    about := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 416px;
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 8px;
+            FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.Escape { about.close(); return accept; }
+                    return reject;
+                }
+                VerticalLayout {
+                    padding: 22px; spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 14px;
+                        Image { width: 48px; height: 48px; source: root.icon; image-fit: contain; }
+                        VerticalLayout {
+                            alignment: center; spacing: 3px;
+                            Text { text: root.title; color: Palette.foreground; font-size: 22px; font-weight: 600; }
+                            Text { text: (root.ko ? "버전 " : "Version ") + root.app-version; color: Palette.foreground; }
+                        }
+                    }
+                    Button { text: root.repository-url; clicked => { root.action("open-repository"); } }
+                    HorizontalLayout {
+                        alignment: end;
+                        Button { min-width: 80px; text: root.ko ? "닫기" : "Close"; init => { self.focus(); } clicked => { about.close(); } }
+                    }
+                }
+            }
         }
     }
 }
