@@ -319,6 +319,8 @@ struct State {
     generation: Cell<u64>,
     cancel: RefCell<Arc<AtomicBool>>,
     debounce: slint::Timer,
+    history_timer: slint::Timer,
+    pending_history: RefCell<Option<SharedString>>,
     refresh_timer: slint::Timer,
     searching: Cell<bool>,
     refreshing: RefCell<Option<Arc<AtomicBool>>>,
@@ -1508,22 +1510,8 @@ fn setup(w: &MainWindow, c: &Config) {
     w.set_threads(c.threads.to_string().into());
     w.set_retention(c.retention().to_string().into());
     w.set_checkpoint(c.checkpoint_pages.to_string().into());
-    w.set_history(strings(
-        if w.get_ko() {
-            "검색 기록"
-        } else {
-            "History"
-        },
-        &c.history,
-    ));
-    w.set_saved(strings(
-        if w.get_ko() {
-            "저장한 필터"
-        } else {
-            "Saved filters"
-        },
-        &c.filters,
-    ));
+    set_query_list(w, QueryList::History, &c.history);
+    set_query_list(w, QueryList::Saved, &c.filters);
     columns(w, c);
 }
 fn save(s: &State, w: &MainWindow) -> Result<()> {
@@ -1612,37 +1600,120 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
     search(s, w);
     Ok(())
 }
-fn remember(s: &State, w: &MainWindow, bookmark: bool) -> Result<()> {
-    let q = w.get_query().to_string();
-    if q.trim().is_empty() {
+#[derive(Clone, Copy)]
+enum QueryList {
+    History,
+    Saved,
+}
+
+impl QueryList {
+    fn entries(self, config: &mut Config) -> &mut Vec<String> {
+        match self {
+            Self::History => &mut config.history,
+            Self::Saved => &mut config.filters,
+        }
+    }
+
+    fn choice(self, w: &MainWindow) -> Option<usize> {
+        let index = match self {
+            Self::History => w.get_history_choice(),
+            Self::Saved => w.get_saved_choice(),
+        };
+        usize::try_from(index).ok()?.checked_sub(1)
+    }
+}
+
+fn set_query_list(w: &MainWindow, list: QueryList, entries: &[String]) {
+    let previous = match list {
+        QueryList::History => w.get_history(),
+        QueryList::Saved => w.get_saved(),
+    };
+    let choice = list
+        .choice(w)
+        .and_then(|i| previous.row_data(i + 1))
+        .and_then(|value| entries.iter().position(|entry| entry == value.as_str()))
+        .map_or(0, |i| i as i32 + 1);
+    match list {
+        QueryList::History => {
+            w.set_history(strings(
+                if w.get_ko() { "검색 기록" } else { "History" },
+                entries,
+            ));
+            w.set_history_choice(choice);
+        }
+        QueryList::Saved => {
+            w.set_saved(strings(
+                if w.get_ko() { "저장한 필터" } else { "Saved filters" },
+                entries,
+            ));
+            w.set_saved_choice(choice);
+        }
+    }
+}
+
+fn save_query_list(s: &State, w: &MainWindow, list: QueryList, mut config: Config) -> Result<()> {
+    config.save()?;
+    set_query_list(w, list, list.entries(&mut config));
+    s.config.replace(config);
+    Ok(())
+}
+
+fn remember(s: &State, w: &MainWindow, list: QueryList, query: &str) -> Result<()> {
+    if query.trim().is_empty() {
         return Ok(());
     }
-    let mut c = s.config.borrow_mut();
-    let list = if bookmark {
-        &mut c.filters
-    } else {
-        &mut c.history
+    let mut config = s.config.borrow().clone();
+    let entries = list.entries(&mut config);
+    if entries.first().is_some_and(|entry| entry == query) {
+        return Ok(());
+    }
+    entries.retain(|entry| entry != query);
+    entries.insert(0, query.to_owned());
+    entries.truncate(64);
+    save_query_list(s, w, list, config)
+}
+
+fn delete_query(s: &State, w: &MainWindow, list: QueryList) -> Result<()> {
+    let Some(index) = list.choice(w) else {
+        return Ok(());
     };
-    list.retain(|v| v != &q);
-    list.insert(0, q);
-    list.truncate(64);
-    w.set_history(strings(
-        if w.get_ko() {
-            "검색 기록"
-        } else {
-            "History"
-        },
-        &c.history,
-    ));
-    w.set_saved(strings(
-        if w.get_ko() {
-            "저장한 필터"
-        } else {
-            "Saved filters"
-        },
-        &c.filters,
-    ));
-    c.save()
+    let mut config = s.config.borrow().clone();
+    let entries = list.entries(&mut config);
+    if index >= entries.len() {
+        return Ok(());
+    }
+    let deleted = entries.remove(index);
+    save_query_list(s, w, list, config)?;
+    if matches!(list, QueryList::History)
+        && s.pending_history.borrow().as_deref() == Some(deleted.as_str())
+    {
+        s.history_timer.stop();
+        s.pending_history.take();
+    }
+    Ok(())
+}
+
+fn queue_history(s: &State, w: &MainWindow) {
+    let query = w.get_query();
+    if !query.trim().is_empty() {
+        s.pending_history.replace(Some(query));
+        s.history_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(700),
+            || state(|s, w| error(flush_history(s, w))),
+        );
+    }
+}
+
+fn flush_history(s: &State, w: &MainWindow) -> Result<()> {
+    s.history_timer.stop();
+    if let Some(query) = s.pending_history.take()
+        && let Err(e) = remember(s, w, QueryList::History, &query)
+    {
+        s.pending_history.replace(Some(query));
+        return Err(e);
+    }
+    Ok(())
 }
 fn native(s: &State, i: usize) -> Result<Hit> {
     let h = s.rows.selected(i).context("Select a loaded result")?;
@@ -1662,7 +1733,8 @@ fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
     match id {
         "open" => {
             let h = native(s, i)?;
-            remember(s, w, false)?;
+            error(flush_history(s, w));
+            error(remember(s, w, QueryList::History, &w.get_query()));
             shell::exec("open", &h.native, None)?;
         }
         "parent" => {
@@ -1717,7 +1789,9 @@ fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
             setup(w, &s.config.borrow());
             w.set_settings(false);
         }
-        "bookmark" => remember(s, w, true)?,
+        "bookmark" => remember(s, w, QueryList::Saved, &w.get_query())?,
+        "delete-history" => delete_query(s, w, QueryList::History)?,
+        "delete-filter" => delete_query(s, w, QueryList::Saved)?,
         "rebuild" => {
             tray::signal("rebuild")?;
         }
@@ -1878,6 +1952,8 @@ fn window(
         generation: Cell::new(0),
         cancel: Default::default(),
         debounce: Default::default(),
+        history_timer: Default::default(),
+        pending_history: Default::default(),
         refresh_timer: Default::default(),
         searching: Cell::new(false),
         refreshing: Default::default(),
@@ -1891,6 +1967,12 @@ fn window(
     STATE.with(|v| *v.borrow_mut() = Some(s.clone()));
     w.on_native_theme(|theme| state(|_, w| native_theme(w, theme)));
     w.on_search(|| state(search));
+    w.on_query_edited(|| {
+        state(|s, w| {
+            search(s, w);
+            queue_history(s, w);
+        })
+    });
     w.on_filter_search(|typing| state(|s, w| start_search(s, w, SearchMode::Filter { typing })));
     w.on_action(|id| {
         if matches!(id.as_str(), "about" | "pick-folder") {
@@ -1907,7 +1989,12 @@ fn window(
         }
     });
     w.on_save_config(|| state(|s, w| error(save(s, w))));
-    w.on_record_query(|| state(|s, w| error(remember(s, w, false))));
+    w.on_record_query(|| {
+        state(|s, w| {
+            error(flush_history(s, w));
+            error(remember(s, w, QueryList::History, &w.get_query()));
+        })
+    });
     w.on_select_row(|i, ctrl, shift| {
         state(|s, w| {
             w.set_plain_selection(!ctrl && !shift);
@@ -2075,6 +2162,7 @@ fn window(
         }
     })?;
     slint::run_event_loop_until_quit()?;
+    let history_result = flush_history(&s, &w);
     let pos = w.window().position();
     let size = w.window().size();
     let mut c = s.config.borrow_mut();
@@ -2086,7 +2174,7 @@ fn window(
     }
     release_search(&s, &w);
     STATE.with(|v| v.borrow_mut().take());
-    Ok(())
+    history_result
 }
 
 fn decoration_state(w: &MainWindow) -> (bool, bool) {
@@ -2175,6 +2263,7 @@ fn hide(s: &State, w: &MainWindow) -> Result<()> {
     if s.hidden.get() {
         return Ok(());
     }
+    error(flush_history(s, w));
     let mut c = s.config.borrow_mut();
     let p = w.window().position();
     let size = w.window().size();

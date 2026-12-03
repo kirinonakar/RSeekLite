@@ -18,7 +18,7 @@ export global SearchPalette {
     out property <color> green: dark ? #84d8a5 : #23784b;
 }
 
-export enum SearchGlyph { search, folder, bookmark, layers, file, sliders, history, info, index, close }
+export enum SearchGlyph { search, folder, bookmark, layers, file, sliders, history, info, index, trash, close }
 
 export component Glyph inherits Path {
     in property <SearchGlyph> glyph;
@@ -39,6 +39,7 @@ export component Glyph inherits Path {
         : root.glyph == SearchGlyph.history ? "M 3 11 A 9 9 0 1 1 5 18 M 3 5 V 11 H 9 M 12 7 V 12 L 16 14"
         : root.glyph == SearchGlyph.info ? "M 22 12 A 10 10 0 1 1 2 12 A 10 10 0 1 1 22 12 Z M 12 10 V 17 M 12 7 V 8"
         : root.glyph == SearchGlyph.index ? "M 21 6 A 9 3.5 0 1 1 3 6 A 9 3.5 0 1 1 21 6 Z M 3 6 V 18 A 9 3.5 0 0 0 21 18 V 6 M 3 12 A 9 3.5 0 0 0 21 12"
+        : root.glyph == SearchGlyph.trash ? "M 3 6 H 21 M 9 6 V 3 H 15 V 6 M 5 6 L 6 19 Q 6 21 8 21 H 16 Q 18 21 18 19 L 19 6 M 10 10 V 17 M 14 10 V 17"
         : "M 6 6 L 18 18 M 18 6 L 6 18";
 }
 
@@ -47,11 +48,13 @@ export component SearchButton inherits Rectangle {
     in property <string> text: root.label;
     in property <SearchGlyph> glyph;
     in property <bool> warm;
+    in property <bool> enabled: true;
     callback clicked();
 
     accessible-role: button;
     accessible-label: root.label;
-    accessible-action-default => { root.clicked(); }
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
     forward-focus: keyboard;
     horizontal-stretch: 0;
 
@@ -66,11 +69,16 @@ export component SearchButton inherits Rectangle {
         padding-right: self.padding-left;
         spacing: 7px;
         alignment: center;
-        Glyph { glyph: root.glyph; cross-axis-self-alignment: center; ink: root.warm ? SearchPalette.orange : SearchPalette.blue; }
+        Glyph {
+            glyph: root.glyph;
+            cross-axis-self-alignment: center;
+            ink: !root.enabled ? SearchPalette.muted.with-alpha(0.5) : root.warm ? SearchPalette.orange : SearchPalette.blue;
+        }
         if root.text != "": Text { text: root.text; font-weight: 600; color: SearchPalette.ink; vertical-alignment: center; }
     }
-    hit := TouchArea { clicked => { root.clicked(); } }
+    hit := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
     keyboard := FocusScope {
+        enabled: root.enabled;
         focus-on-click: false;
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return { root.clicked(); return accept; }

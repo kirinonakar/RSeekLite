@@ -89,7 +89,7 @@ impl Default for Config {
             language: "system".into(),
             theme: "system".into(),
             font_family: String::new(),
-            renderer: "software".into(),
+            renderer: "femtovg".into(),
             mode: "balanced".into(),
             hotkey: "Ctrl+Alt+Space".into(),
             autostart: false,

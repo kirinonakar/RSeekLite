@@ -133,11 +133,13 @@ export component MainWindow inherits Window {
     in-out property <string> hotkey; in-out property <string> store-path;
     in-out property <int> mode; in-out property <int> renderer; in-out property <int> theme;
     in property <[string]> saved; in property <[string]> history;
+    in-out property <int> history-choice <=> history-box.current-index;
+    in-out property <int> saved-choice <=> saved-box.current-index;
     changed theme => { Palette.color-scheme = theme==2 ? ColorScheme.dark : theme==1 ? ColorScheme.light : ColorScheme.unknown; root.native-theme(theme); }
     in-out property <string> cache-mib; in-out property <string> icon-cache; in-out property <string> threads; in-out property <string> retention; in-out property <string> checkpoint;
     callback search(); callback filter-search(bool); callback action(string); callback select-row(int,bool,bool);
     callback sorting(int); callback resizing(int,length); callback context(int); callback drag(int);
-    callback save-config(); callback record-query();
+    callback save-config(); callback query-edited(); callback record-query();
     public function focus-query() { input.focus(); }
     public function open-about() { about.show(); }
     public function close-about() { about.close(); }
@@ -188,26 +190,9 @@ export component MainWindow inherits Window {
             visible: !root.settings;
             padding-left: root.compact ? 12px : 16px;
             padding-right: self.padding-left;
-            padding-top: root.short ? 3px : 0px;
+            padding-top: root.short ? 3px : 8px;
             padding-bottom: root.short ? 5px : 10px;
             spacing: root.short ? 5px : 8px;
-
-            if !root.short: HorizontalLayout {
-                height: 34px;
-                spacing: 8px;
-                alignment: start;
-                Image { width: 25px; height: 25px; cross-axis-self-alignment: center; source: root.icon; image-fit: contain; }
-                HorizontalLayout {
-                    alignment: start;
-                    Text { text: "RSeek"; font-size: 22px; font-weight: 700; color: SearchPalette.ink; vertical-alignment: center; }
-                    Text { text: "Lite"; font-size: 22px; font-weight: 700; color: SearchPalette.orange; vertical-alignment: center; }
-                }
-                Rectangle { width: 1px; height: 16px; cross-axis-self-alignment: center; background: SearchPalette.line; }
-                Text {
-                    text: root.ko ? "초고속 파일 검색" : "Fast file search";
-                    color: SearchPalette.muted; font-size: 12px; vertical-alignment: center;
-                }
-            }
 
             HorizontalLayout {
                 spacing: 8px;
@@ -216,7 +201,7 @@ export component MainWindow inherits Window {
                     ko: root.ko;
                     placeholder-text: root.ko ? "파일 검색" : "Search files";
                     horizontal-stretch: 1;
-                    edited => { root.search(); }
+                    edited => { root.query-edited(); }
                     accepted => { root.record-query(); root.action("open"); }
                     key-pressed(event) => {
                         if event.text == Key.DownArrow { root.move-row(1); keys.focus(); return accept; }
@@ -382,21 +367,37 @@ export component MainWindow inherits Window {
                 height: root.short ? 32px : 34px;
                 spacing: 8px;
                 Glyph { glyph: SearchGlyph.history; ink: SearchPalette.muted; cross-axis-self-alignment: center; }
-                ComboBox {
+                history-box := ComboBox {
                     model: root.history;
-                    current-index: 0;
                     selected(value) => {
-                        if self.current-index > 0 { root.query = value; root.search(); self.current-index = 0; }
+                        if self.current-index > 0 { root.query = value; root.search(); }
                     }
+                }
+                SearchButton {
+                    width: 30px; height: 30px;
+                    cross-axis-self-alignment: center;
+                    glyph: SearchGlyph.trash;
+                    label: root.ko ? "선택한 검색 기록 삭제" : "Delete selected search history entry";
+                    text: "";
+                    enabled: root.history-choice > 0;
+                    clicked => { root.action("delete-history"); }
                 }
                 Rectangle { width: 1px; height: 18px; cross-axis-self-alignment: center; background: SearchPalette.line; }
                 Glyph { glyph: SearchGlyph.bookmark; ink: SearchPalette.muted; cross-axis-self-alignment: center; }
-                ComboBox {
+                saved-box := ComboBox {
                     model: root.saved;
-                    current-index: 0;
                     selected(value) => {
-                        if self.current-index > 0 { root.query = value; root.filter-search(false); self.current-index = 0; }
+                        if self.current-index > 0 { root.query = value; root.filter-search(false); }
                     }
+                }
+                SearchButton {
+                    width: 30px; height: 30px;
+                    cross-axis-self-alignment: center;
+                    glyph: SearchGlyph.trash;
+                    label: root.ko ? "선택한 저장 필터 삭제" : "Delete selected saved filter";
+                    text: "";
+                    enabled: root.saved-choice > 0;
+                    clicked => { root.action("delete-filter"); }
                 }
             }
 
