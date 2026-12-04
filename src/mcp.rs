@@ -1,27 +1,24 @@
-use crate::{config::Config, content::Request, index, search};
+use crate::{config::Config, content::Request, index, search, search_cache};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io::{self, BufRead, Read, Write},
-    path::Path,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const SEARCH_INSTRUCTIONS: &str = concat!(
-    "Always use an absolute Windows path in a path: filter. ",
-    "For a workspace or folder search, include its path: filter in the query argument ",
-    "of every search_files and search_content call.\n",
-    "Use one backslash per separator in the decoded query. ",
-    r#"For example, path:"D:\Projects\My Workspace\*" includes files in that folder and its subfolders."#,
-    "\nFor structured arguments, pass the decoded query string and let the client serialize it. ",
-    "When writing raw JSON, escape each backslash and each quote in the query once. ",
-    r#"For example, pass {"query":"path:\"D:\\Projects\\My Workspace\\*\""}."#,
+    "For a workspace or folder search, pass its absolute Windows path in folder. ",
+    "The scope includes descendants and applies to every branch of the query. ",
+    r#"For example, pass {"folder":"D:\\Projects\\My Workspace","query":"ext:pdf"} in raw JSON."#,
     "\nBoth search tools accept the same filters in query. ",
     "For search_content, put the literal text to find inside files in text.\n",
     "dc: filters by creation date and dm: filters by last modification date. ",
@@ -34,7 +31,7 @@ const SEARCH_INSTRUCTIONS: &str = concat!(
     "Size comparisons support =, >, >=, <, and <=. Units are bytes by default, and KB, MB, GB, and TB use powers of 1024.\n",
     "Plain terms match filenames. Double quotes keep spaces together, and * and ? are wildcards. ",
     "Spaces or AND require all terms, OR or | matches either group, and ! or NOT excludes a term. ",
-    "For a folder-scoped OR query, repeat the path: filter in every group."
+    "Use path: in query to match path text or a wildcard pattern."
 );
 
 pub fn client_config(executable: &Path, data_dir: Option<&Path>) -> Result<String> {
@@ -83,6 +80,10 @@ fn definitions() -> Value {
             "type": "string",
             "description": format!("Filter candidate files by name, extension, path, or other metadata. {SEARCH_INSTRUCTIONS}")
         },
+        "folder": {
+            "type": "string",
+            "description": "Absolute Windows directory. Searches its descendants, across all query branches."
+        },
         "limit": {"type": "integer", "minimum": 1, "maximum": 200},
         "offset": {"type": "integer", "minimum": 0},
         "sort": {"enum": ["name", "path", "size", "date"]},
@@ -93,9 +94,9 @@ fn definitions() -> Value {
     let tool = |name: &str, description: &str, properties: Value, required: Value| json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}});
     let names = tool(
         "search_files",
-        "Search the local RSeekLite filename index.",
+        "Search the local RSeekLite filename index. Supply a query, a folder, or both.",
         props.clone(),
-        json!(["query"]),
+        json!([]),
     );
     props["text"] =
         json!({"type":"string","description":"Literal text to find inside candidate files"});
@@ -108,6 +109,7 @@ fn definitions() -> Value {
 #[serde(default, deny_unknown_fields)]
 struct Args {
     query: String,
+    folder: Option<PathBuf>,
     text: String,
     types: String,
     extensions: String,
@@ -118,7 +120,74 @@ struct Args {
     case_sensitive: bool,
     whole_word: bool,
 }
-fn call(params: &Value, cancel: Arc<AtomicBool>) -> Result<Value> {
+
+const CACHE_IDLE: Duration = Duration::from_secs(2);
+
+struct CachedIndex {
+    cache: Arc<search_cache::Cache>,
+    last_used: Instant,
+}
+
+struct SearchCache {
+    index: Arc<Mutex<Option<CachedIndex>>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl SearchCache {
+    fn new() -> Result<Self> {
+        let index = Arc::new(Mutex::new(None::<CachedIndex>));
+        let (wake, events) = mpsc::sync_channel(1);
+        let idle_index = index.clone();
+        std::thread::Builder::new().spawn(move || {
+            loop {
+                let wait = {
+                    let mut entry = idle_index.lock().unwrap_or_else(|err| err.into_inner());
+                    if entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.last_used.elapsed() >= CACHE_IDLE)
+                    {
+                        *entry = None;
+                    }
+                    entry
+                        .as_ref()
+                        .map(|entry| CACHE_IDLE.saturating_sub(entry.last_used.elapsed()))
+                };
+                if let Some(wait) = wait {
+                    if events.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                        break;
+                    }
+                } else if events.recv().is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { index, wake })
+    }
+
+    fn view(
+        &self,
+        db: &rusqlite::Connection,
+        path: PathBuf,
+        c: &Config,
+    ) -> Option<search_cache::View> {
+        let mut entry = self.index.lock().unwrap_or_else(|err| err.into_inner());
+        if entry.as_ref().is_some_and(|entry| entry.cache.path != path) {
+            *entry = None;
+        }
+        let entry = entry.get_or_insert_with(|| CachedIndex {
+            cache: search_cache::Cache::new(path),
+            last_used: Instant::now(),
+        });
+        // Validate one mapping per request burst. Each view still reflects its
+        // own pinned database revision, and the idle cache holds no connection.
+        let view = entry.cache.saved_view(db, c);
+        entry.last_used = Instant::now();
+        let _ = self.wake.try_send(());
+        view
+    }
+}
+
+fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &SearchCache) -> Result<Value> {
     let name = params["name"].as_str().context("Expected tool name")?;
     let value = params.get("arguments").cloned().unwrap_or(json!({}));
     let c = Config::load()?;
@@ -139,9 +208,22 @@ fn call(params: &Value, cancel: Arc<AtomicBool>) -> Result<Value> {
     let limit = a.limit.unwrap_or(50);
     ensure!((1..=200).contains(&limit), "limit must be 1–200");
     let end = a.offset.checked_add(limit + 1).context("Offset overflow")?;
+    let folder = a
+        .folder
+        .map(|folder| {
+            ensure!(
+                folder.is_absolute(),
+                "folder must be an absolute Windows path"
+            );
+            Ok::<_, anyhow::Error>(std::path::absolute(folder)?)
+        })
+        .transpose()?;
     let content = match name {
         "search_files" => {
-            ensure!(!a.query.trim().is_empty(), "Enter a filename query");
+            ensure!(
+                folder.is_some() || !a.query.trim().is_empty(),
+                "Enter a filename query or folder"
+            );
             None
         }
         "search_content" => Some(search::ContentSearch::Preset(Request {
@@ -157,33 +239,55 @@ fn call(params: &Value, cancel: Arc<AtomicBool>) -> Result<Value> {
         sort: a.sort,
         desc: a.descending,
         content,
+        folder,
         ..Default::default()
     };
     let start = Instant::now();
-    let db = index::reader(&c)?;
+    let path = index::active(&c)?;
+    let db = index::reader_at(&c, &path)?;
     db.execute_batch("BEGIN")?;
-    let plan = search::plan(&db, &a.query, &opts, Some(end))?;
     let mut results = Vec::new();
     let mut n = 0;
     let mut bytes = 0;
-    let (_, _, _, skipped) = search::stream(&db, &plan, cancel, |id| {
+    let mut parents = HashMap::new();
+    let mut emit = |id| {
         if n >= a.offset && results.len() < limit as usize && bytes < 512 * 1024 {
-            let h = search::hit(&db, id)?;
+            let h = search::page_hit(&db, id, &mut parents)?;
             let item = h.json();
             bytes += serde_json::to_vec(&item)?.len();
             results.push(item);
         }
         n += 1;
         Ok(())
-    })?;
+    };
+    let saved = search_cache::Names::query(&a.query, &opts)
+        .and_then(|query| Some((cache.view(&db, path, &c)?, query)));
+    let cached = match saved {
+        Some((view, query)) => {
+            view.stream(&db, &query, &opts, &cancel, 48, Some(end), &mut emit)?
+        }
+        None => false,
+    };
+    let skipped = if cached {
+        0
+    } else {
+        let plan = search::plan(&db, &a.query, &opts, Some(end))?;
+        search::stream(&db, &plan, cancel.clone(), emit)?.3
+    };
+    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
     let next = a.offset + results.len() as u64;
     Ok(
         json!({"results":results,"next_offset":if n>next{Some(next)}else{None},"skipped_files":skipped,"elapsed_ms":start.elapsed().as_secs_f64()*1000.}),
     )
 }
 fn send(v: Value) -> Result<()> {
+    send_with(v, || {})
+}
+
+fn send_with(v: Value, before_newline: impl FnOnce()) -> Result<()> {
     let mut w = io::stdout().lock();
     serde_json::to_writer(&mut w, &v)?;
+    before_newline();
     w.write_all(b"\n")?;
     w.flush()?;
     Ok(())
@@ -191,11 +295,28 @@ fn send(v: Value) -> Result<()> {
 fn error(id: &Value, code: i32, msg: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}})
 }
+type ActiveRequests = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+struct ActiveRequest {
+    active: ActiveRequests,
+    key: String,
+}
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&self.key);
+    }
+}
+
 pub fn run() -> Result<()> {
     let mut input = io::stdin().lock();
     let mut frame = Vec::new();
     let mut initialized = false;
     let active = Arc::new(Mutex::new(HashMap::<String, Arc<AtomicBool>>::new()));
+    let cache = Arc::new(SearchCache::new()?);
     let mut jobs = Vec::<std::thread::JoinHandle<()>>::new();
     loop {
         frame.clear();
@@ -264,18 +385,38 @@ pub fn run() -> Result<()> {
                 jobs.retain(|h| !h.is_finished());
                 let key = id.to_string();
                 let flag = Arc::new(AtomicBool::new(false));
-                {
+                let registered = {
                     let mut a = active.lock().unwrap();
                     if a.len() >= 4 || a.contains_key(&key) {
-                        send(error(id, -32000, "Server busy or duplicate id"))?;
-                        continue;
+                        false
+                    } else {
+                        a.insert(key.clone(), flag.clone());
+                        true
                     }
-                    a.insert(key.clone(), flag.clone());
+                };
+                if !registered {
+                    send(error(id, -32000, "Server busy or duplicate id"))?;
+                    continue;
                 }
-                let jobs_map = active.clone();
-                let id = id.clone();
+                let request = ActiveRequest {
+                    active: active.clone(),
+                    key,
+                };
+                let response_id = id.clone();
                 let p = p.clone();
-                jobs.push(std::thread::spawn(move||{let result=match call(&p,flag){Ok(v)=>json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false}),Err(e)=>json!({"content":[{"type":"text","text":format!("{e:#}")}],"isError":true})};let _=send(json!({"jsonrpc":"2.0","id":id,"result":result}));jobs_map.lock().unwrap().remove(&key);}));
+                let cache = cache.clone();
+                match std::thread::Builder::new().spawn(move || {
+                    let outcome = catch_unwind(AssertUnwindSafe(|| call(&p, flag, &cache)));
+                    let result = match outcome {
+                        Ok(Ok(v)) => json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false}),
+                        Ok(Err(e)) => json!({"content":[{"type":"text","text":format!("{e:#}")}],"isError":true}),
+                        Err(_) => json!({"content":[{"type":"text","text":"Search request failed unexpectedly"}],"isError":true}),
+                    };
+                    let _ = send_with(json!({"jsonrpc":"2.0","id":response_id,"result":result}), || drop(request));
+                }) {
+                    Ok(job) => jobs.push(job),
+                    Err(_) => send(error(id, -32603, "Could not start search worker"))?,
+                }
                 continue;
             }
             _ => {

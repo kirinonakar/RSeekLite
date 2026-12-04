@@ -9,9 +9,10 @@ use std::{
     os::windows::fs::MetadataExt,
     path::Path,
     sync::{
-        Mutex,
+        Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 pub const TEXT: &str = "txt md markdown log json jsonl toml yaml yml csv tsv xml html htm css ini cfg conf env rs py js jsx ts tsx c cpp h hpp cs java kt kts go rb php sh bat ps1 sql tex srt";
 pub const OFFICE: &str = "doc docx docm ppt pptx pptm xls xlsx xlsm hwp hwpx odt ods odp rtf";
@@ -178,9 +179,17 @@ impl Scanner {
                 return Ok(matched);
             }
             let mut matched = false;
+            let mut first_match = None;
             let mut body = Some(Vec::new());
             let result = scan(&mut |s| {
                 matched = matched || visit(s);
+                if matched
+                    && (m.len() >= 1024 * 1024
+                        || first_match.get_or_insert_with(Instant::now).elapsed()
+                            >= Duration::from_millis(15))
+                {
+                    return true;
+                }
                 if !s.is_empty()
                     && let Some(bytes) = &mut body
                 {
@@ -232,7 +241,18 @@ fn scan_document(
 ) -> Result<bool> {
     // Large containers can retain both the input and expanded data during parsing.
     static LARGE_DOCUMENT: Mutex<()> = Mutex::new(());
-    let _large_document = (size >= 32 * 1024 * 1024).then(|| LARGE_DOCUMENT.lock().unwrap());
+    let _large_document = if size >= 32 * 1024 * 1024 {
+        Some(loop {
+            cancel.check()?;
+            match LARGE_DOCUMENT.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(err)) => break err.into_inner(),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        })
+    } else {
+        None
+    };
     cancel.check()?;
     if ext == "pdf" {
         pdf::matches(file, cancel, visit)

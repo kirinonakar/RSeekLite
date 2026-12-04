@@ -1207,6 +1207,15 @@ impl Cache {
         Ok(view)
     }
 
+    pub(crate) fn saved_view(&self, db: &Connection, config: &Config) -> Option<View> {
+        let revision = index::search_revision(db).ok()??;
+        self.existing_view(db, revision).ok().flatten().or_else(|| {
+            self.open_file(db, revision, memory_budget(config))
+                .ok()
+                .flatten()
+        })
+    }
+
     pub fn begin(&self, db: &Connection) -> Result<Option<View>> {
         let revision = pin_snapshot(db)?;
         if !self.stopped.load(Relaxed)
@@ -1243,16 +1252,6 @@ pub(crate) fn preheat(config: Config) -> Option<Preheat> {
 pub(crate) fn prepare(config: &Config, path: PathBuf) -> Result<()> {
     let _cleanup = index::ReaderCleanup(config);
     Cache::new(path).load(config, |_, _, _| {})
-}
-
-pub(crate) fn saved_view(db: &Connection, path: &std::path::Path, config: &Config) -> Option<View> {
-    let revision = index::search_revision(db).ok()??;
-    let (stamp, names) = file::latest(path, revision, memory_budget(config))?;
-    let base = Base {
-        revision: stamp,
-        names: Arc::new(names),
-    };
-    View::with_changes(&base, db, revision, None).ok().flatten()
 }
 
 fn pin_snapshot(db: &Connection) -> Result<Option<i64>> {

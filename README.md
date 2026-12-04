@@ -39,7 +39,7 @@ Enable **File contents** to search document text. RSeekLite reads file contents 
 ## CLI
 
 ```powershell
-.\RSeekLite.exe --search 'ext:pdf' --limit 100 --json
+.\RSeekLite.exe --search 'ext:pdf' --folder 'D:\Projects' --limit 100 --json
 .\RSeekLite.exe --content 'quarterly revenue' --types office --json
 ```
 
@@ -47,7 +47,7 @@ Enable **File contents** to search document text. RSeekLite reads file contents 
 
 Start the local stdio server with `RSeekLite.exe --mcp` or copy the client configuration from **Tools → MCP…**.
 
-Use `search_files` for names and metadata, `search_content` for literal text inside files, and `index_status` to check indexed roots. Both search tools accept filename and metadata filters in `query`. Use `dc:` for creation dates, `dm:` for modification dates, and an absolute Windows `path:` to scope a search to a folder.
+Use `search_files` for names and metadata, `search_content` for literal text inside files, and `index_status` to check indexed roots. Both search tools accept an absolute Windows directory in `folder` to search its descendants and filename or metadata filters in `query`. Use `dc:` for creation dates and `dm:` for modification dates.
 
 [MCP configuration](REFERENCE.md#mcp-and-agent-skill) · [Agent skill](skills/rseeklite/SKILL.md)
 

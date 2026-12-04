@@ -362,7 +362,7 @@ pub fn finish(db: &Connection, tri: bool) -> Result<()> {
     }
     Ok(())
 }
-fn packed(name: &OsStr) -> std::borrow::Cow<'_, [u8]> {
+pub(crate) fn packed(name: &OsStr) -> std::borrow::Cow<'_, [u8]> {
     if let Some(s) = name.to_str() {
         return std::borrow::Cow::Borrowed(s.as_bytes());
     }
@@ -426,6 +426,7 @@ fn child(db: &Connection, parent: i64, name: &OsStr) -> Result<Option<i64>> {
         .query_row(params![parent, raw.as_ref()], |r| r.get(0))
         .optional()?)
 }
+#[cfg(test)]
 pub fn upsert(
     db: &Connection,
     parent: i64,
@@ -436,11 +437,22 @@ pub fn upsert(
     ct: Option<i64>,
 ) -> Result<i64> {
     if let Some(id) = child(db, parent, name)? {
-        db.prepare_cached("UPDATE files SET attr=?1,size=?2,mtime=?3,created_delta=?4 WHERE id=?5 AND (attr IS NOT ?1 OR size IS NOT ?2 OR mtime IS NOT ?3 OR created_delta IS NOT ?4)")?
-            .execute(params![attr,size,mt,ct.map(|v|v-mt.unwrap_or(0)),id])?;
+        update_metadata(db, id, attr, size, mt, ct)?;
         return Ok(id);
     }
     put(db, parent, name, attr, size, mt, ct)
+}
+pub(crate) fn update_metadata(
+    db: &Connection,
+    id: i64,
+    attr: u32,
+    size: Option<i64>,
+    mt: Option<i64>,
+    ct: Option<i64>,
+) -> Result<()> {
+    db.prepare_cached("UPDATE files SET attr=?1,size=?2,mtime=?3,created_delta=?4 WHERE id=?5 AND (attr IS NOT ?1 OR size IS NOT ?2 OR mtime IS NOT ?3 OR created_delta IS NOT ?4)")?
+        .execute(params![attr,size,mt,ct.map(|v|v-mt.unwrap_or(0)),id])?;
+    Ok(())
 }
 pub fn relocate(db: &Connection, id: i64, parent: i64, name: &OsStr) -> Result<()> {
     let raw = packed(name);
@@ -456,35 +468,28 @@ pub fn relocate(db: &Connection, id: i64, parent: i64, name: &OsStr) -> Result<(
 pub(crate) fn stamp(t: u64) -> i64 {
     (t / 10_000_000) as i64 - 11_644_473_600
 }
-pub fn entry(
-    db: &Connection,
-    c: &Config,
-    _p: &Path,
-    parent: i64,
-    name: &OsStr,
-    m: &fs::Metadata,
-) -> Result<i64> {
-    metadata_entry(db, c, parent, name, m, false)
-}
 pub(crate) fn metadata_entry(
     db: &Connection,
     c: &Config,
     parent: i64,
     name: &OsStr,
     m: &fs::Metadata,
-    new: bool,
 ) -> Result<i64> {
-    let attr = if c.attributes {
-        m.file_attributes()
-    } else {
-        m.file_attributes() & (16 | 1024)
-    };
-    let store = if new { put } else { upsert };
-    store(
-        db,
-        parent,
-        name,
-        attr,
+    let (attr, size, mt, ct) = file_metadata(c, m);
+    put(db, parent, name, attr, size, mt, ct)
+}
+
+pub(crate) fn file_metadata(
+    c: &Config,
+    m: &fs::Metadata,
+) -> (u32, Option<i64>, Option<i64>, Option<i64>) {
+    let attributes = m.file_attributes();
+    (
+        if c.attributes {
+            attributes
+        } else {
+            attributes & (16 | 1024)
+        },
         (c.sizes && !m.is_dir()).then_some(m.file_size().min(i64::MAX as u64) as i64),
         c.modified.then(|| stamp(m.last_write_time())),
         Some(stamp(m.creation_time())),
@@ -597,7 +602,7 @@ pub fn walk(
     } else {
         path.file_name().context("Invalid name")?
     };
-    let root = metadata_entry(db, c, parent, name, &meta, true)?;
+    let root = metadata_entry(db, c, parent, name, &meta)?;
     let mut count = 1;
     // Each open ancestor retains one search handle. Windows fetches names and metadata together.
     let mut stack = Vec::new();

@@ -31,6 +31,139 @@ fn fixture() -> (TempDir, PathBuf, PathBuf) {
 }
 
 #[test]
+fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+
+    let (_fixture, root, home) = fixture();
+    let scope = root.join("Projects");
+    fs::write(scope.join("inside.txt"), b"unique body").unwrap();
+    fs::create_dir(root.join("Projects-old")).unwrap();
+    fs::write(
+        root.join("Projects-old").join("outside.txt"),
+        b"unique body",
+    )
+    .unwrap();
+    ok(&home, &["--reindex"]);
+    let compact = ok(&home, &["--compact-index"]);
+    let db = Path::new(compact["database"].as_str().unwrap());
+    let prefix = format!("{}.search-v5-", db.file_name().unwrap().to_str().unwrap());
+    let caches = fs::read_dir(db.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        })
+        .collect::<Vec<_>>();
+    assert!(!caches.is_empty());
+
+    let query = "ext:txt OR ext:pdf";
+    let expected = ok(
+        &home,
+        &[
+            "--search",
+            query,
+            "--folder",
+            scope.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(expected.as_array().unwrap().len(), 2);
+    let body = ok(
+        &home,
+        &[
+            "--content",
+            "unique body",
+            "--folder",
+            scope.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    assert_eq!(body[0]["name"], "inside.txt");
+
+    let mut process = Command::new(env!("CARGO_BIN_EXE_RSeekLite"))
+        .args(["--mcp", "--data-dir"])
+        .arg(&home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = process.stdin.take().unwrap();
+    let mut output = BufReader::new(process.stdout.take().unwrap());
+    let mut request = |method: &str, params: Value| -> Value {
+        // Reuse the id only after reading the previous response.
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+        )
+        .unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], 1);
+        assert!(response.get("error").is_none(), "{response}");
+        response["result"].clone()
+    };
+    request("initialize", json!({"protocolVersion":"2025-11-25"}));
+    for offset in 0..2 {
+        let page = request(
+            "tools/call",
+            json!({"name":"search_files","arguments":{
+                "folder":scope,"query":query,"limit":1,"offset":offset
+            }}),
+        );
+        assert_eq!(
+            page["structuredContent"]["results"],
+            json!([expected[offset]])
+        );
+        assert_eq!(
+            page["structuredContent"]["next_offset"],
+            json!((offset == 0).then_some(1))
+        );
+    }
+    let content = request(
+        "tools/call",
+        json!({"name":"search_content","arguments":{
+            "folder":scope,"text":"unique body"
+        }}),
+    );
+    assert_eq!(content["structuredContent"]["results"], body);
+
+    thread::sleep(Duration::from_millis(2200));
+    for cache in caches {
+        fs::remove_file(cache).unwrap();
+    }
+    let fallback = request(
+        "tools/call",
+        json!({"name":"search_files","arguments":{
+            "folder":scope,"query":query
+        }}),
+    );
+    assert_eq!(fallback["structuredContent"]["results"], expected);
+    let contents = request(
+        "tools/call",
+        json!({"name":"search_files","arguments":{"folder":scope}}),
+    );
+    assert_eq!(contents["structuredContent"]["results"], expected);
+    let invalid = request(
+        "tools/call",
+        json!({"name":"search_files","arguments":{"folder":"Projects"}}),
+    );
+    assert_eq!(invalid["isError"], true);
+    drop(input);
+    assert!(process.wait().unwrap().success());
+}
+
+#[test]
 fn searches_rtf_and_probes_unknown_extensions_without_searching_binaries() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("files");

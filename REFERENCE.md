@@ -58,8 +58,8 @@ Enable **File contents** and enter a phrase. The type checkboxes and filename in
 - Detection checks byte-order marks, UTF-16 byte patterns, declared HTML/XML encodings, JIS escape sequences, UTF-8 validity, and legacy decoding candidates. It supports UTF-8, UTF-16, UTF-32 with a BOM, Windows-949, Shift-JIS, ISO-2022-JP, Johab, GB18030, Big5, and a Western single-byte fallback. Short unmarked byte sequences can be ambiguous.
 - Built-in readers extract text from DOCX/DOCM, XLSX/XLSM, PPTX/PPTM, Word 97–2003 DOC files, BIFF8 XLS files, binary PPT files, RTF, HWP 2.00/2.10/3.00/5, HWPX, ODT, ODS, and ODP. The RTF reader handles formatting groups, code pages, and Unicode escapes. Text in adjacent formatting runs is joined. Spreadsheet readers resolve referenced shared strings. Numbers are searched using stored or cached values.
 - Built-in PDF search reads the page text layer, including Unicode font mappings. Image-only scans require a text layer from OCR. The PDF reader accepts files up to 1 GiB and handles PDFs that open without a password.
-- Content searches scan candidate files on up to four workers and return results in the selected sort order. Large Office and PDF containers are parsed one at a time to limit peak memory use.
-- The application can cache extracted Office and PDF text on disk with Zstandard level 1 compression for later searches, including after a restart. Existing uncompressed entries are compressed when reused. The cache database is limited to 200 MiB and evicts the oldest stored entries as needed. Changed files are parsed again. The cache is stored as `document-text-v1.db` in the application data directory.
+- Content searches share up to four active file scans per process and return results in the selected sort order. Office and PDF containers of at least 32 MiB are parsed one at a time per process.
+- The application can cache extracted Office and PDF text on disk with Zstandard level 1 compression for later searches, including after a restart. Existing uncompressed entries are compressed when reused. The 200 MiB cache evicts least recently accessed entries, recording accesses in ten-minute intervals. New entries contain up to 8 MiB of extracted data before compression. On a cache miss, documents of at least 1 MiB stop scanning at the first match. Changed files are parsed again. The cache is stored as `document-text-v1.db` in the application data directory.
 - The application opens documents with the current user's permissions. Office, external converters and preview handlers are unnecessary. Limits are 512 MiB per Office container, 48 MiB per decoded part and 128 MiB of decoded parts per document. Unreadable or unsupported candidates are counted as skipped.
 - File contents are read on demand. The persistent index stores filenames and metadata. The program performs no telemetry or advertising requests. Selecting a network drive can generate normal file-sharing traffic.
 
@@ -69,10 +69,10 @@ Enable **File contents** and enter a phrase. The type checkboxes and filename in
 .\RSeekLite.exe --search 'report.pdf' --json
 .\RSeekLite.exe --search '*.hwp' --limit 100 --json
 .\RSeekLite.exe --search 'ext:rs' --sort date --desc --json
-.\RSeekLite.exe --search 'path:D:\Projects\* ext:pdf dm:today' --json
+.\RSeekLite.exe --search 'ext:pdf dm:today' --folder 'D:\Projects' --json
 .\RSeekLite.exe --content 'quarterly revenue' --types office --limit 30 --json
 .\RSeekLite.exe --content 'quarterly revenue' --types pdf --limit 30 --json
-.\RSeekLite.exe --search 'path:Projects' --content 'timeout' --ext 'toml;json' --json
+.\RSeekLite.exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
 .\RSeekLite.exe --status
 .\RSeekLite.exe --reindex
 .\RSeekLite.exe --compact-index
@@ -84,6 +84,8 @@ Enable **File contents** and enter a phrase. The type checkboxes and filename in
 ```
 
 CLI search reads a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types text`. Use `--types all` to include supported documents or `--ext 'toml;json'` to choose extensions. When calling the GUI-subsystem executable from an interactive PowerShell session, piping to `Out-Host` makes the shell wait for textual output.
+
+Pass `--folder DIRECTORY` with `--search` or `--content` to search only the directory's indexed descendants. The scope applies to every branch of an `OR` expression.
 
 Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Supply `--data-dir D:\Portable\RSeekData` or set `RSEEKLITE_HOME` for a portable profile. Apply the same profile to tray, CLI and MCP processes. **Tools → Settings → Index** shows the current **Index folder**. Use **Open** to view it in File Explorer, or **Browse…** and **Save settings** to change it. Use a user-private location for the database and search history. `--reindex --root D:\Projects` saves an explicit folder scope and builds it synchronously.
 
@@ -142,15 +144,15 @@ Open **Tools → MCP…** to view and copy the JSON configuration with the runni
 
 | Tool | Example arguments |
 |---|---|
-| `search_files` | `{"query":"file: ext:pdf path:\"D:\\Projects\\*\" dm:today","limit":25}` |
-| `search_content` | `{"text":"quarterly revenue","types":"office","query":"path:\"D:\\Projects\\*\" ext:xlsx;docx dc:>=yesterday","limit":25}` |
+| `search_files` | `{"folder":"D:\\Projects","query":"file: ext:pdf dm:today","limit":25}` |
+| `search_content` | `{"folder":"D:\\Projects","text":"quarterly revenue","types":"office","query":"ext:xlsx;docx dc:>=yesterday","limit":25}` |
 | `index_status` | `{}` |
 
 Use `index_status` to check that the index is ready and covers the intended folder. Both search tools accept filename, path, extension, date, size, and attribute filters in `query`. The server includes query syntax and escaping examples in its initialization instructions and tool schemas. For `search_content`, put the literal phrase in `text` and use `types` to choose `text` (the default), `office`, `pdf`, `all`, or `custom`. With `custom`, pass a semicolon-separated list in `extensions`. See [Searching](#searching) for more query examples.
 
-Use absolute Windows paths in MCP `path:` filters. For a workspace or folder search, include its `path:` filter in the `query` argument on every search call and in every `OR` group.
+Pass an absolute Windows directory in `folder` to search its descendants. The scope applies to every branch of the query. A `search_files` call with just `folder` lists indexed descendants. Use `path:` in `query` to match path text or wildcards. In raw JSON, escape each backslash in a Windows path once.
 
-Use one backslash per separator in the decoded `query` string. When writing raw JSON, write each backslash as `\\` and each quote around the path as `\"`. Pass the decoded string directly when the client serializes structured arguments.
+MCP filename searches reuse the saved memory-mapped search cache across nearby requests and fall back to SQLite when required. The server releases its cached mapping after two seconds without a request for that mapping. Each request reads its own consistent index snapshot.
 
 Search responses include `results`, `elapsed_ms`, `skipped_files`, and `next_offset`. The default page size is 50 and the maximum is 200. If `next_offset` is a number, send it as `offset` with the same search arguments. Each page uses the current index. Connect only clients intended to access the current user's local search results. The repository includes an English [agent skill](skills/rseeklite/SKILL.md).
 

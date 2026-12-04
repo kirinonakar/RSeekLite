@@ -38,8 +38,10 @@ pub(super) fn matches(
     )?;
     drop(bytes);
     if pdf.is_encrypted() {
+        cancel.check()?;
         pdf.decrypt("")?;
     }
+    cancel.check()?;
 
     let mut scanner = Scanner {
         pdf: &pdf,

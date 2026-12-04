@@ -26,9 +26,9 @@ use windows_sys::Win32::{System::Console::*, UI::WindowsAndMessaging::*};
 const HELP:&str="RSeekLite — Fast file search. Minimal memory. Powered by Rust.
 RSeekLite [--tray | --ui] [--data-dir DIRECTORY]
 RSeekLite --search-folder DIRECTORY  Open the search window scoped to a folder
-RSeekLite --search QUERY [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date] [--desc]
+RSeekLite --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date] [--desc]
 RSeekLite --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
-RSeekLite --content TEXT [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
+RSeekLite --content TEXT [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
 RSeekLite --install-service | --uninstall-service
 RSeekLite --indexer                  One-shot elevated NTFS indexing
 RSeekLite --service                  Service Control Manager entry point
@@ -278,6 +278,11 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     "--word" => opt.word = true,
                     "--regex" => opt.regex = true,
                     "--path" => opt.path = true,
+                    "--folder" => {
+                        opt.folder = Some(std::path::absolute(
+                            rest.next().context("--folder requires a directory")?,
+                        )?)
+                    }
                     "--desc" => opt.desc = true,
                     "--sort" => {
                         opt.sort = rest
@@ -298,8 +303,9 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             db.execute_batch("BEGIN")?;
             let mut w = io::BufWriter::new(io::stdout().lock());
             let mut first = true;
-            let parsed = search_cache::Names::query(q, &opt);
-            let view = parsed.as_ref().and_then(|_| search_cache::saved_view(&db, &path, &c));
+            let view = search_cache::Names::query(q, &opt).and_then(|query| {
+                Some((search_cache::Cache::new(path).saved_view(&db, &c)?, query))
+            });
             let plan = if view.is_none() {
                 Some(search::plan(&db, q, &opt, limit)?)
             } else {
@@ -328,7 +334,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 }
                 Ok(())
             };
-            let cached = if let Some((view, parsed)) = view.zip(parsed) {
+            let cached = if let Some((view, parsed)) = view {
                 view.stream(&db, &parsed, &opt, &cancel, 48, limit, &mut emit)?
             } else {
                 false

@@ -4,14 +4,50 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, Rows};
 use std::{
     collections::{HashMap, VecDeque},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
-        Mutex,
+        Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
+    time::Duration,
 };
+
+static WORKERS: LazyLock<usize> = LazyLock::new(|| {
+    thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4)
+});
+static SCAN_SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+struct ScanSlot;
+
+impl ScanSlot {
+    fn acquire(cancel: &Cancellation<'_>) -> Result<Self> {
+        let (running, ready) = &SCAN_SLOTS;
+        let mut running = running.lock().unwrap();
+        loop {
+            cancel.check()?;
+            if *running < *WORKERS {
+                *running += 1;
+                return Ok(Self);
+            }
+            (running, _) = ready
+                .wait_timeout(running, Duration::from_millis(25))
+                .unwrap();
+        }
+    }
+}
+
+impl Drop for ScanSlot {
+    fn drop(&mut self) {
+        let (running, ready) = &SCAN_SLOTS;
+        *running.lock().unwrap() -= 1;
+        ready.notify_one();
+    }
+}
 
 struct Job {
     path: PathBuf,
@@ -26,9 +62,7 @@ pub(super) fn stream(
     cancel: &AtomicBool,
     mut visit: impl FnMut(i64, Result<bool>) -> Result<bool>,
 ) -> Result<()> {
-    let workers = thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(4);
+    let workers = *WORKERS;
     let finished = AtomicBool::new(false);
     let cancellation = Cancellation {
         request: cancel,
@@ -64,7 +98,19 @@ pub(super) fn stream(
                 loop {
                     let job = jobs.lock().unwrap().recv();
                     let Ok(Job { path, answer }) = job else { break };
-                    let _ = answer.send(scanner.matches(&path, exclude_hidden, cancellation));
+                    let result =
+                        ScanSlot::acquire(cancellation).and_then(|_slot| {
+                            match catch_unwind(AssertUnwindSafe(|| {
+                                scanner.matches(&path, exclude_hidden, cancellation)
+                            })) {
+                                Ok(result) => result,
+                                Err(_) => {
+                                    scanner = filter.scanner();
+                                    anyhow::bail!("File parser failed unexpectedly");
+                                }
+                            }
+                        });
+                    let _ = answer.send(result);
                 }
             });
         }

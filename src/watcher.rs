@@ -7,10 +7,10 @@ use notify::{
     Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
     event::{ModifyKind, RenameMode},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::{
     cell::Cell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -71,22 +71,24 @@ pub fn refresh(db: &Connection, c: &Config, p: &Path) -> Result<()> {
         0
     } else {
         let Some(dir) = p.parent() else { return Ok(()) };
-        if index::find(db, c, dir)?.is_none() {
+        let Some(parent) = index::find(db, c, dir)? else {
             refresh(db, c, dir)?;
             return Ok(());
-        }
-        index::find(db, c, dir)?.unwrap()
+        };
+        parent
     };
     if let Some(id) = old {
-        let old_dir: bool =
-            db.query_row("SELECT (attr & 16)!=0 FROM files WHERE id=?", [id], |r| {
-                r.get(0)
-            })?;
-        if old_dir != m.is_dir() {
+        let (attr, size, mt, ct) = index::file_metadata(c, &m);
+        let old_attr: u32 = db
+            .prepare_cached("SELECT attr FROM files WHERE id=?")?
+            .query_row([id], |row| row.get(0))?;
+        if (old_attr ^ attr) & (16 | 1024) != 0 {
             index::remove(db, id)?;
             index::walk(db, c, p, parent, &mut |_| {})?;
-            return Ok(());
+        } else {
+            index::update_metadata(db, id, attr, size, mt, ct)?;
         }
+        return Ok(());
     } else if m.is_dir() {
         index::walk(db, c, p, parent, &mut |_| {})?;
         return Ok(());
@@ -96,18 +98,24 @@ pub fn refresh(db: &Connection, c: &Config, p: &Path) -> Result<()> {
     } else {
         p.file_name().context("Missing name")?
     };
-    index::entry(db, c, p, parent, name, &m)?;
+    index::metadata_entry(db, c, parent, name, &m)?;
     Ok(())
 }
+type IndexedEntry = (i64, u32, Option<i64>, Option<i64>, Option<i64>);
+
 fn reconcile(db: &Connection, c: &Config, p: &Path, parent: i64) -> Result<()> {
-    // Disk-backed marks bound memory even for a single extremely wide directory.
     let mut entries = match index::Directory::open(p) {
         Ok(v) => v,
         Err(e)
             if e.kind() == io::ErrorKind::PermissionDenied && !c.targets.iter().any(|r| r == p) =>
         {
-            db.execute("DELETE FROM seen", [])?;
-            purge_children(db, parent)?;
+            db.execute(
+                "WITH RECURSIVE gone(id) AS (
+                    SELECT id FROM files WHERE parent=?1
+                    UNION SELECT f.id FROM files f JOIN gone g ON f.parent=g.id
+                 ) DELETE FROM files WHERE id IN gone",
+                [parent],
+            )?;
             return Ok(());
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -119,29 +127,43 @@ fn reconcile(db: &Connection, c: &Config, p: &Path, parent: i64) -> Result<()> {
     // Typical directories fit in one bounded page. Compare in memory so an unchanged
     // tree does not execute two writes and a name lookup for every file at startup.
     let mut stmt = db.prepare_cached(
-        "SELECT id,raw,attr,size,mtime,ctime FROM files WHERE parent=? LIMIT 2049",
+        "SELECT raw,id,attr,size,mtime,ctime FROM files WHERE parent=? LIMIT 2049",
     )?;
-    let mut known = std::collections::HashMap::new();
-    {
-        let mut rows = stmt.query([parent])?;
-        while let Some(row) = rows.next()? {
-            known.insert(
-                index::unpack(row.get_ref(1)?.as_blob()?)?,
-                (
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, u32>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
-                    row.get::<_, Option<i64>>(5)?,
-                ),
-            );
-        }
+    let mut known = HashMap::new();
+    let mut rows = stmt.query([parent])?;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        known.insert(
+            row.get::<_, Vec<u8>>(0)?,
+            (
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ),
+        );
+        count += 1;
     }
-    let small = known.len() <= 2048;
+    drop(rows);
+    let small = count <= 2048;
     if !small {
         known.clear();
-        db.execute("DELETE FROM seen", [])?;
+        // Key just this directory's children by their stored names. The temp
+        // table spills to disk and leaves compact indexes unchanged.
+        db.execute("DELETE FROM reconcile_children", [])?;
+        db.execute(
+            "INSERT INTO reconcile_children SELECT raw,id FROM files WHERE parent=?",
+            [parent],
+        )?;
     }
+    let mut take = db.prepare_cached(
+        "DELETE FROM reconcile_children WHERE (raw,id)=(
+            SELECT raw,id FROM reconcile_children WHERE raw=?1 ORDER BY id LIMIT 1
+         ) RETURNING id",
+    )?;
+    let mut metadata =
+        db.prepare_cached("SELECT id,attr,size,mtime,ctime FROM files WHERE id=?")?;
     loop {
         check_stop()?;
         let item = match entries.next_entry() {
@@ -155,7 +177,25 @@ fn reconcile(db: &Connection, c: &Config, p: &Path, parent: i64) -> Result<()> {
         }
         let name = item.name;
         let is_dir = item.attr & 16 != 0;
-        let old = known.remove(&name);
+        let raw = index::packed(&name);
+        let old: Option<IndexedEntry> = if small {
+            known.remove(raw.as_ref())
+        } else if let Some(id) = take
+            .query_row([raw.as_ref()], |row| row.get::<_, i64>(0))
+            .optional()?
+        {
+            Some(metadata.query_row([id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?)
+        } else {
+            None
+        };
         let attr = if c.attributes {
             item.attr
         } else {
@@ -174,12 +214,12 @@ fn reconcile(db: &Connection, c: &Config, p: &Path, parent: i64) -> Result<()> {
                 index::remove(db, id)?;
                 index::put(db, parent, &name, attr, size, mt, ct)?
             }
-            None if small => index::put(db, parent, &name, attr, size, mt, ct)?,
-            _ => index::upsert(db, parent, &name, attr, size, mt, ct)?,
+            Some((id, ..)) => {
+                index::update_metadata(db, id, attr, size, mt, ct)?;
+                id
+            }
+            None => index::put(db, parent, &name, attr, size, mt, ct)?,
         };
-        if !small {
-            db.execute("INSERT OR IGNORE INTO seen VALUES(?)", [id])?;
-        }
         if is_dir && item.attr & 1024 == 0 {
             db.execute("INSERT OR IGNORE INTO pending VALUES(?)", [id])?;
         }
@@ -189,12 +229,14 @@ fn reconcile(db: &Connection, c: &Config, p: &Path, parent: i64) -> Result<()> {
             index::remove(db, id)?;
         }
     } else {
-        purge_children(db, parent)?;
+        db.execute_batch(
+            "WITH RECURSIVE gone(id) AS (
+                SELECT id FROM reconcile_children
+                UNION SELECT f.id FROM files f JOIN gone g ON f.parent=g.id
+             ) DELETE FROM files WHERE id IN gone;
+             DELETE FROM reconcile_children;",
+        )?;
     }
-    Ok(())
-}
-fn purge_children(db: &Connection, parent: i64) -> Result<()> {
-    db.execute("WITH RECURSIVE gone(id) AS (SELECT id FROM files WHERE parent=? AND id NOT IN seen UNION SELECT f.id FROM files f JOIN gone g ON f.parent=g.id) DELETE FROM files WHERE id IN gone",[parent])?;
     Ok(())
 }
 #[derive(Default)]
@@ -211,15 +253,49 @@ fn apply_changes(
     moves: Vec<(PathBuf, PathBuf)>,
 ) -> Result<bool> {
     let before = db.total_changes();
-    let tx = db.transaction()?;
+    let mut tx = db.transaction()?;
     for (old, new) in moves {
         relocate(&tx, c, &old, &new)?;
     }
+    let mut changed = tx.total_changes() != before;
+    let mut retry = Vec::new();
+    let mut refresh_path = |path: &Path| -> Result<Option<io::Error>> {
+        let before = tx.total_changes();
+        let mut savepoint = tx.savepoint()?;
+        match refresh(&savepoint, c, path) {
+            Ok(()) => {
+                savepoint.commit()?;
+                changed |= tx.total_changes() != before;
+                Ok(None)
+            }
+            Err(e) => match e.downcast::<io::Error>() {
+                Ok(e) => {
+                    savepoint.rollback()?;
+                    savepoint.commit()?;
+                    Ok(Some(e))
+                }
+                Err(e) => Err(e),
+            },
+        }
+    };
     for path in paths {
-        refresh(&tx, c, &path)?;
+        if refresh_path(&path)?.is_some() {
+            retry.push(path);
+        }
+    }
+    let mut failed = None;
+    for path in retry {
+        if let Some(e) = refresh_path(&path)? {
+            failed = Some(format!("Could not refresh {}: {e}", path.display()));
+        }
     }
     tx.commit()?;
-    Ok(db.total_changes() != before)
+    if let Some(message) = failed {
+        status(&message);
+    } else if changed {
+        status("Ready");
+    }
+    Ok(changed)
 }
 
 fn flush_changes(db: &mut Connection, c: &Config, pending: &Mutex<Pending>) -> Result<()> {
@@ -240,7 +316,12 @@ fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<bo
     let _lock = index::lock(c)?;
     let mut db = index::writer(c)?;
     let revision = index::search_revision(&db)?;
-    db.execute_batch("CREATE TEMP TABLE pending(id INTEGER PRIMARY KEY);CREATE TEMP TABLE seen(id INTEGER PRIMARY KEY)")?;
+    db.execute_batch(
+        "CREATE TEMP TABLE pending(id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE reconcile_children(
+             raw BLOB NOT NULL, id INTEGER NOT NULL, PRIMARY KEY(raw,id)
+         ) WITHOUT ROWID;",
+    )?;
     for root in roots {
         check_stop()?;
         flush_changes(&mut db, c, pending)?;
@@ -376,6 +457,56 @@ fn invalid_journal_reconciles_existing_rows_in_place() {
     assert_eq!(index::search_revision(&db).unwrap(), Some(revision + 1));
     drop(db);
     assert!(!offline(&c, &c.targets, &pending).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+fn wide_compact_directory_reconciles_changes_and_keeps_existing_ids() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("files");
+    fs::create_dir(&root).unwrap();
+    for n in 0..2050 {
+        fs::File::create(root.join(format!("file-{n}.txt"))).unwrap();
+    }
+    let removed = root.join("remove");
+    let replaced = root.join("replace.txt");
+    for dir in [&removed, &replaced] {
+        fs::create_dir(dir).unwrap();
+        fs::File::create(dir.join("child.txt")).unwrap();
+    }
+    let c = Config {
+        targets: vec![root.clone()],
+        index_dir: Some(fixture.path().join("index")),
+        sizes: true,
+        ..Config::default()
+    };
+    index::rebuild(&c, ntfs::ScanMethod::Directory, |_| {}).unwrap();
+    let db = index::reader(&c).unwrap();
+    let modified = root.join("file-0.txt");
+    let id = index::find(&db, &c, &modified).unwrap().unwrap();
+    drop(db);
+
+    fs::write(&modified, b"longer").unwrap();
+    for dir in [&removed, &replaced] {
+        fs::remove_file(dir.join("child.txt")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    fs::write(&replaced, b"new file").unwrap();
+
+    let pending = Mutex::default();
+    assert!(offline(&c, &c.targets, &pending).unwrap());
+    assert!(!offline(&c, &c.targets, &pending).unwrap());
+    let db = index::reader(&c).unwrap();
+    assert_eq!(index::find(&db, &c, &modified).unwrap(), Some(id));
+    assert_eq!(crate::search::hit(&db, id).unwrap().size, Some(6));
+    assert!(index::find(&db, &c, &removed).unwrap().is_none());
+    assert!(
+        index::find(&db, &c, &replaced.join("child.txt"))
+            .unwrap()
+            .is_none()
+    );
+    let replaced = index::find(&db, &c, &replaced).unwrap().unwrap();
+    assert!(!crate::search::hit(&db, replaced).unwrap().directory);
 }
 
 pub enum Msg {
@@ -625,7 +756,6 @@ fn session(
             let _lock = index::lock(&c)?;
             let mut db = index::writer(&c)?;
             if apply_changes(&mut db, &c, paths, moves)? {
-                status("Ready");
                 index_changed();
             }
         }

@@ -25,6 +25,7 @@ use windows_sys::Win32::{Security::Authorization::*, System::Pipes::*};
 const NAME: &str = "RSeekLiteNTFS";
 const PIPE: &str = r"\\.\pipe\RSeekLite.NTFS.v1";
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 static SERVICE_USED: AtomicU32 = AtomicU32::new(0);
 fn manager(access: ServiceManagerAccess) -> Result<ServiceManager> {
     Ok(ServiceManager::local_computer(None::<&str>, access)?)
@@ -411,11 +412,11 @@ fn serve(mut pipe: File, activity: &Arc<Mutex<RequestActivity>>) -> Result<()> {
         if accept {
             let activity = activity.clone();
             std::thread::spawn(move || {
-                let _ = reply(&mut pipe);
-                unsafe {
-                    FlushFileBuffers(pipe.as_raw_handle());
-                    DisconnectNamedPipe(pipe.as_raw_handle());
+                if let Ok(req) = read_request(&mut pipe) {
+                    let _ = reply_to(&mut pipe, req, false);
+                    unsafe { FlushFileBuffers(pipe.as_raw_handle()) };
                 }
+                unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
                 let mut requests = activity.lock().unwrap();
                 requests.running -= 1;
                 requests.idle_since = Instant::now();
@@ -671,10 +672,36 @@ fn initial_error(pipe: &mut File, message: &str) -> Result<()> {
     pipe.write_all(&msg[..len])?;
     Ok(())
 }
-fn reply(pipe: &mut File) -> Result<()> {
+fn read_request(pipe: &mut File) -> io::Result<[u8; 30]> {
     let mut req = [0; 30];
-    pipe.read_exact(&mut req)?;
-    reply_to(pipe, req, false)
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    // This byte-mode pipe has one reader. Read only once the entire header
+    // is buffered, so a partial request cannot block a synchronous read.
+    loop {
+        let mut available = 0;
+        if unsafe {
+            PeekNamedPipe(
+                pipe.as_raw_handle(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut available,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if available as usize >= req.len() {
+            pipe.read_exact(&mut req)?;
+            return Ok(req);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
 }
 fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> {
     ensure!(
@@ -1012,7 +1039,7 @@ impl MftIndex<'_> {
                 return Ok(());
             }
             let name = dir.file_name().context("Invalid MFT directory name")?;
-            parent = index::metadata_entry(self.db, self.c, parent, name, &meta, true)?;
+            parent = index::metadata_entry(self.db, self.c, parent, name, &meta)?;
             self.directories.insert(dir.to_owned(), parent);
             self.count += 1;
         }
@@ -1067,7 +1094,7 @@ pub(super) fn initial(
         "Expected an NTFS volume root"
     );
     let guid = volume_guid(p);
-    let root = index::metadata_entry(db, c, 0, p.as_os_str(), &metadata, true)?;
+    let root = index::metadata_entry(db, c, 0, p.as_os_str(), &metadata)?;
     let mut scan = MftIndex {
         db,
         c,
@@ -1214,7 +1241,8 @@ mod tests {
         };
         let db = Connection::open_in_memory().unwrap();
         index::schema(&db).unwrap();
-        let root = index::entry(&db, &c, p, 0, p.as_os_str(), &fs::metadata(p).unwrap()).unwrap();
+        let root =
+            index::metadata_entry(&db, &c, 0, p.as_os_str(), &fs::metadata(p).unwrap()).unwrap();
         let mut scan = MftIndex {
             db: &db,
             c: &c,
@@ -1267,7 +1295,8 @@ mod tests {
         };
         let db = Connection::open_in_memory().unwrap();
         index::schema(&db).unwrap();
-        let root = index::entry(&db, &c, p, 0, p.as_os_str(), &fs::metadata(p).unwrap()).unwrap();
+        let root =
+            index::metadata_entry(&db, &c, 0, p.as_os_str(), &fs::metadata(p).unwrap()).unwrap();
         let stale = p.join("stale.txt");
         index::put(&db, root, stale.file_name().unwrap(), 0, None, None, None).unwrap();
         db.execute("INSERT INTO volume VALUES(?,0,0,0,'old volume')", [root])
@@ -1387,18 +1416,15 @@ pub fn temporary_server(parent: u32) -> Result<()> {
             if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client) } != 0
                 && client == parent
             {
-                let mut req = [0; 30];
-                if pipe.read_exact(&mut req).is_ok() {
+                if let Ok(req) = read_request(&mut pipe) {
                     if &req[..5] == b"RSL1Q" {
                         break;
                     }
                     let _ = reply_to(&mut pipe, req, true);
+                    unsafe { FlushFileBuffers(pipe.as_raw_handle()) };
                 }
             }
-            unsafe {
-                FlushFileBuffers(pipe.as_raw_handle());
-                DisconnectNamedPipe(pipe.as_raw_handle());
-            }
+            unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
         }
         unsafe {
             SetEvent(signal.as_raw_handle());

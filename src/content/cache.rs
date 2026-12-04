@@ -2,7 +2,13 @@ use super::Cancellation;
 use crate::config::{DOCUMENT_CACHE_FILE, home};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
-use std::{fs::File, io::Read, os::windows::io::AsRawHandle, path::Path, time::Duration};
+use std::{
+    fs::File,
+    io::Read,
+    os::windows::io::AsRawHandle,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
     GetFileInformationByHandleEx,
@@ -10,6 +16,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const PAGE_BYTES: usize = 4096;
 const LIMIT_BYTES: usize = 200 * 1024 * 1024;
+const BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 // The marker cannot be a legacy entry's initial text length under LIMIT_BYTES.
 const ZSTD_BODY: &[u8; 4] = b"RSZ1";
 
@@ -26,7 +33,8 @@ impl Cache {
     }
 
     fn open_at(path: &Path, limit: usize) -> Result<Self> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
+        let max_pages = limit / PAGE_BYTES;
         db.busy_timeout(Duration::from_millis(150))?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA cache_size=-1024;")?;
         let vacuum: u32 = db.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
@@ -42,7 +50,31 @@ impl Cache {
                 body BLOB NOT NULL
              );",
         )?;
-        let max_pages = limit / PAGE_BYTES;
+        let has_access_time = |db: &Connection| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('documents') WHERE name='touched')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        if !has_access_time(&db)? {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !has_access_time(&tx)? {
+                tx.execute_batch(
+                    "ALTER TABLE documents ADD COLUMN touched INTEGER NOT NULL DEFAULT 0;
+                     CREATE INDEX documents_by_access ON documents(touched);",
+                )?;
+                // The access index may need space in an already full legacy cache.
+                loop {
+                    let excess = used_pages(&tx)?.saturating_sub(max_pages);
+                    if excess == 0 {
+                        break;
+                    }
+                    evict(&tx, excess)?;
+                }
+            }
+            tx.commit()?;
+        }
         let actual_limit =
             db.query_row(&format!("PRAGMA max_page_count={max_pages}"), [], |r| {
                 r.get::<_, usize>(0)
@@ -63,20 +95,19 @@ impl Cache {
     ) -> Result<Option<bool>> {
         let mut stmt = self
             .db
-            .prepare_cached("SELECT body FROM documents WHERE path=?1 AND stamp=?2")?;
+            .prepare_cached("SELECT id, touched, body FROM documents WHERE path=?1 AND stamp=?2")?;
         let mut rows = stmt.query(params![path, stamp])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        let body = row.get_ref(0)?.as_blob()?;
-        if let Some(compressed) = body.strip_prefix(ZSTD_BODY) {
-            return self
-                .lookup_compressed(compressed, cancel, matches)
-                .map(Some);
-        }
-
-        let matched = match_legacy(body, cancel, &mut matches)?;
-        let migrated = pack(body).ok();
+        let id: i64 = row.get(0)?;
+        let touched: i64 = row.get(1)?;
+        let body = row.get_ref(2)?.as_blob()?;
+        let (matched, migrated) = if let Some(compressed) = body.strip_prefix(ZSTD_BODY) {
+            (self.lookup_compressed(compressed, cancel, matches)?, None)
+        } else {
+            (match_legacy(body, cancel, &mut matches)?, pack(body).ok())
+        };
         drop(rows);
         drop(stmt);
         if let Some(body) = migrated {
@@ -85,6 +116,16 @@ impl Cache {
                 "UPDATE documents SET body=?1 WHERE path=?2 AND stamp=?3 AND substr(body,1,4)!=?4",
                 params![body, path, stamp, &ZSTD_BODY[..]],
             );
+        }
+        let now = access_bucket();
+        if touched < now {
+            let _ = self
+                .db
+                .prepare_cached(
+                    "UPDATE documents SET touched=?1
+                 WHERE id=?2 AND path=?3 AND stamp=?4 AND touched<?1",
+                )
+                .and_then(|mut stmt| stmt.execute(params![now, id, path, stamp]));
         }
         Ok(Some(matched))
     }
@@ -100,7 +141,7 @@ impl Cache {
             .context("Truncated compressed cache header")?;
         let mut remaining = u32::from_le_bytes(*size) as usize;
         ensure!(
-            remaining <= self.body_limit(),
+            remaining <= self.max_pages * PAGE_BYTES,
             "Oversized decompressed cache entry"
         );
         let mut reader = zstd::stream::read::Decoder::with_buffer(frame)?;
@@ -127,10 +168,13 @@ impl Cache {
     }
 
     pub(super) fn body_limit(&self) -> usize {
-        self.max_pages * PAGE_BYTES
+        (self.max_pages * PAGE_BYTES).min(BODY_LIMIT_BYTES)
     }
 
     pub(super) fn save(&mut self, path: &[u8], stamp: &[u8], body: &[u8]) -> Result<()> {
+        if body.len() > self.body_limit() {
+            return Ok(());
+        }
         let body = pack(body)?;
         // Leave room for the row, its path index, and the auto-vacuum pointer map.
         let pages = (body.len() + 2 * path.len()).div_ceil(PAGE_BYTES - 4);
@@ -143,37 +187,57 @@ impl Cache {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM documents WHERE path=?1", [path])?;
         loop {
-            let used: usize = tx.pragma_query_value(None, "page_count", |r| r.get(0))?;
-            let unused: usize = tx.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
-            let free = self.max_pages - used + unused;
+            let free = self.max_pages.saturating_sub(used_pages(&tx)?);
             if free >= needed {
                 break;
             }
-            let mut stmt =
-                tx.prepare("SELECT id, length(body), length(path) FROM documents ORDER BY id")?;
-            let mut rows = stmt.query([])?;
-            let mut released = 0;
-            let mut oldest = None;
-            while released < needed - free
-                && let Some(row) = rows.next()?
-            {
-                oldest = Some(row.get::<_, i64>(0)?);
-                let body_bytes = row.get::<_, usize>(1)?;
-                let path_bytes = row.get::<_, usize>(2)?;
-                released += ((body_bytes + 2 * path_bytes) / PAGE_BYTES).max(1);
-            }
-            let oldest = oldest.context("Insufficient document cache space")?;
-            drop(rows);
-            drop(stmt);
-            tx.execute("DELETE FROM documents WHERE id<=?1", [oldest])?;
+            evict(&tx, needed - free)?;
         }
         tx.execute(
-            "INSERT INTO documents(path, stamp, body) VALUES (?1, ?2, ?3)",
-            params![path, stamp, body],
+            "INSERT INTO documents(path, stamp, body, touched) VALUES (?1, ?2, ?3, ?4)",
+            params![path, stamp, body, access_bucket()],
         )?;
         tx.commit()?;
         Ok(())
     }
+}
+
+fn used_pages(db: &Connection) -> Result<usize> {
+    let total: usize = db.pragma_query_value(None, "page_count", |r| r.get(0))?;
+    let unused: usize = db.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+    Ok(total - unused)
+}
+
+fn evict(db: &Connection, pages: usize) -> Result<()> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id, length(body), length(path) FROM documents ORDER BY touched,id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut released = 0;
+    let mut oldest = Vec::new();
+    while released < pages
+        && let Some(row) = rows.next()?
+    {
+        oldest.push(row.get::<_, i64>(0)?);
+        let body_bytes = row.get::<_, usize>(1)?;
+        let path_bytes = row.get::<_, usize>(2)?;
+        released += ((body_bytes + 2 * path_bytes) / PAGE_BYTES).max(1);
+    }
+    ensure!(!oldest.is_empty(), "Insufficient document cache space");
+    drop(rows);
+    let mut delete = db.prepare_cached("DELETE FROM documents WHERE id=?1")?;
+    for id in oldest {
+        delete.execute([id])?;
+    }
+    Ok(())
+}
+
+fn access_bucket() -> i64 {
+    (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 600) as i64
 }
 
 fn pack(body: &[u8]) -> Result<Vec<u8>> {
@@ -242,17 +306,28 @@ mod tests {
     #[test]
     fn compressed_entries_and_legacy_cache_hits_are_readable() {
         let home = tempfile::tempdir().unwrap();
-        let mut cache = Cache::open_at(&home.path().join("cache.db"), 256 * 1024).unwrap();
+        let path = home.path().join("cache.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "PRAGMA auto_vacuum=FULL;
+             CREATE TABLE documents (
+                id INTEGER PRIMARY KEY,
+                path BLOB NOT NULL UNIQUE,
+                stamp BLOB NOT NULL,
+                body BLOB NOT NULL
+             );",
+        )
+        .unwrap();
         let text = vec![b'x'; 16 * 1024];
         let mut body = (text.len() as u32).to_le_bytes().to_vec();
         body.extend_from_slice(&text);
-        cache
-            .db
-            .execute(
-                "INSERT INTO documents(path,stamp,body) VALUES (?1,?2,?3)",
-                params![b"legacy", b"stamp", body],
-            )
-            .unwrap();
+        old.execute(
+            "INSERT INTO documents(path,stamp,body) VALUES (?1,?2,?3)",
+            params![b"legacy", b"stamp", body],
+        )
+        .unwrap();
+        drop(old);
+        let mut cache = Cache::open_at(&path, 256 * 1024).unwrap();
         cache.save(b"new", b"stamp", &body).unwrap();
         let unset = AtomicBool::new(false);
         let cancel = Cancellation {
@@ -297,24 +372,36 @@ mod tests {
             .collect();
         let mut body = (text.len() as u32).to_le_bytes().to_vec();
         body.extend_from_slice(&text);
-        for key in 0..16 {
-            cache.save(&[key], b"stamp", &body).unwrap();
-            assert!(path.metadata().unwrap().len() <= limit as u64);
-        }
-        drop(cache);
-
-        let cache = Cache::open_at(&path, limit).unwrap();
         let unset = AtomicBool::new(false);
         let cancel = Cancellation {
             request: &unset,
             finished: &unset,
         };
+        for key in 0..16 {
+            cache.save(&[key], b"stamp", &body).unwrap();
+            assert!(path.metadata().unwrap().len() <= limit as u64);
+            // Give other inserts an older access bucket than the first hit.
+            cache
+                .db
+                .execute("UPDATE documents SET touched=0 WHERE path=?1", [&[key][..]])
+                .unwrap();
+            if key == 4 {
+                assert_eq!(
+                    cache.lookup(&[0], b"stamp", &cancel, |_| true).unwrap(),
+                    Some(true)
+                );
+            }
+        }
+        drop(cache);
+
+        let cache = Cache::open_at(&path, limit).unwrap();
         let lookup = |key| {
             cache
                 .lookup(&[key], b"stamp", &cancel, |bytes| bytes == text)
                 .unwrap()
         };
-        assert_eq!(lookup(0), None);
+        assert_eq!(lookup(0), Some(true));
+        assert_eq!(lookup(1), None);
         assert_eq!(lookup(14), Some(true));
         assert_eq!(lookup(15), Some(true));
     }
