@@ -1295,8 +1295,7 @@ impl Drop for Preheat {
 }
 
 pub(crate) fn preheat(config: Config) -> Option<Preheat> {
-    let path = index::active(&config).ok()?;
-    let db = index::reader_at(&config, &path).ok()?;
+    let (path, db) = index::active_reader(&config).ok()?;
     let revision = index::search_revision(&db).ok()??;
     if file::has_recent_file(&path, revision, MAX_OVERLAY as i64) {
         return None;

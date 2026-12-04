@@ -15,9 +15,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 const PAGE_BYTES: usize = 4096;
-const LIMIT_BYTES: usize = 200 * 1024 * 1024;
 const BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
-// The marker cannot be a legacy entry's initial text length under LIMIT_BYTES.
+// The marker cannot be a legacy entry's initial text length under BODY_LIMIT_BYTES.
 const ZSTD_BODY: &[u8; 4] = b"RSZ1";
 
 pub(super) struct Cache {
@@ -26,10 +25,13 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    pub(super) fn open() -> Result<Self> {
+    pub(super) fn open(limit_mib: u32) -> Result<Self> {
         let home = home()?;
         std::fs::create_dir_all(&home)?;
-        Self::open_at(&home.join(DOCUMENT_CACHE_FILE), LIMIT_BYTES)
+        Self::open_at(
+            &home.join(DOCUMENT_CACHE_FILE),
+            limit_mib as usize * (1 << 20),
+        )
     }
 
     fn open_at(path: &Path, limit: usize) -> Result<Self> {
@@ -64,16 +66,23 @@ impl Cache {
                     "ALTER TABLE documents ADD COLUMN touched INTEGER NOT NULL DEFAULT 0;
                      CREATE INDEX documents_by_access ON documents(touched);",
                 )?;
-                // The access index may need space in an already full legacy cache.
-                loop {
-                    let excess = used_pages(&tx)?.saturating_sub(max_pages);
-                    if excess == 0 {
-                        break;
-                    }
-                    evict(&tx, excess)?;
-                }
             }
             tx.commit()?;
+        }
+        if page_count(&db)? > max_pages {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            loop {
+                let excess = used_pages(&tx)?.saturating_sub(max_pages);
+                if excess == 0 {
+                    break;
+                }
+                evict(&tx, excess)?;
+            }
+            tx.commit()?;
+            if page_count(&db)? > max_pages {
+                // Legacy databases may have free pages without full auto-vacuum.
+                db.execute_batch("VACUUM")?;
+            }
         }
         let actual_limit =
             db.query_row(&format!("PRAGMA max_page_count={max_pages}"), [], |r| {
@@ -141,7 +150,7 @@ impl Cache {
             .context("Truncated compressed cache header")?;
         let mut remaining = u32::from_le_bytes(*size) as usize;
         ensure!(
-            remaining <= self.max_pages * PAGE_BYTES,
+            remaining <= self.body_limit(),
             "Oversized decompressed cache entry"
         );
         let mut reader = zstd::stream::read::Decoder::with_buffer(frame)?;
@@ -202,10 +211,13 @@ impl Cache {
     }
 }
 
+fn page_count(db: &Connection) -> Result<usize> {
+    Ok(db.pragma_query_value(None, "page_count", |r| r.get(0))?)
+}
+
 fn used_pages(db: &Connection) -> Result<usize> {
-    let total: usize = db.pragma_query_value(None, "page_count", |r| r.get(0))?;
     let unused: usize = db.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
-    Ok(total - unused)
+    Ok(page_count(db)? - unused)
 }
 
 fn evict(db: &Connection, pages: usize) -> Result<()> {
@@ -404,5 +416,14 @@ mod tests {
         assert_eq!(lookup(1), None);
         assert_eq!(lookup(14), Some(true));
         assert_eq!(lookup(15), Some(true));
+        drop(cache);
+
+        let smaller = 64 * 1024;
+        let cache = Cache::open_at(&path, smaller).unwrap();
+        assert!(path.metadata().unwrap().len() <= smaller as u64);
+        assert_eq!(
+            cache.lookup(&[0], b"stamp", &cancel, |_| true).unwrap(),
+            None
+        );
     }
 }

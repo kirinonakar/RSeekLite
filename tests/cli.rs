@@ -40,7 +40,8 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
 
     let (_fixture, root, home) = fixture();
     let scope = root.join("Projects");
-    fs::write(scope.join("inside.txt"), b"unique body").unwrap();
+    fs::write(scope.join("later.txt"), b"cursor text").unwrap();
+    fs::write(scope.join("inside.txt"), b"unique body and cursor text").unwrap();
     fs::create_dir(root.join("Projects-old")).unwrap();
     fs::write(
         root.join("Projects-old").join("outside.txt"),
@@ -78,7 +79,7 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
             "--json",
         ],
     );
-    assert_eq!(expected.as_array().unwrap().len(), 2);
+    assert_eq!(expected.as_array().unwrap().len(), 3);
     let body = ok(
         &home,
         &[
@@ -118,7 +119,7 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         response["result"].clone()
     };
     request("initialize", json!({"protocolVersion":"2025-11-25"}));
-    for offset in 0..2 {
+    for offset in 0..3 {
         let page = request(
             "tools/call",
             json!({"name":"search_files","arguments":{
@@ -131,7 +132,7 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         );
         assert_eq!(
             page["structuredContent"]["next_offset"],
-            json!((offset == 0).then_some(1))
+            json!((offset < 2).then_some(offset + 1))
         );
     }
     let content = request(
@@ -141,12 +142,29 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         }}),
     );
     assert_eq!(content["structuredContent"]["results"], body);
+    let first = request(
+        "tools/call",
+        json!({"name":"search_content","arguments":{
+            "folder":scope,"text":"cursor text","paginate":true,"limit":1
+        }}),
+    )["structuredContent"].clone();
+    assert_eq!(first["results"][0]["name"], "inside.txt");
+    let cursor = first["next_cursor"].as_str().unwrap();
 
     // Publish a fresh generation with no saved mapping while the previous
     // generation is still cached by MCP.
     for cache in compact_with_cache() {
         fs::remove_file(cache).unwrap();
     }
+    fs::remove_file(scope.join("later.txt")).unwrap();
+    let second = request(
+        "tools/call",
+        json!({"name":"search_content","arguments":{"cursor":cursor,"limit":1}}),
+    )["structuredContent"].clone();
+    assert_eq!(second["results"][0]["name"], "later.txt");
+    assert_eq!(second["index_generation"], first["index_generation"]);
+    assert_eq!(second["index_revision"], first["index_revision"]);
+    assert!(second["next_cursor"].is_null());
     let fallback = request(
         "tools/call",
         json!({"name":"search_files","arguments":{
@@ -154,6 +172,7 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         }}),
     );
     assert_eq!(fallback["structuredContent"]["results"], expected);
+    assert_ne!(fallback["structuredContent"]["index_generation"], first["index_generation"]);
     let contents = request(
         "tools/call",
         json!({"name":"search_files","arguments":{"folder":scope}}),
@@ -640,6 +659,15 @@ fn content_search_reuses_document_cache_and_preserves_order() {
     assert_eq!(search("Edited term")[0]["name"], "000.docx");
     assert_eq!(search("Shared term").as_array().unwrap().len(), 20);
     assert_ne!(version(), cached);
+
+    let settings = home.join("settings.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    config["document_cache_mib"] = 0.into();
+    fs::write(settings, serde_json::to_vec(&config).unwrap()).unwrap();
+    write_docx(&doc, "Uncached term");
+    let before = version();
+    assert_eq!(search("Uncached term")[0]["name"], "000.docx");
+    assert_eq!(version(), before);
 }
 
 #[test]

@@ -909,14 +909,14 @@ fn search_ids(
     cancel: &Arc<AtomicBool>,
     cache: Option<&Arc<Cache>>,
     parsed: Option<&Query>,
-    mut emit: impl FnMut(i64) -> Result<()>,
+    mut emit: impl FnMut(Option<i64>) -> Result<()>,
 ) -> Result<(u64, Option<ResultView>)> {
     let eligible = cache.zip(parsed);
     let mut ready = None;
     if let Some((cache, parsed)) = eligible {
         let publication = cache.publication();
         if let Some(view) = cache.begin(db)? {
-            if view.stream(db, parsed, options, cancel, PAGE, None, &mut emit)? {
+            if view.stream(db, parsed, options, cancel, PAGE, None, |id| emit(Some(id)))? {
                 return Ok((0, Some(ResultView {
                     path: cache.path.clone(),
                     view,
@@ -934,7 +934,9 @@ fn search_ids(
     }
 
     let plan = search::plan(db, query, options, None)?;
-    match search::stream_until_ready(db, &plan, cancel.clone(), ready, &mut emit) {
+    match search::stream_until_ready(
+        db, &plan, cancel.clone(), ready, options.content.is_some(), &mut emit,
+    ) {
         Ok((_, _, _, skipped)) => Ok((skipped, None)),
         Err(e) if !cancel.load(Ordering::Relaxed)
             && e.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code)
@@ -947,7 +949,7 @@ fn search_ids(
                 db.execute_batch("ROLLBACK")?;
             }
             if let Some(view) = cache.begin(db)?
-                && view.stream(db, parsed, options, cancel, PAGE, None, &mut emit)?
+                && view.stream(db, parsed, options, cancel, PAGE, None, |id| emit(Some(id)))?
             {
                 return Ok((0, Some(ResultView {
                     path: cache.path.clone(),
@@ -956,7 +958,7 @@ fn search_ids(
                 })));
             }
             let plan = search::plan(db, query, options, None)?;
-            let (_, _, _, skipped) = search::stream(db, &plan, cancel.clone(), emit)?;
+            let (_, _, _, skipped) = search::stream(db, &plan, cancel.clone(), |id| emit(Some(id)))?;
             Ok((skipped, None))
         }
         Err(e) => Err(e),
@@ -975,8 +977,7 @@ fn worker(
 ) -> Result<()> {
     let start = Instant::now();
     let _cleanup = index::ReaderCleanup(&c);
-    let path = index::active(&c)?;
-    let db = index::reader_at(&c, &path)?;
+    let (path, db) = index::active_reader(&c)?;
     let cache = cache.filter(|cache| cache.path == path);
     let parsed = cache.as_ref().and_then(|_| Names::query(&q, &opt));
     if let ResultUpdate::Refresh(refresh) = &update
@@ -1012,6 +1013,7 @@ fn worker(
     let mut out = BufWriter::new(spool.temp.as_file());
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let mut n = 0;
+    let mut published = 0;
     let mut last = Instant::now();
     let mut icons = Icons {
         map: HashMap::new(),
@@ -1023,15 +1025,18 @@ fn worker(
         ResultUpdate::Filter(sender) => (None, Some(sender)),
         ResultUpdate::Refresh(refresh) => (Some(refresh), None),
     };
-    let emit = |id: i64| {
-        id.hash(&mut hasher);
-        out.write_all(&id.to_le_bytes())?;
-        n += 1;
-        if refresh.is_none()
+    let emit = |id: Option<i64>| {
+        if let Some(id) = id {
+            id.hash(&mut hasher);
+            out.write_all(&id.to_le_bytes())?;
+            n += 1;
+        }
+        let publish = refresh.is_none()
+            && published != n
             && (n == PAGE
                 || last.elapsed() >= Duration::from_millis(65)
-                || (replacement.is_none() && n == 1))
-        {
+                || (replacement.is_none() && n == 1));
+        if publish {
             out.flush()?;
             let count = n;
             if let Some(sender) = replacement.take() {
@@ -1039,20 +1044,23 @@ fn worker(
                 post(generation, move |s, w| show_filtered_results(s, w, sender, count, first));
             } else {
                 post(generation, move |s, _| s.rows.size(count));
-                if n == 1 || n == PAGE {
+                if n == 1 || n == PAGE || (opt.content.is_some() && n < PAGE) {
                     page(&db, &spool.file, 0, n, &mut icons, generation)?;
                 }
             }
+            published = n;
+            last = Instant::now();
+        }
+        if publish || (id.is_none() && refresh.is_none()) {
             for req in rx.try_iter().take(32) {
                 match req {
                     Req::Page(_) => {
-                        task(&db, &spool.file, n, req, &mut icons, generation, &cancel)?;
+                        task(&db, &spool.file, published, req, &mut icons, generation, &cancel)?;
                     }
                     Req::Stop => anyhow::bail!("Cancelled"),
                     _ => later.push(req),
                 }
             }
-            last = Instant::now();
         }
         Ok(())
     };
@@ -1061,7 +1069,27 @@ fn worker(
     drop(cache);
     out.flush()?;
     drop(out);
-    let fingerprint = hasher.finish();
+    let mut fingerprint = hasher.finish();
+    let mut reordered_page = None;
+    if opt.content.is_some() && n > 1 {
+        let ordered = ResultSpool::new(&scratch)?;
+        let mut out = BufWriter::new(ordered.temp.as_file());
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        search::ordered_content_matches(&db, |id| {
+            id.hash(&mut hasher);
+            Ok(out.write_all(&id.to_le_bytes())?)
+        })?;
+        let sorted = hasher.finish();
+        if sorted != fingerprint {
+            out.flush()?;
+            drop(out);
+            spool = ordered;
+            fingerprint = sorted;
+            if refresh.is_none() && replacement.is_none() {
+                reordered_page = Some(load_page(&db, &spool.file, 0, n, &mut icons)?);
+            }
+        }
+    }
     let elapsed = start.elapsed();
     if let Some(refresh) = refresh {
         let mut updated_pages = Vec::new();
@@ -1120,6 +1148,9 @@ fn worker(
     post(generation, move |s, w| {
         if let Some((sender, first)) = replacement {
             show_filtered_results(s, w, sender, n, first);
+        } else if let Some(first) = reordered_page {
+            w.set_current(-1);
+            s.rows.replace_results(n, Some(fingerprint), vec![(0, first)]);
         } else {
             s.rows.size(n);
         }
@@ -1334,6 +1365,7 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
     .collect();
     let opt = Options {
         content: request,
+        document_cache_mib: Some(c.document_cache_mib()),
         files,
         folder: s.search_folder.borrow().clone(),
         exclude_dev: w.get_exclude_dev(),
@@ -1608,6 +1640,7 @@ fn setup(w: &MainWindow, c: &Config) {
     w.set_font_choice(selected.map_or(0, |i| i as i32 + 1));
     w.set_font_family(selected.map_or(default, |i| families[i].as_str()).into());
     w.set_cache_mib(c.cache_mib.to_string().into());
+    w.set_document_cache_mib(c.document_cache_mib().to_string().into());
     w.set_icon_cache(c.icon_cache.to_string().into());
     w.set_threads(c.threads.to_string().into());
     w.set_retention(c.retention().to_string().into());
@@ -1649,6 +1682,9 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
     }
     c.resolve()?;
     c.cache_mib = w.get_cache_mib().parse::<u32>()?.clamp(1, 256);
+    c.document_cache_mib = w.get_document_cache_mib().trim().parse::<u32>()?;
+    ensure!(c.document_cache_mib <= Config::MAX_DOCUMENT_CACHE_MIB,
+        "Document text cache must be between 0 and {} MiB", Config::MAX_DOCUMENT_CACHE_MIB);
     c.icon_cache = w.get_icon_cache().parse::<usize>()?.clamp(1, 2048);
     c.threads = w.get_threads().parse::<u32>()?.clamp(1, 8);
     c.retain_seconds = w.get_retention().parse::<u32>()?.clamp(TRAY_RELEASE_SECONDS, 600);

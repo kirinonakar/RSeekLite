@@ -2,16 +2,14 @@ mod cache;
 mod encoding;
 mod office;
 mod pdf;
+mod worker;
 use anyhow::{Result, ensure};
 use regex::bytes::{Regex, RegexBuilder};
 use std::{
     fs::File,
-    os::windows::fs::MetadataExt,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    sync::{
-        Mutex, TryLockError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 pub const TEXT: &str = "txt md markdown log json jsonl toml yaml yml csv tsv xml html htm css ini cfg conf env rs py js jsx ts tsx c cpp h hpp cs java kt kts go rb php sh bat ps1 sql tex srt";
@@ -94,6 +92,7 @@ impl Cancellation<'_> {
 pub struct Filter {
     matcher: Regex,
     context: usize,
+    cache_mib: u32,
 }
 
 pub(crate) struct Scanner {
@@ -103,7 +102,7 @@ pub(crate) struct Scanner {
 }
 
 impl Filter {
-    pub fn new(text: &str, sensitive: bool, word: bool) -> Result<Self> {
+    pub fn new(text: &str, sensitive: bool, word: bool, cache_mib: u32) -> Result<Self> {
         ensure!(
             !text.trim().is_empty() && text.len() <= 16384,
             "Enter content search text"
@@ -119,6 +118,7 @@ impl Filter {
                 .case_insensitive(!sensitive)
                 .build()?,
             context: text.len() * 4 + 12,
+            cache_mib,
         })
     }
     pub fn scanner(&self) -> Scanner {
@@ -126,6 +126,7 @@ impl Filter {
             filter: Self {
                 matcher: self.matcher.clone(),
                 context: self.context,
+                cache_mib: self.cache_mib,
             },
             cache: None,
             read_buffers: encoding::Buffers::default(),
@@ -155,16 +156,40 @@ impl Scanner {
             return Ok(false);
         }
         ensure!(m.is_file() && attributes & 0x400 == 0, "Unavailable file");
-        let file = File::open(p)?;
+        let document = ext == "pdf" || has_extension(OFFICE, &ext);
+        let mut file = File::open(p)?;
+        let size = if document {
+            file.metadata()?.len()
+        } else {
+            m.len()
+        };
+        let isolated = document && worker::isolates(&ext, size);
+        if isolated && ext == "pdf" {
+            // Keep the length and contents stable while the worker maps the file.
+            file = File::options()
+                .read(true)
+                .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+                .open(p)?;
+        }
         let matcher = &self.filter.matcher;
-        if ext == "pdf" || has_extension(OFFICE, &ext) {
+        if document {
             let scan = |visit: &mut dyn FnMut(&str) -> bool| {
-                scan_document(&file, &ext, m.len(), cancel, visit)
+                if isolated {
+                    worker::matches(&file, &ext, cancel, visit)
+                } else if ext == "pdf" {
+                    pdf::matches(&file, cancel, visit)
+                } else {
+                    office::matches(&file, &ext, cancel, visit)
+                }
             };
             let mut visit = |s: &str| matcher.is_match(s.as_bytes());
             let Some(cache) = self
                 .cache
-                .get_or_insert_with(|| cache::Cache::open().ok())
+                .get_or_insert_with(|| {
+                    (self.filter.cache_mib > 0)
+                        .then(|| cache::Cache::open(self.filter.cache_mib).ok())
+                        .flatten()
+                })
                 .as_mut()
             else {
                 return scan(&mut visit);
@@ -184,7 +209,7 @@ impl Scanner {
             let result = scan(&mut |s| {
                 matched = matched || visit(s);
                 if matched
-                    && (m.len() >= 1024 * 1024
+                    && (size >= 1024 * 1024
                         || first_match.get_or_insert_with(Instant::now).elapsed()
                             >= Duration::from_millis(15))
                 {
@@ -232,31 +257,6 @@ impl Scanner {
     }
 }
 
-fn scan_document(
-    file: &File,
-    ext: &str,
-    size: u64,
-    cancel: &Cancellation<'_>,
-    visit: impl FnMut(&str) -> bool,
-) -> Result<bool> {
-    // Large containers can retain both the input and expanded data during parsing.
-    static LARGE_DOCUMENT: Mutex<()> = Mutex::new(());
-    let _large_document = if size >= 32 * 1024 * 1024 {
-        Some(loop {
-            cancel.check()?;
-            match LARGE_DOCUMENT.try_lock() {
-                Ok(guard) => break guard,
-                Err(TryLockError::Poisoned(err)) => break err.into_inner(),
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        })
-    } else {
-        None
-    };
-    cancel.check()?;
-    if ext == "pdf" {
-        pdf::matches(file, cancel, visit)
-    } else {
-        office::matches(file, ext, cancel, visit)
-    }
+pub fn run_worker(ext: &str) -> Result<()> {
+    worker::run(ext)
 }

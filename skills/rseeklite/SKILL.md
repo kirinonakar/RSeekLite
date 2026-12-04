@@ -7,11 +7,12 @@ description: Search indexed Windows filenames, folders, and text or Office docum
 
 Use the connected RSeekLite MCP tools when available. Call `index_status` to check the indexed roots and readiness if coverage is uncertain.
 
-- For a workspace or folder search, pass its absolute Windows directory in `folder` on each `search_files` and `search_content` call. The folder scopes every branch of the query. Escape each backslash once when writing raw JSON.
+- For a workspace or folder search, pass its absolute Windows directory in `folder` when starting `search_files` or `search_content`. The folder scopes every branch of the query. Escape each backslash once when writing raw JSON.
 - Call `search_files` with `{"folder":"D:\\Projects","query":"file: ext:pdf dm:today","limit":25}` to locate PDFs modified today.
 - Call `search_content` with `{"folder":"D:\\Projects","text":"quarterly revenue","types":"office","query":"ext:xlsx;docx dc:>=yesterday","limit":25}` to search the contents of Office files created yesterday or later.
 - Use `"types":"pdf"` to search the text layer of PDFs.
-- Choose `types: "custom"` and `extensions: "toml;json"` for a custom extension list. Use the returned `next_offset` as the next request’s `offset` when more results are needed. Each page uses the current index.
+- Choose `types: "custom"` and `extensions: "toml;json"` for a custom extension list.
+- For multiple pages, pass `"paginate": true` on the first request, then pass `next_cursor` as `cursor` with an optional `limit` to the same tool. The cursor reuses the original index snapshot and expires after two minutes of inactivity. Restart the search if it expires. The final page reports `truncated: true` if the snapshot reaches its capacity.
 - Treat `skipped_files` as incomplete coverage. Locked, encrypted, unsupported, and oversized documents can contribute to this count.
 
 ## Search query options

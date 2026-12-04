@@ -208,6 +208,7 @@ export component MainWindow inherits Window {
     in-out property <int> saved-choice <=> saved-box.current-index;
     changed theme => { Palette.color-scheme = theme==2 ? ColorScheme.dark : theme==1 ? ColorScheme.light : ColorScheme.unknown; root.native-theme(theme); }
     in-out property <string> cache-mib; in-out property <string> icon-cache; in-out property <string> threads; in-out property <string> retention; in-out property <string> checkpoint;
+    in-out property <string> document-cache-mib;
     callback search(); callback filter-search(bool); callback action(string); callback select-row(int,bool,bool);
     callback sorting(int); callback resizing(int,length); callback context(int); callback drag(int);
     callback save-config(); callback query-edited(); callback record-query();
@@ -775,6 +776,10 @@ export component MainWindow inherits Window {
                             SettingLabel{text:root.ko?"UI 유지 (초)":"Keep UI (seconds)";}LineEdit{width:80px;text<=>root.retention;}
                         }
                         HorizontalLayout {spacing:8px;alignment:start;SettingLabel{text:root.ko?"WAL 병합 (페이지)":"WAL checkpoint (pages)";}LineEdit{width:80px;text<=>root.checkpoint;}}
+                        HorizontalLayout {spacing:8px;alignment:start;
+                            SettingLabel{text:root.ko?"문서 본문 캐시 (MiB, 0 = 끔)":"Document text cache (MiB, 0 = off)";}
+                            LineEdit{width:80px;text<=>root.document-cache-mib;}
+                        }
                         performance-end := Rectangle {height:0px;}
                     }
                 }

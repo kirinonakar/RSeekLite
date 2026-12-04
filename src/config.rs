@@ -143,6 +143,7 @@ pub struct Config {
     pub modified: bool,
     pub attributes: bool,
     pub cache_mib: u32,
+    pub document_cache_mib: u32,
     pub icon_cache: usize,
     pub threads: u32,
     pub retain_seconds: u32,
@@ -185,6 +186,7 @@ impl Default for Config {
             modified: true,
             attributes: true,
             cache_mib: 8,
+            document_cache_mib: Self::DEFAULT_DOCUMENT_CACHE_MIB,
             icon_cache: 128,
             threads: 1,
             retain_seconds: TRAY_RELEASE_SECONDS,
@@ -248,6 +250,13 @@ pub fn home() -> Result<PathBuf> {
     Ok(std::path::absolute(path)?)
 }
 impl Config {
+    pub const DEFAULT_DOCUMENT_CACHE_MIB: u32 = 200;
+    pub const MAX_DOCUMENT_CACHE_MIB: u32 = 4096;
+
+    pub fn document_cache_mib(&self) -> u32 {
+        self.document_cache_mib.min(Self::MAX_DOCUMENT_CACHE_MIB)
+    }
+
     pub fn retention(&self) -> u32 {
         self.retain_seconds.clamp(TRAY_RELEASE_SECONDS, 600)
     }

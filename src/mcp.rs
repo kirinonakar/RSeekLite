@@ -1,9 +1,12 @@
+mod pages;
+
 use crate::{
     config::{Config, TRAY_RELEASE_SECONDS},
     content::Request,
     index, search, search_cache,
 };
 use anyhow::{Context, Result, ensure};
+use pages::{PAGE_BYTES, Revision, Sessions};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -37,7 +40,8 @@ const SEARCH_INSTRUCTIONS: &str = concat!(
     "Plain terms match filenames. Double quotes keep spaces together, and * and ? are wildcards. ",
     "Spaces or AND require all terms, OR or | matches either group, and ! or NOT excludes a term. ",
     "Use path: in query to match path text or a wildcard pattern. ",
-    "Use ㅎㄱ or initial:ㅎㄱ to match consecutive Hangul initials, such as 한글."
+    "Use ㅎㄱ or initial:ㅎㄱ to match consecutive Hangul initials, such as 한글. ",
+    "For multiple pages, start with paginate:true. Then pass next_cursor as cursor to the same tool with an optional limit."
 );
 
 pub fn client_config(executable: &Path, data_dir: Option<&Path>) -> Result<String> {
@@ -92,6 +96,8 @@ fn definitions() -> Value {
         },
         "limit": {"type": "integer", "minimum": 1, "maximum": 200},
         "offset": {"type": "integer", "minimum": 0},
+        "paginate": {"type": "boolean", "description": "Start a search snapshot and return a cursor for subsequent pages."},
+        "cursor": {"type": "string", "description": "The previous page's next_cursor. Pass only cursor and an optional limit."},
         "sort": {"enum": ["name", "path", "size", "date", "relevance"]},
         "descending": {"type": "boolean"},
         "case_sensitive": {"type": "boolean"},
@@ -109,7 +115,14 @@ fn definitions() -> Value {
     props["types"] = json!({"enum":["text","office","pdf","all","custom"]});
     props["extensions"] =
         json!({"type":"string","description":"Semicolon-separated list for the custom preset"});
-    json!({"tools":[names,tool("search_content","Read matching text, Office, or PDF files locally, using the current user's permissions.",props,json!(["text"])),tool("index_status","Inspect configured roots, index availability, and engine state.",json!({}),json!([]))]})
+    let mut content = tool(
+        "search_content",
+        "Read matching text, Office, or PDF files locally, using the current user's permissions.",
+        props,
+        json!([]),
+    );
+    content["inputSchema"]["anyOf"] = json!([{"required":["text"]},{"required":["cursor"]}]);
+    json!({"tools":[names,content,tool("index_status","Inspect configured roots, index availability, and engine state.",json!({}),json!([]))]})
 }
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -121,6 +134,8 @@ struct Args {
     extensions: String,
     limit: Option<u64>,
     offset: u64,
+    paginate: bool,
+    cursor: Option<String>,
     sort: String,
     descending: bool,
     case_sensitive: bool,
@@ -137,6 +152,7 @@ struct CachedIndex {
 
 struct SearchCache {
     index: Arc<Mutex<Option<CachedIndex>>>,
+    pages: Arc<Sessions>,
     wake: mpsc::SyncSender<()>,
 }
 
@@ -145,6 +161,8 @@ impl SearchCache {
         let index = Arc::new(Mutex::new(None::<CachedIndex>));
         let (wake, events) = mpsc::sync_channel(1);
         let idle_index = index.clone();
+        let pages = Arc::new(Sessions::default());
+        let idle_pages = pages.clone();
         std::thread::Builder::new().spawn(move || {
             loop {
                 let wait = {
@@ -159,7 +177,7 @@ impl SearchCache {
                         .as_ref()
                         .map(|entry| CACHE_IDLE.saturating_sub(entry.last_used.elapsed()))
                 };
-                if let Some(wait) = wait {
+                if let Some(wait) = [wait, idle_pages.reap()].into_iter().flatten().min() {
                     if events.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Disconnected) {
                         break;
                     }
@@ -168,7 +186,7 @@ impl SearchCache {
                 }
             }
         })?;
-        Ok(Self { index, wake })
+        Ok(Self { index, pages, wake })
     }
 
     fn view(
@@ -194,12 +212,39 @@ impl SearchCache {
     }
 }
 
-fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &SearchCache) -> Result<Value> {
+struct Query {
+    db: rusqlite::Connection,
+    path: PathBuf,
+    text: String,
+    options: search::Options,
+}
+
+impl Query {
+    fn stream(
+        &self,
+        c: &Config,
+        cache: &SearchCache,
+        cancel: Arc<AtomicBool>,
+        end: Option<u64>,
+        mut emit: impl FnMut(i64) -> Result<()>,
+    ) -> Result<u64> {
+        if let Some(query) = search_cache::Names::query(&self.text, &self.options)
+            && let Some(view) = cache.view(&self.db, self.path.clone(), c)
+            && view.stream(&self.db, &query, &self.options, &cancel, 48, end, &mut emit)?
+        {
+            return Ok(0);
+        }
+        let plan = search::plan(&self.db, &self.text, &self.options, end)?;
+        Ok(search::stream(&self.db, &plan, cancel, emit)?.3)
+    }
+}
+
+fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Result<Value> {
     ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
     let name = params["name"].as_str().context("Expected tool name")?;
     let value = params.get("arguments").cloned().unwrap_or(json!({}));
-    let c = Config::load()?;
     if name == "index_status" {
+        let c = Config::load()?;
         ensure!(value == json!({}), "index_status takes no arguments");
         let state =
             std::fs::read_to_string(crate::config::home()?.join("engine.txt")).unwrap_or_default();
@@ -212,10 +257,29 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &SearchCache) -> Result<
             }
         };
     }
-    let a: Args = serde_json::from_value(value)?;
+    let name = match name {
+        "search_files" => "search_files",
+        "search_content" => "search_content",
+        _ => anyhow::bail!("Unknown tool"),
+    };
+    let a: Args = serde_json::from_value(value.clone())?;
     let limit = a.limit.unwrap_or(50);
     ensure!((1..=200).contains(&limit), "limit must be 1–200");
+    if let Some(cursor) = a.cursor {
+        ensure!(
+            value.as_object().is_some_and(|args| args
+                .keys()
+                .all(|key| matches!(key.as_str(), "cursor" | "limit"))),
+            "Pass only cursor and an optional limit for the next page"
+        );
+        return cache.pages.page(name, &cursor, limit as usize, &cancel);
+    }
+    ensure!(
+        !a.paginate || a.offset == 0,
+        "Start a cursor search at offset zero"
+    );
     let end = a.offset.checked_add(limit + 1).context("Offset overflow")?;
+    let c = Config::load()?;
     let folder = a
         .folder
         .map(|folder| {
@@ -226,20 +290,18 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &SearchCache) -> Result<
             Ok::<_, anyhow::Error>(std::path::absolute(folder)?)
         })
         .transpose()?;
-    let content = match name {
-        "search_files" => {
-            ensure!(
-                folder.is_some() || !a.query.trim().is_empty(),
-                "Enter a filename query or folder"
-            );
-            None
-        }
-        "search_content" => Some(search::ContentSearch::Preset(Request {
+    let content = if name == "search_content" {
+        Some(search::ContentSearch::Preset(Request {
             text: a.text,
             types: a.types,
             extensions: a.extensions,
-        })),
-        _ => anyhow::bail!("Unknown tool"),
+        }))
+    } else {
+        ensure!(
+            folder.is_some() || !a.query.trim().is_empty(),
+            "Enter a filename query or folder"
+        );
+        None
     };
     let opts = search::Options {
         case: a.case_sensitive,
@@ -247,20 +309,61 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &SearchCache) -> Result<
         sort: a.sort,
         desc: a.descending,
         content,
+        document_cache_mib: Some(c.document_cache_mib()),
         folder,
         ..Default::default()
     };
     let start = Instant::now();
-    let path = index::active(&c)?;
-    let db = index::reader_at(&c, &path)?;
+    let (path, db) = index::active_reader(&c)?;
     db.execute_batch("BEGIN")?;
+    let revision = Revision {
+        generation: path
+            .file_name()
+            .context("Invalid generation")?
+            .to_string_lossy()
+            .into_owned(),
+        revision: index::search_revision(&db)?,
+    };
+    let query = Query {
+        db,
+        path,
+        text: a.query,
+        options: opts,
+    };
+    if a.paginate {
+        let snapshot = cache.pages.start(name)?;
+        snapshot.set_revision(revision);
+        let writer = snapshot.clone();
+        let writer_cache = cache.clone();
+        let _ = cache.wake.try_send(());
+        let job = std::thread::Builder::new().spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let mut parents = HashMap::new();
+                query.stream(&c, &writer_cache, writer.cancel.clone(), None, |id| {
+                    if parents.len() >= 1024 {
+                        parents.clear();
+                    }
+                    writer.push(&search::page_hit(&query.db, id, &mut parents)?.json())
+                })
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Search request failed unexpectedly")));
+            writer.finish(result);
+        });
+        let page = job
+            .map_err(anyhow::Error::from)
+            .and_then(|_| snapshot.page(0, limit as usize, &cancel));
+        if page.is_err() {
+            cache.pages.remove(&snapshot);
+        }
+        return page;
+    }
     let mut results = Vec::new();
     let mut n = 0;
     let mut bytes = 0;
     let mut parents = HashMap::new();
-    let mut emit = |id| {
-        if n >= a.offset && results.len() < limit as usize && bytes < 512 * 1024 {
-            let h = search::page_hit(&db, id, &mut parents)?;
+    let emit = |id| {
+        if n >= a.offset && results.len() < limit as usize && bytes < PAGE_BYTES {
+            let h = search::page_hit(&query.db, id, &mut parents)?;
             let item = h.json();
             bytes += serde_json::to_vec(&item)?.len();
             results.push(item);
@@ -268,24 +371,11 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &SearchCache) -> Result<
         n += 1;
         Ok(())
     };
-    let saved = search_cache::Names::query(&a.query, &opts)
-        .and_then(|query| Some((cache.view(&db, path, &c)?, query)));
-    let cached = match saved {
-        Some((view, query)) => {
-            view.stream(&db, &query, &opts, &cancel, 48, Some(end), &mut emit)?
-        }
-        None => false,
-    };
-    let skipped = if cached {
-        0
-    } else {
-        let plan = search::plan(&db, &a.query, &opts, Some(end))?;
-        search::stream(&db, &plan, cancel.clone(), emit)?.3
-    };
+    let skipped = query.stream(&c, cache, cancel.clone(), Some(end), emit)?;
     ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
     let next = a.offset + results.len() as u64;
     Ok(
-        json!({"results":results,"next_offset":if n>next{Some(next)}else{None},"skipped_files":skipped,"elapsed_ms":start.elapsed().as_secs_f64()*1000.}),
+        json!({"results":results,"next_offset":if n>next{Some(next)}else{None},"index_generation":revision.generation,"index_revision":revision.revision,"skipped_files":skipped,"elapsed_ms":start.elapsed().as_secs_f64()*1000.}),
     )
 }
 fn send(v: Value) -> Result<()> {
@@ -326,6 +416,7 @@ pub fn run() -> Result<()> {
     let mut jobs = Vec::new();
     let result = run_session(&active, &cache, &closing, &mut jobs);
     closing.store(true, Ordering::Relaxed);
+    cache.pages.clear();
     finish_requests(&active, jobs);
     result
 }

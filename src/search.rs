@@ -109,6 +109,7 @@ pub struct Options {
     pub exclude_hidden: bool,
     pub folder: Option<PathBuf>,
     pub content: Option<ContentSearch>,
+    pub document_cache_mib: Option<u32>,
 }
 pub struct Plan {
     pub sql: String,
@@ -709,6 +710,8 @@ pub(crate) fn folder_candidates(
 
 pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> Result<Plan> {
     ensure!(query.len() <= 16384, "Query too long");
+    let document_cache_mib = opt.document_cache_mib
+        .unwrap_or(crate::config::Config::DEFAULT_DOCUMENT_CACHE_MIB);
     let tri = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='grams')",
         [],
@@ -766,7 +769,7 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
                 }
             };
             cond = format!("({filter}) AND ({cond})");
-            Some(content::Filter::new(text, opt.case, opt.word)?)
+            Some(content::Filter::new(text, opt.case, opt.word, document_cache_mib)?)
         }
         request => {
             if !(files && folders) {
@@ -789,7 +792,7 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
                     content::Scope::Custom(extensions) => c.file_extensions(extensions),
                 };
                 cond = format!("({filter}) AND ({cond})");
-                Some(content::Filter::new(&req.text, opt.case, opt.word)?)
+                Some(content::Filter::new(&req.text, opt.case, opt.word, document_cache_mib)?)
             } else {
                 None
             }
@@ -917,9 +920,14 @@ pub fn stream(
     db: &Connection,
     plan: &Plan,
     cancel: Arc<AtomicBool>,
-    emit: impl FnMut(i64) -> Result<()>,
+    mut emit: impl FnMut(i64) -> Result<()>,
 ) -> Result<(u64, Option<Span>, Span, u64)> {
-    stream_until_ready(db, plan, cancel, None, emit)
+    stream_until_ready(db, plan, cancel, None, false, |id| {
+        if let Some(id) = id {
+            emit(id)?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn stream_until_ready(
@@ -927,7 +935,8 @@ pub(crate) fn stream_until_ready(
     plan: &Plan,
     cancel: Arc<AtomicBool>,
     ready: Option<Box<dyn Fn() -> bool + Send>>,
-    mut emit: impl FnMut(i64) -> Result<()>,
+    body_as_completed: bool,
+    mut emit: impl FnMut(Option<i64>) -> Result<()>,
 ) -> Result<(u64, Option<Span>, Span, u64)> {
     let start = Instant::now();
     let watch_cache = ready.is_some();
@@ -939,10 +948,22 @@ pub(crate) fn stream_until_ready(
     let mut n = 0;
     let mut first = None;
     let mut skipped = 0;
-    let mut visit = |id, matched: Result<bool>| -> Result<bool> {
+    let update_interval = std::time::Duration::from_millis(20);
+    let mut update_at = start + update_interval;
+    let mut visit = |event: Option<(i64, Result<bool>)>| -> Result<bool> {
         if cancel.load(Ordering::Relaxed) {
             bail!("Cancelled")
         }
+        if body_as_completed {
+            let now = Instant::now();
+            if now >= update_at {
+                emit(None)?;
+                update_at = now + update_interval;
+            }
+        }
+        let Some((id, matched)) = event else {
+            return Ok(true);
+        };
         match matched {
             Ok(true) => {}
             Ok(false) => return Ok(true),
@@ -959,7 +980,7 @@ pub(crate) fn stream_until_ready(
                 db.progress_handler(1024, Some(move || flag.load(Ordering::Relaxed)));
             }
         }
-        emit(id)?;
+        emit(Some(id))?;
         n += 1;
         Ok(plan.limit.is_none_or(|limit| n < limit))
     };
@@ -977,6 +998,7 @@ pub(crate) fn stream_until_ready(
                 body,
                 plan.check_hidden_on_disk,
                 &cancel,
+                body_as_completed,
                 &mut visit,
             )?;
         } else {
@@ -992,13 +1014,25 @@ pub(crate) fn stream_until_ready(
                 } else {
                     Ok(true)
                 };
-                if !visit(id, matched)? {
+                if !visit(Some((id, matched)))? {
                     break;
                 }
             }
         }
     }
     Ok((n, first, start.elapsed(), skipped))
+}
+
+pub(crate) fn ordered_content_matches(
+    db: &Connection,
+    mut emit: impl FnMut(i64) -> Result<()>,
+) -> Result<()> {
+    let mut stmt = db.prepare("SELECT id FROM temp.content_matches ORDER BY seq")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        emit(row.get(0)?)?;
+    }
+    Ok(())
 }
 #[derive(Serialize, Clone, PartialEq, Eq)]
 pub struct Hit {
@@ -1120,6 +1154,7 @@ mod tests {
             &plan,
             Default::default(),
             Some(Box::new(move || check.load(Ordering::Relaxed))),
+            false,
             |_| {
                 ready.store(true, Ordering::Relaxed);
                 Ok(())
@@ -1135,6 +1170,7 @@ mod tests {
             &sorted,
             Default::default(),
             Some(Box::new(|| true)),
+            false,
             |_| panic!("The preload should interrupt SQLite before it emits the first row"),
         )
         .unwrap_err();

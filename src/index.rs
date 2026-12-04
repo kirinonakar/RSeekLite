@@ -47,7 +47,58 @@ fn tune(db: &Connection, c: &Config) -> Result<()> {
 }
 
 pub fn reader(c: &Config) -> Result<Connection> {
-    reader_at(c, &active(c)?)
+    Ok(active_reader(c)?.1)
+}
+
+pub fn active_reader(c: &Config) -> Result<(PathBuf, Connection)> {
+    open_active(|| active(c), |path| reader_at(c, path))
+}
+
+fn open_active<T>(
+    active: impl Fn() -> Result<PathBuf>,
+    open: impl Fn(&Path) -> Result<T>,
+) -> Result<(PathBuf, T)> {
+    let mut path = active()?;
+    for _ in 0..2 {
+        match open(&path) {
+            Ok(reader) => return Ok((path, reader)),
+            Err(error) => match active() {
+                Ok(next) if next != path => path = next,
+                _ => return Err(error),
+            },
+        }
+    }
+    let reader = open(&path)?;
+    Ok((path, reader))
+}
+
+#[cfg(test)]
+#[test]
+fn active_reader_reopens_a_replaced_generation() {
+    use std::cell::Cell;
+
+    let published = Cell::new("files-old.db");
+    let (path, value) = open_active(
+        || Ok(PathBuf::from(published.get())),
+        |path| {
+            if path == Path::new("files-old.db") {
+                published.set("files-new.db");
+                return Err(io::Error::from(io::ErrorKind::NotFound).into());
+            }
+            Ok(42)
+        },
+    )
+    .unwrap();
+    assert_eq!(path, Path::new("files-new.db"));
+    assert_eq!(value, 42);
+
+    let attempts = Cell::new(0);
+    let error = open_active(|| Ok(path.clone()), |_| {
+        attempts.set(attempts.get() + 1);
+        Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied).into())
+    }).unwrap_err();
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::PermissionDenied);
 }
 
 #[derive(Debug, PartialEq, Eq)]

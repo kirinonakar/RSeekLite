@@ -1,13 +1,9 @@
 use super::Cancellation;
 use anyhow::{Result, ensure};
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, content::Content};
-use std::{
-    collections::HashMap,
-    fs::File,
-    io::Read,
-};
+use std::{collections::HashMap, fs::File, io::Read};
 
-const FILE_LIMIT: usize = 1 << 30;
+pub(super) const FILE_LIMIT: u64 = 1 << 30;
 const STREAM_LIMIT: usize = 16 << 20;
 const FONT_LIMIT: usize = 4 << 20;
 const DOCUMENT_LIMIT: usize = 128 << 20;
@@ -15,12 +11,8 @@ const DOCUMENT_LIMIT: usize = 128 << 20;
 pub(super) fn matches(
     mut file: &File,
     cancel: &Cancellation<'_>,
-    mut visit: impl FnMut(&str) -> bool,
+    visit: impl FnMut(&str) -> bool,
 ) -> Result<bool> {
-    ensure!(
-        file.metadata()?.len() <= FILE_LIMIT as u64,
-        "PDF file too large"
-    );
     let mut bytes = Vec::new();
     let mut buffer = [0; 64 * 1024];
     loop {
@@ -29,14 +21,61 @@ pub(super) fn matches(
         if count == 0 {
             break;
         }
-        ensure!(bytes.len() + count <= FILE_LIMIT, "PDF file too large");
+        ensure!(
+            (bytes.len() + count) as u64 <= super::worker::ISOLATION_THRESHOLD,
+            "PDF grew during the search"
+        );
         bytes.extend_from_slice(&buffer[..count]);
     }
-    let mut pdf = Document::load_mem_with_options(
+    let pdf = Document::load_mem_with_options(
         &bytes,
         LoadOptions::with_max_decompressed_size(STREAM_LIMIT),
     )?;
     drop(bytes);
+    scan(pdf, cancel, visit)
+}
+
+pub(super) fn matches_mapped(
+    file: &File,
+    cancel: &Cancellation<'_>,
+    visit: impl FnMut(&str) -> bool,
+) -> Result<bool> {
+    let len = file.metadata()?.len();
+    ensure!((1..=FILE_LIMIT).contains(&len), "Invalid PDF size");
+    // The parent opened this handle with read-only sharing before duplicating it.
+    let bytes = unsafe { memmap2::MmapOptions::new().len(len as usize).map(file)? };
+    let mut options = LoadOptions::with_max_decompressed_size(STREAM_LIMIT);
+    options.filter = Some(text_objects);
+    let mut pdf = Document::load_mem_with_options(&bytes, options)?;
+    // lopdf only attempts its secondary page-tree recovery on an unfiltered load.
+    if pdf.page_iter().next().is_none() {
+        pdf = Document::load_mem_with_options(
+            &bytes,
+            LoadOptions::with_max_decompressed_size(STREAM_LIMIT),
+        )?;
+    }
+    drop(bytes);
+    scan(pdf, cancel, visit)
+}
+
+fn text_objects(id: ObjectId, object: &mut Object) -> Option<(ObjectId, Object)> {
+    if let Object::Stream(stream) = object {
+        if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Image") {
+            return None;
+        }
+        // Streams are always indirect objects. lopdf retains the original
+        // stream, so the returned value only signals that it should be kept.
+        return Some((id, Object::Null));
+    }
+    // Compressed non-stream objects use the value returned from the filter.
+    Some((id, object.clone()))
+}
+
+fn scan(
+    mut pdf: Document,
+    cancel: &Cancellation<'_>,
+    mut visit: impl FnMut(&str) -> bool,
+) -> Result<bool> {
     if pdf.is_encrypted() {
         cancel.check()?;
         pdf.decrypt("")?;

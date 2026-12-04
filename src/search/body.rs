@@ -3,7 +3,7 @@ use crate::content::{Cancellation, Filter};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Rows};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
@@ -51,7 +51,7 @@ impl Drop for ScanSlot {
 
 struct Job {
     path: PathBuf,
-    answer: mpsc::Sender<Result<bool>>,
+    sequence: i64,
 }
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
@@ -153,7 +153,8 @@ pub(super) fn stream(
     filter: &Filter,
     exclude_hidden: bool,
     cancel: &AtomicBool,
-    mut visit: impl FnMut(i64, Result<bool>) -> Result<bool>,
+    as_completed: bool,
+    mut visit: impl FnMut(Option<(i64, Result<bool>)>) -> Result<bool>,
 ) -> Result<()> {
     let workers = *WORKERS;
     let finished = AtomicBool::new(false);
@@ -162,14 +163,21 @@ pub(super) fn stream(
         finished: &finished,
     };
     let (send, jobs) = mpsc::channel::<Job>();
+    let (answer, results) = mpsc::channel();
     let jobs = Mutex::new(jobs);
     let mut candidates = Candidates::new(db, rows)?;
+    if as_completed {
+        db.execute_batch(
+            "CREATE TEMP TABLE content_matches(seq INTEGER PRIMARY KEY, id INTEGER NOT NULL);",
+        )?;
+    }
     let detach_at = Instant::now() + SNAPSHOT_INTERVAL;
-    let mut pending = VecDeque::with_capacity(workers * 2);
+    let mut pending = BTreeMap::new();
     let mut parents = HashMap::new();
+    let mut sequence = 0;
     let mut enqueue = |candidates: &mut Candidates<'_>,
                        send: &mpsc::Sender<Job>,
-                       pending: &mut VecDeque<_>|
+                       pending: &mut BTreeMap<i64, i64>|
      -> Result<()> {
         cancellation.check()?;
         if let Some(id) = candidates.next()? {
@@ -177,10 +185,10 @@ pub(super) fn stream(
                 parents.clear();
             }
             let path = page_path(db, id, &mut parents)?;
-            let (answer, result) = mpsc::channel();
-            send.send(Job { path, answer })
+            sequence += 1;
+            send.send(Job { path, sequence })
                 .context("Content search workers stopped")?;
-            pending.push_back((id, result));
+            pending.insert(sequence, id);
         }
         Ok(())
     };
@@ -191,10 +199,13 @@ pub(super) fn stream(
         for _ in 0..workers.min(pending.len()) {
             let mut scanner = filter.scanner();
             let (jobs, cancellation) = (&jobs, &cancellation);
+            let answer = answer.clone();
             scope.spawn(move || {
                 loop {
                     let job = jobs.lock().unwrap().recv();
-                    let Ok(Job { path, answer }) = job else { break };
+                    let Ok(Job { path, sequence }) = job else {
+                        break;
+                    };
                     let result =
                         ScanSlot::acquire(cancellation).and_then(|_slot| {
                             match catch_unwind(AssertUnwindSafe(|| {
@@ -207,37 +218,47 @@ pub(super) fn stream(
                                 }
                             }
                         });
-                    let _ = answer.send(result);
+                    let _ = answer.send((sequence, result));
                 }
             });
         }
+        drop(answer);
         let result = (|| {
-            // Waiting in candidate order preserves sort, result limits, and skipped-file counts.
-            while let Some((id, answer)) = pending.pop_front() {
-                let result = if candidates.rows.is_none() {
-                    answer.recv().context("Content search worker stopped")?
+            let mut buffered = BTreeMap::new();
+            while let Some((&first, _)) = pending.first_key_value() {
+                cancellation.check()?;
+                if candidates.rows.is_some() && Instant::now() >= detach_at {
+                    candidates.detach(Some(pending.values().copied()), &cancellation)?;
+                }
+                let (sequence, result) = if let Some(result) = buffered.remove(&first) {
+                    (first, result)
                 } else {
-                    let remaining = detach_at.saturating_duration_since(Instant::now());
-                    let ready = if remaining.is_zero() {
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    } else {
-                        answer.recv_timeout(remaining)
-                    };
-                    match ready {
+                    match results.recv_timeout(Duration::from_millis(20)) {
                         Ok(result) => result,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let queued =
-                                std::iter::once(id).chain(pending.iter().map(|(id, _)| *id));
-                            candidates.detach(Some(queued), &cancellation)?;
-                            answer.recv().context("Content search worker stopped")?
+                            if as_completed {
+                                visit(None)?;
+                            }
+                            continue;
                         }
-                        Err(e) => return Err(e).context("Content search worker stopped"),
+                        Err(error) => return Err(error).context("Content search workers stopped"),
                     }
                 };
+                if !as_completed && sequence != first {
+                    buffered.insert(sequence, result);
+                    continue;
+                }
+                let id = pending
+                    .remove(&sequence)
+                    .context("Unexpected parser result")?;
                 let matched = matches!(&result, Ok(true));
-                let more = visit(id, result)?;
+                let more = visit(Some((id, result)))?;
                 if matched {
                     candidates.keep_result(id)?;
+                    if as_completed {
+                        db.prepare_cached("INSERT INTO temp.content_matches VALUES(?,?)")?
+                            .execute((sequence, id))?;
+                    }
                 }
                 if !more {
                     break;

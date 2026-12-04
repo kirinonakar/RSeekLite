@@ -215,11 +215,11 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
         }
         "--status" => {
             let c = config::Config::load()?;
-            let db = index::reader(&c)?;
+            let (path, db) = index::active_reader(&c)?;
             let count: i64 = db.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
             println!(
                 "{}",
-                serde_json::json!({"records":count,"version":index::VERSION,"database":index::active(&c)?,"roots":c.targets,"ntfs_service":ntfs::service::available(),"index_sources":index::sources(&db)?,"journal_volumes":db.query_row("SELECT count(*) FROM volume",[],|r|r.get::<_,i64>(0))?,"engine":std::fs::read_to_string(config::home()?.join("engine.txt")).unwrap_or_default()})
+                serde_json::json!({"records":count,"version":index::VERSION,"database":path,"roots":c.targets,"ntfs_service":ntfs::service::available(),"index_sources":index::sources(&db)?,"journal_volumes":db.query_row("SELECT count(*) FROM volume",[],|r|r.get::<_,i64>(0))?,"engine":std::fs::read_to_string(config::home()?.join("engine.txt")).unwrap_or_default()})
             );
         }
         "--compact-index" => {
@@ -306,8 +306,8 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 opt.content = Some(search::ContentSearch::Preset(body));
             }
             let c = config::Config::load()?;
-            let path = index::active(&c)?;
-            let db = index::reader_at(&c, &path)?;
+            opt.document_cache_mib = Some(c.document_cache_mib());
+            let (path, db) = index::active_reader(&c)?;
             db.execute_batch("BEGIN")?;
             let mut w = io::BufWriter::new(io::stdout().lock());
             let mut first = true;
@@ -370,6 +370,14 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
 }
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, ext] = args.as_slice()
+        && command == "--document-worker"
+    {
+        if ext.to_str().is_none_or(|ext| content::run_worker(ext).is_err()) {
+            std::process::exit(1);
+        }
+        return;
+    }
     let gui = args.is_empty()
         || args
             .iter()

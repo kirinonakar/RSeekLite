@@ -13,6 +13,7 @@ mod biff;
 mod hwp_legacy;
 mod rtf;
 const PART: usize = 48 << 20;
+pub(super) const FILE_LIMIT: u64 = 512 << 20;
 struct Scan<'a, F> {
     cancel: &'a Cancellation<'a>,
     visit: F,
@@ -490,7 +491,7 @@ pub(super) fn matches(
     visit: impl FnMut(&str) -> bool,
 ) -> Result<bool> {
     ensure!(
-        file.metadata()?.len() <= 512 << 20,
+        file.metadata()?.len() <= FILE_LIMIT,
         "Office container exceeds 512 MiB"
     );
     let mut s = Scan {
