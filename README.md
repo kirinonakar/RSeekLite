@@ -16,7 +16,7 @@ Fast, lightweight Windows file search built with Rust and Slint, designed for mi
 
 ## Download
 
-RSeekLite can be packaged as the portable `RSeekLite.exe` or the per-user `RSeekLite-Setup-x64.exe` installer. [GitHub Releases](https://github.com/kirinonakar/RSeekLite/releases) · [Build from source](#build)
+You can download the latest version from the [Releases Page](https://github.com/kirinonakar/RSeekLite/releases).
 
 Run the application to build the index. Standard indexing requires no administrator rights. Press **Ctrl+Alt+Space** to open search and **Esc** to return to the tray.
 
