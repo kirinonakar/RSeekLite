@@ -27,7 +27,7 @@ const HELP:&str="RSeekLite — Fast file search. Minimal memory. Powered by Rust
 RSeekLite [--tray | --ui] [--data-dir DIRECTORY]
 RSeekLite --search-folder DIRECTORY  Open the search window scoped to a folder
 RSeekLite --search QUERY [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date] [--desc]
-RSeekLite --reindex [--root PATH ...] | --compact-index | --indexer | --status | --quit
+RSeekLite --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
 RSeekLite --content TEXT [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
 RSeekLite --install-service | --uninstall-service
 RSeekLite --indexer                  One-shot elevated NTFS indexing
@@ -105,7 +105,9 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             index::temp_dir()?;
             let c = config::Config::load()?;
             watcher::status("Indexing NTFS");
-            let result = index::rebuild(&c, |n| watcher::status(&format!("Indexing {n}")));
+            let result = index::rebuild(&c, ntfs::ScanMethod::Mft, |n| {
+                watcher::status(&format!("Indexing {n}"))
+            });
             match &result {
                 Ok(_) => {
                     watcher::status("Ready");
@@ -165,12 +167,22 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
         "--reindex" => {
             let mut c = config::Config::load()?;
             let mut roots = vec![];
+            let mut method = ntfs::ScanMethod::Directory;
             let mut rest = args[1..].iter();
             while let Some(k) = rest.next() {
-                ensure!(k == "--root", "Unknown indexing option");
-                roots.push(std::path::absolute(
-                    rest.next().context("--root requires a directory")?,
-                )?);
+                if k == "--root" {
+                    roots.push(std::path::absolute(
+                        rest.next().context("--root requires a directory")?,
+                    )?);
+                } else if k == "--scan" {
+                    method = match rest.next().and_then(|v| v.to_str()) {
+                        Some("mft") => ntfs::ScanMethod::Mft,
+                        Some("directory") => ntfs::ScanMethod::Directory,
+                        _ => anyhow::bail!("--scan requires mft or directory"),
+                    };
+                } else {
+                    anyhow::bail!("Unknown indexing option");
+                }
             }
             if !roots.is_empty() {
                 c.roots = roots;
@@ -182,7 +194,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 println!("{}", serde_json::json!({"queued":true}));
                 return Ok(());
             }
-            let n = index::rebuild(&c, |_| {})?;
+            let n = index::rebuild(&c, method, |_| {})?;
             watcher::status("Ready");
             watcher::index_changed();
             if !args[1..].is_empty() {

@@ -312,16 +312,29 @@ impl Compiler<'_> {
         self.args.push(v.into());
         format!("?{}", self.args.len())
     }
-    fn file_extensions(&mut self, extensions: impl IntoIterator<Item = impl AsRef<str>>) -> String {
-        let values = extensions
+    fn extension_args(&mut self, extensions: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+        extensions
             .into_iter()
             .map(|ext| self.arg(ext.as_ref().to_owned()))
             .collect::<Vec<_>>()
-            .join(",");
+            .join(",")
+    }
+    fn file_extensions(&mut self, extensions: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+        let values = self.extension_args(extensions);
         if values.is_empty() {
             return "0".into();
         }
         format!("(f.attr & 16)=0 AND f.ext IN ({values})")
+    }
+    fn exclude_extensions(
+        &mut self,
+        extensions: impl IntoIterator<Item = &'static str>,
+    ) -> String {
+        let values = self.extension_args(extensions);
+        format!("(f.ext IS NULL OR f.ext NOT IN ({values}))")
+    }
+    fn content_text(&mut self) -> String {
+        self.exclude_extensions(content::OFFICE.split_whitespace().chain(["pdf"]))
     }
     fn term(&mut self, term: &str) -> Result<String> {
         let (key, v) = term.split_once(':').unwrap_or(("", term));
@@ -584,14 +597,20 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
     let FileTypes {
         files,
         folders,
-        mut extensions,
+        extensions,
     } = FileTypes::from_filters(&opt.files)?;
     let body = match &opt.content {
         Some(ContentSearch::SelectedTypes(text)) => {
-            if files {
-                extensions.extend(content::supported_extensions().map(str::to_owned));
-            }
-            let filter = c.file_extensions(&extensions);
+            let filter = if files {
+                "1".to_owned()
+            } else {
+                let named = c.file_extensions(&extensions);
+                if opt.files.iter().any(|filter| matches!(filter, FileFilter::Text)) {
+                    format!("({named}) OR ({})", c.content_text())
+                } else {
+                    named
+                }
+            };
             cond = format!("({filter}) AND ({cond})");
             Some(content::Filter::new(text, opt.case, opt.word)?)
         }
@@ -608,7 +627,13 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
                 cond = format!("({filter}) AND ({cond})");
             }
             if let Some(ContentSearch::Preset(req)) = request {
-                let filter = c.file_extensions(req.file_extensions()?);
+                let filter = match req.scope()? {
+                    content::Scope::Text => c.content_text(),
+                    content::Scope::Office => c.file_extensions(content::OFFICE.split_whitespace()),
+                    content::Scope::Pdf => c.file_extensions(["pdf"]),
+                    content::Scope::All => "1".to_owned(),
+                    content::Scope::Custom(extensions) => c.file_extensions(extensions),
+                };
                 cond = format!("({filter}) AND ({cond})");
                 Some(content::Filter::new(&req.text, opt.case, opt.word)?)
             } else {
@@ -616,6 +641,10 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
             }
         }
     };
+    if body.is_some() {
+        let nonbinary = c.exclude_extensions(content::BINARY.split_whitespace());
+        cond = format!("(f.attr & 16)=0 AND {nonbinary} AND ({cond})");
+    }
     let check_hidden_on_disk = opt.exclude_hidden && !index::has_stored_attributes(db)?;
     if opt.exclude_hidden {
         cond = format!("({cond}) AND (f.attr & 2)=0");

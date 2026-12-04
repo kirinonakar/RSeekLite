@@ -1,4 +1,4 @@
-The HWP 2.x/3.0 reader includes material adapted from rdocs2md.
+The HWP 2.x/3.0 and RTF readers include material adapted from rdocs2md.
 
 MIT License
 

@@ -6,6 +6,7 @@ use std::{
     collections::HashSet,
     ffi::OsStr,
     io::{BufReader, BufWriter, Read, Write},
+    os::windows::ffi::OsStrExt,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
@@ -474,6 +475,32 @@ fn frame(w: &mut impl Write, kind: u8, frn: u64, reason: u32, p: &Path) -> Resul
     w.write_all(&raw)?;
     Ok(())
 }
+
+fn entry_frame(
+    w: &mut impl Write,
+    bytes: &mut Vec<u8>,
+    name: &OsStr,
+    id: u64,
+    attr: u32,
+    metadata: [i64; 3],
+) -> Result<()> {
+    bytes.clear();
+    bytes.push(3);
+    bytes.extend_from_slice(&id.to_le_bytes());
+    bytes.extend_from_slice(&attr.to_le_bytes());
+    bytes.extend_from_slice(&[0; 4]);
+    for unit in name.encode_wide() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let len = bytes.len() - 17;
+    ensure!(len <= 65534, "Entry name too long");
+    bytes[13..17].copy_from_slice(&(len as u32).to_le_bytes());
+    for value in metadata {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    w.write_all(bytes)?;
+    Ok(())
+}
 // Enumerate each authorized directory once to capture all hard-link names,
 // 64-bit references, sizes and dates missing from USN_RECORD_V2.
 fn entries(
@@ -536,6 +563,106 @@ fn entries(
         }
     }
 }
+
+fn mft_directories(vol: &File) -> Result<HashSet<u64>> {
+    let mut ids = HashSet::new();
+    let mut cursor = 0u64;
+    let mut buffer = vec![0; 1024 * 1024];
+    let mut args = [0; 24];
+    args[16..].copy_from_slice(&i64::MAX.to_le_bytes());
+    loop {
+        args[..8].copy_from_slice(&cursor.to_le_bytes());
+        let size = match ioctl(vol, FSCTL_ENUM_USN_DATA, &args, &mut buffer) {
+            Ok(size) => size,
+            Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => return Ok(ids),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            size >= 8 && u64at(&buffer, 0) > cursor,
+            "MFT cursor stalled"
+        );
+        cursor = u64at(&buffer, 0);
+        record_bytes(&buffer[8..size], |record| {
+            let attr = u32at(record, 52);
+            if attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                == FILE_ATTRIBUTE_DIRECTORY
+            {
+                ids.insert(u64at(record, 8));
+            }
+            Ok(())
+        })?;
+    }
+}
+
+fn stream_mft_entries(
+    root: &Path,
+    volume: u32,
+    directories: &HashSet<u64>,
+    w: &mut impl Write,
+) -> Result<()> {
+    let mut pending = vec![(root.to_owned(), None)];
+    let mut buffer = vec![0u64; 8192];
+    let mut message = Vec::with_capacity(512);
+    while let Some((path, expected_id)) = pending.pop() {
+        let opened = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path);
+        let dir = match opened {
+            Ok(dir) => dir,
+            Err(e)
+                if expected_id.is_some()
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The caller already opened the directory. Verify that the path still names
+        // the file enumerated by its parent and that it belongs to the chosen volume.
+        if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        if info.dwVolumeSerialNumber != volume
+            || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                != FILE_ATTRIBUTE_DIRECTORY
+            || expected_id.is_some_and(|value| value != id)
+        {
+            ensure!(expected_id.is_some(), "MFT root changed");
+            continue;
+        }
+        frame(w, 1, id, 0, &path)?;
+        let result = entries(&dir, &mut buffer, |name, id, attr, metadata| {
+            entry_frame(w, &mut message, name, id, attr, metadata)?;
+            if attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                == FILE_ATTRIBUTE_DIRECTORY
+                && directories.contains(&id)
+            {
+                pending.push((path.join(name), Some(id)));
+            }
+            Ok(())
+        });
+        if let Err(e) = result
+            && !(expected_id.is_some()
+                && e.downcast_ref::<io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    )
+                }))
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 fn initial_error(pipe: &mut File, message: &str) -> Result<()> {
     let msg = message.as_bytes();
     let len = msg.len().min(4096);
@@ -594,65 +721,15 @@ fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> 
     for v in [j.serial, j.id, j.first, j.next] {
         w.write_all(&v.to_le_bytes())?;
     }
-    let mut buf = vec![0; 262144];
-    let mut seen = HashMap::<u64, Option<PathBuf>>::new();
     if op == b'E' {
-        let mut pos = 0u64;
-        let mut directory_buffer = vec![0u64; 8192];
-        loop {
-            let mut args = [0; 24];
-            args[..8].copy_from_slice(&pos.to_le_bytes());
-            args[16..].copy_from_slice(&i64::MAX.to_le_bytes());
-            let n = match ioctl(&vol, FSCTL_ENUM_USN_DATA, &args, &mut buf) {
-                Ok(n) => n,
-                Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => break,
-                Err(e) => return Err(e.into()),
-            };
-            ensure!(n >= 8 && u64at(&buf, 0) > pos, "MFT cursor stalled");
-            pos = u64at(&buf, 0);
-            let mut verified = HashSet::new();
-            records(&buf[8..n], |r| {
-                if r.attr & FILE_ATTRIBUTE_DIRECTORY == 0
-                    || r.attr & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                {
-                    return Ok(());
-                }
-                let _client = AsClient::new(h)?;
-                let Ok(dir) = directory_handle(&vol, r.frn) else {
-                    return Ok(());
-                };
-                let (Ok(p), Ok(meta)) = (directory_path(&dir), dir.metadata()) else {
-                    return Ok(());
-                };
-                if !meta.is_dir()
-                    || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                    || p.parent().is_some_and(|parent| {
-                        verify_directory_path(parent, &mut verified).is_none()
-                    })
-                {
-                    return Ok(());
-                }
-                verified.insert(p.clone());
-                frame(&mut w, 1, r.frn, 0, &p)?;
-                if let Err(e) = entries(&dir, &mut directory_buffer, |name, id, attr, times| {
-                    frame(&mut w, 3, id, attr, Path::new(name))?;
-                    for v in times {
-                        w.write_all(&v.to_le_bytes())?;
-                    }
-                    Ok(())
-                }) && !e.downcast_ref::<io::Error>().is_some_and(|e| {
-                    matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                    )
-                }) {
-                    return Err(e);
-                }
-                Ok(())
-            })?;
-        }
+        let ids = mft_directories(&vol)?;
+        let _client = AsClient::new(h)?;
+        let root = PathBuf::from(format!("{}:\\", req[5] as char));
+        stream_mft_entries(&root, j.serial as u32, &ids, &mut w)?;
         cursor = j.next;
     } else if op == b'J' {
+        let mut buf = vec![0; 262144];
+        let mut seen = HashMap::<u64, Option<PathBuf>>::new();
         while cursor < j.next {
             let mut args = [0; 40];
             args[..8].copy_from_slice(&cursor.to_le_bytes());
@@ -1079,6 +1156,45 @@ pub(super) fn changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mft_listing_batches_follow_selected_directory_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (folder, file) in [("present", "listed.txt"), ("new", "not-yet-listed.txt")] {
+            let folder = root.join(folder);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join(file), b"payload").unwrap();
+        }
+        let handle = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(root)
+            .unwrap();
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        assert_ne!(
+            unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) },
+            0
+        );
+        let mut ids = HashSet::new();
+        entries(&handle, &mut [0; 8192], |name, id, _, _| {
+            if name == "present" {
+                ids.insert(id);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids.len(), 1);
+        let mut frames = Vec::new();
+        stream_mft_entries(root, info.dwVolumeSerialNumber, &ids, &mut frames).unwrap();
+        let includes = |name: &str| {
+            let name = index::raw(OsStr::new(name));
+            memchr::memmem::find(&frames, &name).is_some()
+        };
+        assert!(includes("listed.txt"));
+        assert!(!includes("not-yet-listed.txt"));
+    }
 
     #[test]
     fn initial_mft_stream_links_out_of_order_directories_and_keeps_file_metadata() {

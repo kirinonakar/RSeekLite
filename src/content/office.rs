@@ -11,6 +11,7 @@ use std::{
 use zip::ZipArchive;
 mod biff;
 mod hwp_legacy;
+mod rtf;
 const PART: usize = 48 << 20;
 struct Scan<'a, F> {
     cancel: &'a Cancellation<'a>,
@@ -497,6 +498,10 @@ pub(super) fn matches(
         visit,
         remaining: 128 << 20,
     };
+    if ext == "rtf" {
+        let bytes = s.read(file)?;
+        return rtf::matches(&bytes, &mut s);
+    }
     if ext == "hwp" {
         let mut signature = [0; 30];
         file.read_exact(&mut signature)?;

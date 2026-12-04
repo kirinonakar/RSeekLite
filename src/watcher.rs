@@ -355,7 +355,7 @@ fn invalid_journal_reconciles_existing_rows_in_place() {
         index_dir: Some(dir.path().join("index")),
         ..Config::default()
     };
-    index::rebuild(&c, |_| {}).unwrap();
+    index::rebuild(&c, ntfs::ScanMethod::Directory, |_| {}).unwrap();
     let db = index::writer(&c).unwrap();
     let root_id = index::find(&db, &c, &root).unwrap().unwrap();
     let existing_id = index::find(&db, &c, &existing).unwrap().unwrap();
@@ -566,6 +566,11 @@ fn session(
         let (_, migrated) = index::build_generation(
             &c,
             plan == index::GenerationPlan::MigrateOrRebuild,
+            if fast {
+                ntfs::ScanMethod::Mft
+            } else {
+                ntfs::ScanMethod::Directory
+            },
             |n| status(&format!("Indexing {n}")),
         )?;
         controls.building.store(false, Ordering::Release);

@@ -8,7 +8,7 @@ Fast, lightweight Windows file search built with Rust and Slint, designed for mi
 
 - Indexed filename and path search with live updates and optional NTFS USN journal support.
 - Low-memory system tray with a global search hotkey.
-- On-demand content search in text, source code, Office (DOC/DOCX, XLS/XLSX, PPT/PPTX), HWP/HWPX, OpenDocument (ODT/ODS/ODP), and PDF files with a text layer.
+- On-demand content search in text, source code, Office (DOC/DOCX, XLS/XLSX, PPT/PPTX, RTF), HWP/HWPX, OpenDocument (ODT/ODS/ODP), and PDF files with a text layer.
 - Regex, Boolean operators, metadata filters, folder scopes, saved searches, and TSV export.
 - Windows Explorer context menus, English/Korean UI, and light/dark themes.
 - CLI with JSON output and a built-in read-only MCP server for AI agents.

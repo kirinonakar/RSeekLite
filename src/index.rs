@@ -187,7 +187,7 @@ fn startup_retries_sharing_violations_and_recovers_corrupt_indexes() {
         ..Config::default()
     };
     assert_eq!(generation_plan(&c).unwrap(), GenerationPlan::MigrateOrRebuild);
-    rebuild(&c, |_| {}).unwrap();
+    rebuild(&c, crate::ntfs::ScanMethod::Directory, |_| {}).unwrap();
     let path = active(&c).unwrap();
     assert_eq!(generation_plan(&c).unwrap(), GenerationPlan::Keep);
 
@@ -844,8 +844,12 @@ pub fn signature(c: &Config) -> Result<String> {
         (&c.app_home, &c.index_store),
     ))?)
 }
-pub fn rebuild(c: &Config, progress: impl FnMut(u64)) -> Result<u64> {
-    Ok(build_generation(c, false, progress)?.0)
+pub fn rebuild(
+    c: &Config,
+    method: crate::ntfs::ScanMethod,
+    progress: impl FnMut(u64),
+) -> Result<u64> {
+    Ok(build_generation(c, false, method, progress)?.0)
 }
 fn migrate(c: &Config, tx: &Connection, progress: &mut impl FnMut(u64)) -> Result<Option<u64>> {
     let Ok(old) = reader(c) else { return Ok(None) };
@@ -922,6 +926,7 @@ fn migrate(c: &Config, tx: &Connection, progress: &mut impl FnMut(u64)) -> Resul
 pub fn build_generation(
     c: &Config,
     allow_migration: bool,
+    method: crate::ntfs::ScanMethod,
     mut progress: impl FnMut(u64),
 ) -> Result<(u64, bool)> {
     let before = active(c).ok();
@@ -985,7 +990,7 @@ pub fn build_generation(
                 continue;
             }
             tx.execute_batch("SAVEPOINT mft")?;
-            let result = crate::ntfs::build(&tx, c, p, |n| progress(total + n));
+            let result = crate::ntfs::build(&tx, c, p, method, |n| progress(total + n));
             use crate::ntfs::InitialScan;
             let (n, source, mft) = match result {
                 Ok(Some(InitialScan::Mft(n))) => {

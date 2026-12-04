@@ -2,7 +2,7 @@ use super::Cancellation;
 use crate::config::{DOCUMENT_CACHE_FILE, home};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
-use std::{fs::File, os::windows::io::AsRawHandle, path::Path, time::Duration};
+use std::{fs::File, io::Read, os::windows::io::AsRawHandle, path::Path, time::Duration};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
     GetFileInformationByHandleEx,
@@ -10,6 +10,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const PAGE_BYTES: usize = 4096;
 const LIMIT_BYTES: usize = 200 * 1024 * 1024;
+// The marker cannot be a legacy entry's initial text length under LIMIT_BYTES.
+const ZSTD_BODY: &[u8; 4] = b"RSZ1";
 
 pub(super) struct Cache {
     db: Connection,
@@ -66,21 +68,62 @@ impl Cache {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        let mut body = row.get_ref(0)?.as_blob()?;
-        while !body.is_empty() {
-            cancel.check()?;
-            let (len, rest) = body
-                .split_first_chunk::<4>()
-                .context("Truncated cache entry")?;
-            let (text, rest) = rest
-                .split_at_checked(u32::from_le_bytes(*len) as usize)
-                .context("Truncated cached text")?;
-            if matches(text) {
-                return Ok(Some(true));
-            }
-            body = rest;
+        let body = row.get_ref(0)?.as_blob()?;
+        if let Some(compressed) = body.strip_prefix(ZSTD_BODY) {
+            return self
+                .lookup_compressed(compressed, cancel, matches)
+                .map(Some);
         }
-        Ok(Some(false))
+
+        let matched = match_legacy(body, cancel, &mut matches)?;
+        let migrated = pack(body).ok();
+        drop(rows);
+        drop(stmt);
+        if let Some(body) = migrated {
+            // Stamp and format guard concurrent refreshes of the same cache row.
+            let _ = self.db.execute(
+                "UPDATE documents SET body=?1 WHERE path=?2 AND stamp=?3 AND substr(body,1,4)!=?4",
+                params![body, path, stamp, &ZSTD_BODY[..]],
+            );
+        }
+        Ok(Some(matched))
+    }
+
+    fn lookup_compressed(
+        &self,
+        compressed: &[u8],
+        cancel: &Cancellation<'_>,
+        mut matches: impl FnMut(&[u8]) -> bool,
+    ) -> Result<bool> {
+        let (size, frame) = compressed
+            .split_first_chunk::<4>()
+            .context("Truncated compressed cache header")?;
+        let mut remaining = u32::from_le_bytes(*size) as usize;
+        ensure!(
+            remaining <= self.body_limit(),
+            "Oversized decompressed cache entry"
+        );
+        let mut reader = zstd::stream::read::Decoder::with_buffer(frame)?;
+        let mut text = Vec::new();
+        while remaining > 0 {
+            cancel.check()?;
+            ensure!(remaining >= 4, "Truncated cache entry");
+            let mut len = [0; 4];
+            reader.read_exact(&mut len)?;
+            let len = u32::from_le_bytes(len) as usize;
+            ensure!(len <= remaining - 4, "Truncated cached text");
+            text.resize(len, 0);
+            for block in text.chunks_mut(64 * 1024) {
+                cancel.check()?;
+                reader.read_exact(block)?;
+            }
+            if matches(&text) {
+                return Ok(true);
+            }
+            remaining -= len + 4;
+        }
+        ensure!(reader.read(&mut [0])? == 0, "Unexpected cache data");
+        Ok(false)
     }
 
     pub(super) fn body_limit(&self) -> usize {
@@ -88,6 +131,7 @@ impl Cache {
     }
 
     pub(super) fn save(&mut self, path: &[u8], stamp: &[u8], body: &[u8]) -> Result<()> {
+        let body = pack(body)?;
         // Leave room for the row, its path index, and the auto-vacuum pointer map.
         let pages = (body.len() + 2 * path.len()).div_ceil(PAGE_BYTES - 4);
         let needed = pages + pages.div_ceil(PAGE_BYTES / 5) + 12;
@@ -132,6 +176,34 @@ impl Cache {
     }
 }
 
+fn pack(body: &[u8]) -> Result<Vec<u8>> {
+    let mut output = Vec::from(&ZSTD_BODY[..]);
+    output.extend_from_slice(&u32::try_from(body.len())?.to_le_bytes());
+    zstd::stream::copy_encode(body, &mut output, 1)?;
+    Ok(output)
+}
+
+fn match_legacy(
+    mut body: &[u8],
+    cancel: &Cancellation<'_>,
+    mut matches: impl FnMut(&[u8]) -> bool,
+) -> Result<bool> {
+    while !body.is_empty() {
+        cancel.check()?;
+        let (len, rest) = body
+            .split_first_chunk::<4>()
+            .context("Truncated cache entry")?;
+        let (text, rest) = rest
+            .split_at_checked(u32::from_le_bytes(*len) as usize)
+            .context("Truncated cached text")?;
+        if matches(text) {
+            return Ok(true);
+        }
+        body = rest;
+    }
+    Ok(false)
+}
+
 pub(super) fn file_stamp(file: &File) -> Option<[u8; 48]> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     let mut times = FILE_BASIC_INFO::default();
@@ -168,12 +240,61 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
+    fn compressed_entries_and_legacy_cache_hits_are_readable() {
+        let home = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open_at(&home.path().join("cache.db"), 256 * 1024).unwrap();
+        let text = vec![b'x'; 16 * 1024];
+        let mut body = (text.len() as u32).to_le_bytes().to_vec();
+        body.extend_from_slice(&text);
+        cache
+            .db
+            .execute(
+                "INSERT INTO documents(path,stamp,body) VALUES (?1,?2,?3)",
+                params![b"legacy", b"stamp", body],
+            )
+            .unwrap();
+        cache.save(b"new", b"stamp", &body).unwrap();
+        let unset = AtomicBool::new(false);
+        let cancel = Cancellation {
+            request: &unset,
+            finished: &unset,
+        };
+        for path in [&b"legacy"[..], &b"new"[..]] {
+            assert_eq!(
+                cache
+                    .lookup(path, b"stamp", &cancel, |bytes| bytes == text)
+                    .unwrap(),
+                Some(true)
+            );
+            assert_eq!(
+                cache.lookup(path, b"stamp", &cancel, |_| false).unwrap(),
+                Some(false)
+            );
+            let stored: Vec<u8> = cache
+                .db
+                .query_row("SELECT body FROM documents WHERE path=?1", [path], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(stored.starts_with(ZSTD_BODY) && stored.len() < 80);
+        }
+    }
+
+    #[test]
     fn cache_evicts_old_entries_within_the_database_limit() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("cache.db");
         let limit = 256 * 1024;
         let mut cache = Cache::open_at(&path, limit).unwrap();
-        let text = vec![b'x'; 28 * 1024];
+        let mut entropy = 1u32;
+        let text: Vec<u8> = (0..28 * 1024)
+            .map(|_| {
+                entropy ^= entropy << 13;
+                entropy ^= entropy >> 17;
+                entropy ^= entropy << 5;
+                entropy as u8
+            })
+            .collect();
         let mut body = (text.len() as u32).to_le_bytes().to_vec();
         body.extend_from_slice(&text);
         for key in 0..16 {

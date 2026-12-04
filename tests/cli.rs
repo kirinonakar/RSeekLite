@@ -29,6 +29,58 @@ fn fixture() -> (TempDir, PathBuf, PathBuf) {
     ok(&home, &["--reindex", "--root", root.to_str().unwrap()]);
     (t, root, home)
 }
+
+#[test]
+fn searches_rtf_and_probes_unknown_extensions_without_searching_binaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    let home = dir.path().join("data");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("plain.unusual"), "unique phrase").unwrap();
+    fs::write(root.join("extensionless"), "another unique phrase").unwrap();
+    let mut unicode = vec![0xff, 0xfe];
+    unicode.extend("unique phrase".encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(root.join("unicode.mystery"), unicode).unwrap();
+    fs::write(root.join("fake.exe"), b"unique phrase").unwrap();
+    fs::write(
+        root.join("binary.unknown"),
+        b"\x89PNG\r\n\x1a\nunique phrase",
+    )
+    .unwrap();
+    fs::write(
+        root.join("control.blob"),
+        b"\x01\x02\x03\x04\x05unique phrase",
+    )
+    .unwrap();
+    fs::write(root.join("office.rtf"), br"{\rtf1\ansi\ansicpg949{\info{\title hidden metadata}}unique \b phrase\b0\par \'c7\'d1\'b1\'db \u55357?\u56832?}").unwrap();
+    ok(&home, &["--reindex", "--root", root.to_str().unwrap()]);
+    let names = |query, types| {
+        let result = ok(&home, &["--content", query, "--types", types, "--json"]);
+        let mut names = result
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        names("unique phrase", "text"),
+        ["extensionless", "plain.unusual", "unicode.mystery"]
+    );
+    assert_eq!(
+        names("unique phrase", "all"),
+        [
+            "extensionless",
+            "office.rtf",
+            "plain.unusual",
+            "unicode.mystery"
+        ]
+    );
+    assert_eq!(names("한글 😀", "office"), ["office.rtf"]);
+    assert!(names("hidden metadata", "office").is_empty());
+}
 #[test]
 fn searches_legacy_hwp_paragraphs_tables_and_captions() {
     use std::io::Write;

@@ -46,14 +46,14 @@ Hover over a truncated filename or path to read the full text. Click a column he
 
 ### Searching inside files
 
-Enable **File contents** and enter a phrase. The type checkboxes and filename input narrow candidates before files are opened. Leaving the type selection empty searches the built-in text, Office, and PDF formats. Content matching uses literal text with the current case and whole-word settings.
+Enable **File contents** and enter a phrase. The type checkboxes and filename input narrow candidates before files are opened. With no type selected, content search covers supported documents and text files, including uncommon extensions and filenames without an extension. Content matching uses literal text with the current case and whole-word settings.
 
-- Text presets include plain text, Markdown, logs, JSON, TOML, YAML, tabular data, markup, and common source files. Text is decoded in chunks with overlap for matches spanning a buffer boundary.
+- Common binary extensions are excluded before opening the file. For unfamiliar extensions or files without an extension, the search checks the first read buffer for binary signatures and text encoding, then reuses that buffer for matching. Text is decoded in chunks with overlap for matches spanning a buffer boundary. The Office preset includes RTF.
 - Detection checks byte-order marks, UTF-16 byte patterns, declared HTML/XML encodings, JIS escape sequences, UTF-8 validity, and legacy decoding candidates. It supports UTF-8, UTF-16, UTF-32 with a BOM, Windows-949, Shift-JIS, ISO-2022-JP, Johab, GB18030, Big5, and a Western single-byte fallback. Short unmarked byte sequences can be ambiguous.
 - Built-in readers extract text from DOCX/DOCM, XLSX/XLSM, PPTX/PPTM, Word 97–2003 DOC files, BIFF8 XLS files, binary PPT files, HWP 2.00/2.10/3.00/5, HWPX, ODT, ODS, and ODP. Text in adjacent formatting runs is joined. Spreadsheet readers resolve referenced shared strings. Numbers are searched using stored or cached values.
 - Built-in PDF search reads the page text layer, including Unicode font mappings. Image-only scans require a text layer from OCR. The PDF reader accepts files up to 1 GiB and handles PDFs that open without a password.
 - Content searches scan candidate files on up to four workers and return results in the selected sort order. Large Office and PDF containers are parsed one at a time to limit peak memory use.
-- Successfully extracted Office and PDF text is cached on disk for later searches, including after a restart. The cache database is limited to 200 MiB and evicts the oldest stored entries as needed. Changed files are parsed again. The cache is stored as `document-text-v1.db` in the application data directory.
+- Successfully extracted Office and PDF text is cached on disk with Zstandard level 1 compression for later searches, including after a restart. Existing cached text is compressed when used. The cache database is limited to 200 MiB and evicts the oldest stored entries as needed. Changed files are parsed again. The cache is stored as `document-text-v1.db` in the application data directory.
 - The application opens documents with the current user's permissions. Office, external converters and preview handlers are unnecessary. Limits are 512 MiB per Office container, 48 MiB per decoded part and 128 MiB of decoded parts per document. Unreadable or unsupported candidates are counted as skipped.
 - File contents are read on demand. The persistent index stores filenames and metadata. The program performs no telemetry or advertising requests. Selecting a network drive can generate normal file-sharing traffic.
 
@@ -83,7 +83,7 @@ Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Suppl
 | Mode | Startup | Changes |
 |---|---|---|
 | Standard user | Enumerate accessible names and metadata in batches | Windows directory notifications, startup reconciliation and a timed fallback for unavailable watches |
-| Service | Discover directories through the NTFS MFT and read authorized entries in batches | Replay changes made during the scan and while the tray was closed |
+| Service | Use the batched directory scan with a USN checkpoint | Replay changes made during the scan and while the tray was closed |
 | One-shot elevated indexer | Obtain the USN checkpoint through a temporary broker after elevation | Replay changes made during construction before publishing the generation |
 
 ```powershell
@@ -96,7 +96,7 @@ Service installation is optional. It copies the binary to **Program Files\RSeekL
 
 The service uses a local-only named pipe. Clients verify the server PID against the SCM. The service opens fixed-format volume device paths and impersonates the requesting client before resolving directories or listing their entries. It accepts a drive letter and journal cursor. The tray owns the on-disk index. The service never starts Slint.
 
-New indexes and full rebuilds use the installed service to enumerate the MFT on selected NTFS drive roots. The service reads accessible directory entries in batches to include hard links and file metadata. Selected folders, non-NTFS drives, and volumes where MFT enumeration fails use the directory scan. When available, the USN checkpoint covers changes made during indexing and while the tray was closed. The running tray follows directory notifications. Choose **Install NTFS service (administrator)** to update an older service binary. [Windows MFT enumeration](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_enum_usn_data) · [Microsoft change journal documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-operations)
+New indexes and full rebuilds use the directory scan with a USN checkpoint wherever the journal is available. Use `--reindex --scan mft` to explicitly enumerate the NTFS MFT on selected drive roots. The service reads accessible directory entries in batches to include hard links and file metadata. Selected folders, non-NTFS drives, and volumes where MFT enumeration fails use the directory scan. The USN checkpoint covers changes made during indexing and while the tray was closed. The running tray follows directory notifications. Choose **Install NTFS service (administrator)** to update an older service binary. [Windows MFT enumeration](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_enum_usn_data) · [Microsoft change journal documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-operations)
 
 ## Storage and memory
 

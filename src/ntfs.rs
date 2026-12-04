@@ -68,7 +68,7 @@ pub struct Record {
     pub reason: u32,
     pub name: OsString,
 }
-pub fn records(mut bytes: &[u8], mut visit: impl FnMut(Record) -> Result<()>) -> Result<()> {
+fn record_bytes(mut bytes: &[u8], mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
     while !bytes.is_empty() {
         crate::watcher::check_stop()?;
         ensure!(bytes.len() >= 60, "Truncated USN record");
@@ -77,10 +77,17 @@ pub fn records(mut bytes: &[u8], mut visit: impl FnMut(Record) -> Result<()>) ->
             len >= 60 && len <= bytes.len() && bytes[4..6] == [2, 0],
             "Unsupported USN record"
         );
+        visit(&bytes[..len])?;
+        bytes = &bytes[len..];
+    }
+    Ok(())
+}
+pub fn records(bytes: &[u8], mut visit: impl FnMut(Record) -> Result<()>) -> Result<()> {
+    record_bytes(bytes, |bytes| {
         let n = u16::from_le_bytes([bytes[56], bytes[57]]) as usize;
         let pos = u16::from_le_bytes([bytes[58], bytes[59]]) as usize;
         ensure!(
-            pos >= 60 && n % 2 == 0 && pos + n <= len,
+            pos >= 60 && n % 2 == 0 && pos + n <= bytes.len(),
             "Invalid USN filename"
         );
         visit(Record {
@@ -89,10 +96,8 @@ pub fn records(mut bytes: &[u8], mut visit: impl FnMut(Record) -> Result<()>) ->
             attr: u32at(bytes, 52),
             reason: u32at(bytes, 40),
             name: index::os(&bytes[pos..pos + n])?,
-        })?;
-        bytes = &bytes[len..];
-    }
-    Ok(())
+        })
+    })
 }
 struct Journal {
     serial: i64,
@@ -173,14 +178,24 @@ pub enum InitialScan {
     },
 }
 
+#[derive(Clone, Copy)]
+pub enum ScanMethod {
+    Mft,
+    Directory,
+}
+
 pub fn build(
     db: &Connection,
     c: &Config,
     p: &Path,
+    method: ScanMethod,
     mut progress: impl FnMut(u64),
 ) -> Result<Option<InitialScan>> {
     let mut mft_error = None;
-    if drive_letter(p).is_some() && service::installed_available() {
+    if matches!(method, ScanMethod::Mft)
+        && drive_letter(p).is_some()
+        && service::installed_available()
+    {
         db.execute_batch("SAVEPOINT service_mft")?;
         match service::initial(db, c, p, &mut progress) {
             Ok(count) => {

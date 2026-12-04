@@ -14,12 +14,19 @@ use std::{
     },
 };
 pub const TEXT: &str = "txt md markdown log json jsonl toml yaml yml csv tsv xml html htm css ini cfg conf env rs py js jsx ts tsx c cpp h hpp cs java kt kts go rb php sh bat ps1 sql tex srt";
-pub const OFFICE: &str = "doc docx docm ppt pptx pptm xls xlsx xlsm hwp hwpx odt ods odp";
+pub const OFFICE: &str = "doc docx docm ppt pptx pptm xls xlsx xlsm hwp hwpx odt ods odp rtf";
+pub const BINARY: &str = concat!(
+    "exe dll com sys ocx cpl scr msi msp bin obj lib pdb a o so dylib class pyc wasm dmp lnk ",
+    "zip zipx 7z rar gz tgz bz2 tbz2 xz txz zst tzst lz4 lzma cab arj apk aab jar war deb rpm ",
+    "png jpg jpeg jpe jfif gif bmp dib tif tiff webp heic heif avif ico icns psd dds raw dng ",
+    "cr2 cr3 nef arw orf raf rw2 mp3 wav flac aac m4a ogg oga opus wma aiff aif mid midi ",
+    "mp4 m4v mkv mov avi wmv webm mpeg mpg m2ts mts vob flv 3gp 3g2 ",
+    "iso img vhd vhdx vmdk vdi wim esd swm sqlite sqlite3 mdb accdb dbf pst ost ",
+    "ttf otf woff woff2 ttc eot fnt chm xps oxps"
+);
 
-pub fn supported_extensions() -> impl Iterator<Item = &'static str> {
-    TEXT.split_whitespace()
-        .chain(OFFICE.split_whitespace())
-        .chain(["pdf"])
+fn has_extension(list: &str, ext: &str) -> bool {
+    list.split_whitespace().any(|item| item == ext)
 }
 
 pub fn parse_extensions(list: &str) -> Result<Vec<String>> {
@@ -50,17 +57,23 @@ pub struct Request {
     pub extensions: String,
 }
 impl Request {
-    pub fn file_extensions(&self) -> Result<Vec<String>> {
-        let list = match self.types.as_str() {
-            "" | "text" => TEXT,
-            "office" => OFFICE,
-            "pdf" => "pdf",
-            "all" => return Ok(supported_extensions().map(str::to_owned).collect()),
-            "custom" => return parse_extensions(&self.extensions),
+    pub fn scope(&self) -> Result<Scope> {
+        Ok(match self.types.as_str() {
+            "" | "text" => Scope::Text,
+            "office" => Scope::Office,
+            "pdf" => Scope::Pdf,
+            "all" => Scope::All,
+            "custom" => Scope::Custom(parse_extensions(&self.extensions)?),
             _ => anyhow::bail!("Unknown file type preset"),
-        };
-        Ok(list.split_whitespace().map(str::to_owned).collect())
+        })
     }
+}
+pub enum Scope {
+    Text,
+    Office,
+    Pdf,
+    All,
+    Custom(Vec<String>),
 }
 pub(crate) struct Cancellation<'a> {
     pub request: &'a AtomicBool,
@@ -85,6 +98,7 @@ pub struct Filter {
 pub(crate) struct Scanner {
     filter: Filter,
     cache: Option<Option<cache::Cache>>,
+    read_buffers: encoding::Buffers,
 }
 
 impl Filter {
@@ -113,6 +127,7 @@ impl Filter {
                 context: self.context,
             },
             cache: None,
+            read_buffers: encoding::Buffers::default(),
         }
     }
 }
@@ -125,6 +140,14 @@ impl Scanner {
         cancel: &Cancellation<'_>,
     ) -> Result<bool> {
         cancel.check()?;
+        let ext = p
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        if has_extension(BINARY, &ext) {
+            return Ok(false);
+        }
         let m = std::fs::symlink_metadata(p)?;
         let attributes = m.file_attributes();
         if exclude_hidden && attributes & 2 != 0 {
@@ -132,13 +155,8 @@ impl Scanner {
         }
         ensure!(m.is_file() && attributes & 0x400 == 0, "Unavailable file");
         let file = File::open(p)?;
-        let ext = p
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
         let matcher = &self.filter.matcher;
-        if ext == "pdf" || OFFICE.split_whitespace().any(|e| e == ext) {
+        if ext == "pdf" || has_extension(OFFICE, &ext) {
             let scan = |visit: &mut dyn FnMut(&str) -> bool| {
                 scan_document(&file, &ext, m.len(), cancel, visit)
             };
@@ -188,19 +206,20 @@ impl Scanner {
         }
         let context = self.filter.context;
         let mut tail = Vec::new();
-        encoding::scan(file, cancel, |bytes, eof| {
-            tail.extend_from_slice(bytes);
-            // At least one complete following scalar disambiguates a word boundary at a read boundary.
-            let valid = matcher
-                .find_iter(&tail)
-                .any(|m| eof || m.end() + 4 <= tail.len());
-            if !valid && tail.len() > context {
-                let start = tail.len() - context;
-                tail.copy_within(start.., 0);
-                tail.truncate(context);
-            }
-            valid
-        })
+        self.read_buffers
+            .scan(file, !has_extension(TEXT, &ext), cancel, |bytes, eof| {
+                tail.extend_from_slice(bytes);
+                // At least one complete following scalar disambiguates a word boundary at a read boundary.
+                let valid = matcher
+                    .find_iter(&tail)
+                    .any(|m| eof || m.end() + 4 <= tail.len());
+                if !valid && tail.len() > context {
+                    let start = tail.len() - context;
+                    tail.copy_within(start.., 0);
+                    tail.truncate(context);
+                }
+                valid
+            })
     }
 }
 
