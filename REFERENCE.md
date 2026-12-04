@@ -64,6 +64,8 @@ Hover over a truncated filename or path to read the full text. Click a column he
 
 Enable **File contents** and enter a phrase. The type checkboxes and filename input narrow candidates before files are opened. **All** searches supported documents and text files. **Text** includes plain text with uncommon extensions or no extension. Content matching uses literal text with the current case and whole-word settings.
 
+Matching files start collapsed. Select the arrow next to a filename to load and show its first 50 matching lines, or select the file and press **Space**. Use the same control to collapse it. Line numbers in Office and PDF results refer to the extracted text.
+
 - Common binary extensions are excluded before opening the file. For unfamiliar extensions or files without an extension, the search checks the first read buffer for binary signatures and text encoding, then reuses that buffer for matching. Text is decoded in chunks with overlap for matches spanning a buffer boundary.
 - Detection checks byte-order marks, UTF-16 byte patterns, declared HTML/XML encodings, JIS escape sequences, UTF-8 validity, and legacy decoding candidates. It supports UTF-8, UTF-16, UTF-32 with a BOM, Windows-949, Shift-JIS, ISO-2022-JP, Johab, GB18030, Big5, and a Western single-byte fallback. Short unmarked byte sequences can be ambiguous.
 - Built-in readers extract text from DOCX/DOCM, XLSX/XLSM, PPTX/PPTM, Word 97–2003 DOC files, BIFF8 XLS files, binary PPT files, RTF, HWP 2.00/2.10/3.00/5, HWPX, ODT, ODS, and ODP. The RTF reader handles formatting groups, code pages, and Unicode escapes. Text in adjacent formatting runs is joined. Spreadsheet readers resolve referenced shared strings. Numbers are searched using stored or cached values.
@@ -83,6 +85,7 @@ Enable **File contents** and enter a phrase. The type checkboxes and filename in
 .\RSeekLite.exe --search 'ext:pdf dm:today' --folder 'D:\Projects' --json
 .\RSeekLite.exe --content 'quarterly revenue' --types office --limit 30 --json
 .\RSeekLite.exe --content 'quarterly revenue' --types pdf --limit 30 --json
+.\RSeekLite.exe --content '^(ERROR|WARN)\b' --rg --folder 'D:\Projects' --ext log
 .\RSeekLite.exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
 .\RSeekLite.exe --status
 .\RSeekLite.exe --reindex
@@ -97,6 +100,8 @@ Enable **File contents** and enter a phrase. The type checkboxes and filename in
 CLI search reads a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types text`. Use `--types all` to include supported documents or `--ext 'toml;json'` to choose extensions. When calling the GUI-subsystem executable from an interactive PowerShell session, piping to `Out-Host` makes the shell wait for textual output.
 
 Pass `--folder DIRECTORY` with `--search` or `--content` to search only the directory's indexed descendants. The scope applies to every branch of an `OR` expression.
+
+Add `--rg` to a `--content` search to match a regular expression against each line. The default is case-sensitive, and `--ignore-case` (`-i`) changes it. Plain output uses `path:line:text`, and `--json` adds `matches` with 1-based `line_number` and `text` to each file record. `--limit` still counts files.
 
 Choose **Search → Sort by filename relevance** in the search window, pass `--sort relevance` on the CLI, or send `"sort":"relevance"` in MCP. The best positive literal filename term determines the rank. Exact names and stems come first, followed by prefixes, whole words, and other substrings. Ties use filename order.
 
@@ -164,6 +169,8 @@ Open **Tools → MCP…** to view and copy the JSON configuration with the runni
 | `index_status` | `{}` |
 
 Use `index_status` to check that the index is ready and covers the intended folder. Both search tools accept filename, path, extension, date, size, and attribute filters in `query`. The server includes query syntax and escaping examples in its initialization instructions and tool schemas. For `search_content`, put the literal phrase in `text` and use `types` to choose `text` (the default), `office`, `pdf`, `all`, or `custom`. With `custom`, pass a semicolon-separated list in `extensions`. See [Searching](#searching) for more query examples.
+
+Set `"rg":true` on `search_content` to match `text` as a regular expression one line at a time. Use `"case_sensitive":false` for case-insensitive matching. Results include up to 100 matches per file, numbered from one, with at most 4 KiB of text per line and 48 KiB per file. A `matches_truncated` flag marks omitted lines, and a line's `truncated` flag marks shortened text. Both offset and cursor pagination count files.
 
 Pass an absolute Windows directory in `folder` to search its descendants. The scope applies to every branch of the query. A `search_files` call with just `folder` lists indexed descendants. Use `path:` in `query` to match path text or wildcards. In raw JSON, escape each backslash in a Windows path once.
 

@@ -11,6 +11,7 @@ Use the connected RSeekLite MCP tools when available. Call `index_status` to che
 - Call `search_files` with `{"folder":"D:\\Projects","query":"file: ext:pdf dm:today","limit":25}` to locate PDFs modified today.
 - Call `search_files` with `{"folder":"D:\\Projects","query":"tip.txt dm:2026-01-01..2026-10-12"}` to include both local dates in the modification range.
 - Call `search_content` with `{"folder":"D:\\Projects","text":"quarterly revenue","types":"office","query":"ext:xlsx;docx dc:>=yesterday","limit":25}` to search the contents of Office files created yesterday or later.
+- Pass `"rg":true` to `search_content` to treat `text` as a line-by-line regular expression and return 1-based `line_number` and `text` in each file's `matches`. Use `"case_sensitive":false` to ignore case. `matches_truncated` marks omitted lines and a line's `truncated` field marks shortened text.
 - Use `"types":"pdf"` to search the text layer of PDFs.
 - Choose `types: "custom"` and `extensions: "toml;json"` for a custom extension list.
 - For multiple pages, pass `"paginate": true` on the first request, then pass `next_cursor` as `cursor` with an optional `limit` to the same tool. The cursor reuses the original index snapshot and expires after two minutes of inactivity. Restart the search if it expires. The final page reports `truncated: true` if the snapshot reaches its capacity.
@@ -18,7 +19,7 @@ Use the connected RSeekLite MCP tools when available. Call `index_status` to che
 
 ## Search query options
 
-Use these options in the `query` argument of `search_files` or `search_content`. For `search_content`, put the literal text to find inside files in `text`.
+Use these options in the `query` argument of `search_files` or `search_content`. The `text` argument of `search_content` defaults to literal matching.
 
 | Option | Matches |
 | --- | --- |
@@ -54,11 +55,14 @@ For CLI use, locate `RSeekLite.exe` in the installation, portable directory, or 
 & $exe --search 'file: ext:pdf size:>1MB' --json --limit 25
 & $exe --search 'tip.txt dm:2026-01-01..2026-10-12' --json
 & $exe --content 'quarterly revenue' --types office --json --limit 25
+& $exe --content '^(ERROR|WARN)\b' --rg --ext log --folder 'D:\Projects'
 & $exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
 & $exe --status
 ```
 
 Use `--data-dir` with the same absolute profile directory as the tray host when searching a portable profile. Connect a stdio MCP client by setting its command to the absolute executable path and its argument list to `["--mcp"]`. Opening the GUI is unnecessary.
+
+With `--rg`, plain output is `path:line:text`. Add `--json` for one record per file with `matches`, or `--ignore-case` to ignore case. In Office and PDF files, line numbers refer to extracted text.
 
 File sizes are bytes. Modification times are Unix seconds. For a path containing an unpaired UTF-16 surrogate, use the returned `path_utf16` array for lossless reconstruction.
 

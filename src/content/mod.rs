@@ -54,6 +54,7 @@ pub struct Request {
     pub text: String,
     pub types: String,
     pub extensions: String,
+    pub rg_case: Option<bool>,
 }
 impl Request {
     pub fn scope(&self) -> Result<Scope> {
@@ -89,6 +90,7 @@ impl Cancellation<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct Filter {
     matcher: Regex,
     context: usize,
@@ -115,6 +117,15 @@ impl Filter {
         };
         Self::from_pattern(&pattern, sensitive, text.len() * 4 + 12, cache_mib)
     }
+    pub(crate) fn rg(text: &str, sensitive: bool, word: bool, cache_mib: u32) -> Result<Self> {
+        ensure!(text.len() <= 16384, "Content search pattern too long");
+        let pattern = if word {
+            format!(r"\b(?:{text})\b")
+        } else {
+            text.to_owned()
+        };
+        Self::from_pattern(&pattern, sensitive, 0, cache_mib)
+    }
     pub(crate) fn from_pattern(
         pattern: &str,
         sensitive: bool,
@@ -132,14 +143,131 @@ impl Filter {
     }
     pub fn scanner(&self) -> Scanner {
         Scanner {
-            filter: Self {
-                matcher: self.matcher.clone(),
-                context: self.context,
-                cache_mib: self.cache_mib,
-            },
+            filter: self.clone(),
             cache: None,
             read_buffers: encoding::Buffers::default(),
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LineLimits {
+    pub count: usize,
+    pub line_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl LineLimits {
+    pub const UNLIMITED: Self = Self {
+        count: usize::MAX,
+        line_bytes: usize::MAX,
+        total_bytes: usize::MAX,
+    };
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct MatchLine {
+    pub line_number: usize,
+    pub text: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct LineMatches {
+    pub lines: Vec<MatchLine>,
+    pub truncated: bool,
+}
+
+struct Lines<'a> {
+    matches: LineMatches,
+    limits: LineLimits,
+    number: usize,
+    bytes: usize,
+    cancel: &'a Cancellation<'a>,
+    matcher: Regex,
+    alternatives: &'a [Filter],
+    pending: Vec<u8>,
+}
+
+impl Lines<'_> {
+    fn reset(&mut self) {
+        self.matches = LineMatches::default();
+        self.number = 0;
+        self.bytes = 0;
+        self.pending.clear();
+    }
+
+    fn chunk(&mut self, mut bytes: &[u8], eof: bool) -> bool {
+        while let Some(end) = memchr::memchr(b'\n', bytes) {
+            let line = &bytes[..end];
+            let stop = if self.pending.is_empty() {
+                self.visit(line)
+            } else {
+                self.flush(line)
+            };
+            if stop {
+                return true;
+            }
+            bytes = &bytes[end + 1..];
+        }
+        if eof {
+            if self.pending.is_empty() {
+                return !bytes.is_empty() && self.visit(bytes);
+            }
+            return self.flush(bytes);
+        }
+        self.pending.extend_from_slice(bytes);
+        false
+    }
+
+    fn flush(&mut self, bytes: &[u8]) -> bool {
+        let mut line = std::mem::take(&mut self.pending);
+        line.extend_from_slice(bytes);
+        let stop = self.visit(&line);
+        line.clear();
+        self.pending = line;
+        stop
+    }
+
+    fn visit(&mut self, line: &[u8]) -> bool {
+        if self.cancel.check().is_err() {
+            return true;
+        }
+        self.number += 1;
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !self.matcher.is_match(line)
+            && !self
+                .alternatives
+                .iter()
+                .any(|filter| filter.matcher.is_match(line))
+        {
+            return false;
+        }
+        if self.matches.lines.len() == self.limits.count || self.bytes == self.limits.total_bytes {
+            self.matches.truncated = true;
+            return true;
+        }
+        let end = line
+            .len()
+            .min(self.limits.line_bytes)
+            .min(self.limits.total_bytes - self.bytes);
+        // A byte limit can land inside a UTF-8 scalar.
+        let mut boundary = end;
+        while boundary > 0 && line.get(boundary).is_some_and(|b| *b & 0xc0 == 0x80) {
+            boundary -= 1;
+        }
+        let text = String::from_utf8_lossy(&line[..boundary]).into_owned();
+        self.bytes = self
+            .bytes
+            .saturating_add(text.len())
+            .min(self.limits.total_bytes);
+        self.matches.lines.push(MatchLine {
+            line_number: self.number,
+            text,
+            truncated: end < line.len(),
+        });
+        false
     }
 }
 
@@ -149,6 +277,40 @@ impl Scanner {
         p: &Path,
         exclude_hidden: bool,
         cancel: &Cancellation<'_>,
+    ) -> Result<bool> {
+        self.scan(p, exclude_hidden, cancel, None)
+    }
+
+    pub fn matching_lines(
+        &mut self,
+        p: &Path,
+        exclude_hidden: bool,
+        cancel: &Cancellation<'_>,
+        limits: LineLimits,
+        alternatives: &[Filter],
+    ) -> Result<LineMatches> {
+        let mut lines = Lines {
+            matches: LineMatches::default(),
+            limits,
+            number: 0,
+            bytes: 0,
+            cancel,
+            matcher: self.filter.matcher.clone(),
+            alternatives,
+            pending: Vec::new(),
+        };
+        let result = self.scan(p, exclude_hidden, cancel, Some(&mut lines));
+        cancel.check()?;
+        result?;
+        Ok(lines.matches)
+    }
+
+    fn scan(
+        &mut self,
+        p: &Path,
+        exclude_hidden: bool,
+        cancel: &Cancellation<'_>,
+        mut lines: Option<&mut Lines<'_>>,
     ) -> Result<bool> {
         cancel.check()?;
         let ext = p
@@ -182,16 +344,21 @@ impl Scanner {
         }
         let matcher = &self.filter.matcher;
         if document {
+            let pdf_lines = ext == "pdf" && lines.is_some();
             let scan = |visit: &mut dyn FnMut(&str) -> bool| {
                 if isolated {
-                    worker::matches(&file, &ext, cancel, visit)
+                    worker::matches(&file, &ext, pdf_lines, cancel, visit)
                 } else if ext == "pdf" {
-                    pdf::matches(&file, cancel, visit)
+                    pdf::matches(&file, pdf_lines, cancel, visit)
                 } else {
                     office::matches(&file, &ext, cancel, visit)
                 }
             };
-            let mut visit = |s: &str| matcher.is_match(s.as_bytes());
+            let visit = |lines: &mut Option<&mut Lines<'_>>, text: &[u8]| {
+                lines
+                    .as_deref_mut()
+                    .map_or_else(|| matcher.is_match(text), |lines| lines.chunk(text, true))
+            };
             let Some(cache) = self
                 .cache
                 .get_or_insert_with(|| {
@@ -201,22 +368,36 @@ impl Scanner {
                 })
                 .as_mut()
             else {
-                return scan(&mut visit);
+                return scan(&mut |s| visit(&mut lines, s.as_bytes()));
             };
             let Some(stamp) = cache::file_stamp(&file) else {
-                return scan(&mut visit);
+                return scan(&mut |s| visit(&mut lines, s.as_bytes()));
             };
-            let key = crate::index::raw(p.as_os_str());
+            let mut key = crate::index::raw(p.as_os_str());
+            if pdf_lines {
+                // Keep line-preserving PDF text separate from the existing phrase-search cache.
+                key.extend_from_slice(&[0, 0]);
+            }
             if let Ok(Some(matched)) =
-                cache.lookup(&key, &stamp, cancel, |text| matcher.is_match(text))
+                cache.lookup(&key, &stamp, cancel, |text| visit(&mut lines, text))
             {
                 return Ok(matched);
+            }
+            if let Some(lines) = lines.as_deref_mut() {
+                // A damaged cache entry can fail after yielding some text.
+                lines.reset();
             }
             let mut matched = false;
             let mut first_match = None;
             let mut body = Some(Vec::new());
             let result = scan(&mut |s| {
-                matched = matched || visit(s);
+                if let Some(lines) = lines.as_deref_mut() {
+                    if lines.chunk(s.as_bytes(), true) {
+                        return true;
+                    }
+                } else {
+                    matched = matched || matcher.is_match(s.as_bytes());
+                }
                 if matched
                     && (size >= 1024 * 1024
                         || first_match.get_or_insert_with(Instant::now).elapsed()
@@ -246,6 +427,14 @@ impl Scanner {
                 let _ = cache.save(&key, &stamp, &body);
             }
             return if matched { Ok(true) } else { result };
+        }
+        if let Some(lines) = lines {
+            return self.read_buffers.scan(
+                file,
+                !has_extension(TEXT, &ext),
+                cancel,
+                |bytes, eof| lines.chunk(bytes, eof),
+            );
         }
         let context = self.filter.context;
         let mut tail = Vec::new();

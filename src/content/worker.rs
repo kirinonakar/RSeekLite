@@ -105,6 +105,7 @@ impl Drop for Worker {
 pub(super) fn matches(
     file: &File,
     ext: &str,
+    pdf_lines: bool,
     cancel: &Cancellation<'_>,
     mut visit: impl FnMut(&str) -> bool,
 ) -> Result<bool> {
@@ -120,8 +121,9 @@ pub(super) fn matches(
     );
     let _slot = ParserSlot::acquire(cancel)?;
     let job = parser_job(is_pdf)?;
+    let format = if pdf_lines { "pdf-lines" } else { ext };
     let child = Command::new(std::env::current_exe()?)
-        .args(["--document-worker", ext])
+        .args(["--document-worker", format])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -221,8 +223,9 @@ fn read_frame(mut input: impl Read) -> Result<Option<String>> {
 }
 
 pub(super) fn run(ext: &str) -> Result<()> {
+    let pdf_lines = ext == "pdf-lines";
     ensure!(
-        ext == "pdf" || super::has_extension(super::OFFICE, ext),
+        ext == "pdf" || pdf_lines || super::has_extension(super::OFFICE, ext),
         "Unknown document format"
     );
     let mut handle = [0; 8];
@@ -258,8 +261,8 @@ pub(super) fn run(ext: &str) -> Result<()> {
         failure = write.err();
         failure.is_some()
     };
-    if ext == "pdf" {
-        pdf::matches_mapped(&file, &cancel, visit)?;
+    if ext == "pdf" || pdf_lines {
+        pdf::matches_mapped(&file, pdf_lines, &cancel, visit)?;
     } else {
         office::matches(&file, ext, &cancel, visit)?;
     }

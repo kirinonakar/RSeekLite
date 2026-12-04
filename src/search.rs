@@ -22,6 +22,7 @@ use std::{
 
 mod advanced;
 mod body;
+pub(crate) use body::preview as preview_lines;
 mod properties;
 mod syntax;
 mod text;
@@ -124,6 +125,34 @@ pub struct Plan {
     body: Option<content::Filter>,
     check_hidden_on_disk: bool,
     limit: Option<u64>,
+}
+
+pub(crate) fn preview_filters(query: &str, opt: &Options) -> Result<Vec<content::Filter>> {
+    let cache_mib = opt
+        .document_cache_mib
+        .unwrap_or(crate::config::Config::DEFAULT_DOCUMENT_CACHE_MIB);
+    let mut filters = Vec::new();
+    if let Some(ContentSearch::SelectedTypes(text)) = &opt.content {
+        filters.push(content::Filter::new(text, opt.case, opt.word, cache_mib)?);
+    }
+    let expression = syntax::parse(query, opt)?;
+    let mut terms = Vec::new();
+    expression.visit_terms(false, &mut |term, inverted| {
+        if !inverted {
+            terms.push(term);
+        }
+    });
+    for term in terms {
+        let mut mode = Mode::from_options(opt);
+        let term = mode.modifiers(term);
+        if let Some((key, value)) = query_key(term)
+            && query_key_name(key) == "content"
+            && mode.directory != Some(true)
+        {
+            filters.push(advanced::content_filter(value, mode, cache_mib)?);
+        }
+    }
+    Ok(filters)
 }
 pub(crate) fn clauses(query: &str, options: &Options) -> Result<Option<Vec<Vec<(String, bool)>>>> {
     let expr = syntax::parse(query, options)?;
@@ -792,7 +821,11 @@ pub fn plan_cancellable(
                     content::Scope::Custom(extensions) => c.file_extensions(extensions),
                 };
                 cond = format!("({filter}) AND ({cond})");
-                Some(content::Filter::new(&req.text, opt.case, opt.word, document_cache_mib)?)
+                Some(if let Some(case) = req.rg_case {
+                    content::Filter::rg(&req.text, case, opt.word, document_cache_mib)?
+                } else {
+                    content::Filter::new(&req.text, opt.case, opt.word, document_cache_mib)?
+                })
             } else {
                 None
             }
@@ -938,6 +971,37 @@ pub(crate) fn stream_until_ready(
     body_as_completed: bool,
     mut emit: impl FnMut(Option<i64>) -> Result<()>,
 ) -> Result<(u64, Option<Span>, Span, u64)> {
+    stream_results(db, plan, cancel, ready, body_as_completed, None, |id, _| {
+        emit(id)
+    })
+}
+
+pub(crate) fn stream_lines(
+    db: &Connection,
+    plan: &Plan,
+    cancel: Arc<AtomicBool>,
+    limits: content::LineLimits,
+    mut emit: impl FnMut(i64, content::LineMatches) -> Result<()>,
+) -> Result<u64> {
+    ensure!(plan.body.is_some(), "rg search requires a content pattern");
+    let result = stream_results(db, plan, cancel, None, false, Some(limits), |id, lines| {
+        if let Some(id) = id {
+            emit(id, lines)?;
+        }
+        Ok(())
+    })?;
+    Ok(result.3)
+}
+
+fn stream_results(
+    db: &Connection,
+    plan: &Plan,
+    cancel: Arc<AtomicBool>,
+    ready: Option<Box<dyn Fn() -> bool + Send>>,
+    body_as_completed: bool,
+    lines: Option<content::LineLimits>,
+    mut emit: impl FnMut(Option<i64>, content::LineMatches) -> Result<()>,
+) -> Result<(u64, Option<Span>, Span, u64)> {
     let start = Instant::now();
     let watch_cache = ready.is_some();
     let flag = cancel.clone();
@@ -950,29 +1014,29 @@ pub(crate) fn stream_until_ready(
     let mut skipped = 0;
     let update_interval = std::time::Duration::from_millis(20);
     let mut update_at = start + update_interval;
-    let mut visit = |event: Option<(i64, Result<bool>)>| -> Result<bool> {
+    let mut visit = |event: Option<(i64, Result<Option<content::LineMatches>>)>| -> Result<bool> {
         if cancel.load(Ordering::Relaxed) {
             bail!("Cancelled")
         }
         if body_as_completed {
             let now = Instant::now();
             if now >= update_at {
-                emit(None)?;
+                emit(None, content::LineMatches::default())?;
                 update_at = now + update_interval;
             }
         }
         let Some((id, matched)) = event else {
             return Ok(true);
         };
-        match matched {
-            Ok(true) => {}
-            Ok(false) => return Ok(true),
+        let lines = match matched {
+            Ok(Some(lines)) => lines,
+            Ok(None) => return Ok(true),
             Err(_) if !cancel.load(Ordering::Relaxed) => {
                 skipped += 1;
                 return Ok(true);
             }
             Err(e) => return Err(e),
-        }
+        };
         if n == 0 {
             first = Some(start.elapsed());
             if watch_cache {
@@ -980,7 +1044,7 @@ pub(crate) fn stream_until_ready(
                 db.progress_handler(1024, Some(move || flag.load(Ordering::Relaxed)));
             }
         }
-        emit(Some(id))?;
+        emit(Some(id), lines)?;
         n += 1;
         Ok(plan.limit.is_none_or(|limit| n < limit))
     };
@@ -999,6 +1063,7 @@ pub(crate) fn stream_until_ready(
                 plan.check_hidden_on_disk,
                 &cancel,
                 body_as_completed,
+                lines,
                 &mut visit,
             )?;
         } else {
@@ -1014,7 +1079,10 @@ pub(crate) fn stream_until_ready(
                 } else {
                     Ok(true)
                 };
-                if !visit(Some((id, matched)))? {
+                if !visit(Some((
+                    id,
+                    matched.map(|matched| matched.then(content::LineMatches::default)),
+                )))? {
                     break;
                 }
             }
@@ -1119,6 +1187,18 @@ fn hit_with_parent(
 }
 
 impl Hit {
+    pub(crate) fn json_with_matches(
+        &self,
+        matches: Option<content::LineMatches>,
+    ) -> serde_json::Value {
+        let mut obj = self.json();
+        if let Some(matches) = matches {
+            obj["matches"] = serde_json::json!(matches.lines);
+            obj["matches_truncated"] = serde_json::json!(matches.truncated);
+        }
+        obj
+    }
+
     pub fn json(&self) -> serde_json::Value {
         use std::os::windows::ffi::OsStrExt;
         let mut obj = serde_json::json!({"id":self.id,"name":self.name,"path":self.path.to_string_lossy(),"directory":self.directory,"size":self.size,"modified":self.modified});

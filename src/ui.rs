@@ -1,6 +1,7 @@
 use crate::{
     Column, DriveChoice, FileRow, FolderChoice, MainWindow,
     config::{self, Config, SavedFilter, SearchPreset, TRAY_RELEASE_SECONDS},
+    content::{self, LineLimits, LineMatches},
     index, mcp, ntfs,
     search::{self, ContentSearch, FileFilter, Hit, Options},
     search_cache::{Cache, Names, Query, View},
@@ -134,6 +135,65 @@ struct Data {
     hit: Hit,
     pixels: Option<Arc<Vec<u8>>>,
 }
+
+struct Expanded {
+    id: i64,
+    file: Option<usize>,
+    visual: usize,
+    lines: Vec<SharedString>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Expanded {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct Previews {
+    entries: Vec<Expanded>,
+    extra_rows: usize,
+}
+
+impl Previews {
+    fn layout(&mut self) {
+        self.entries
+            .sort_by_key(|item| item.file.unwrap_or(usize::MAX));
+        self.extra_rows = 0;
+        for item in &mut self.entries {
+            if let Some(file) = item.file {
+                item.visual = file + self.extra_rows;
+                self.extra_rows += item.lines.len();
+            } else {
+                item.visual = usize::MAX;
+            }
+        }
+    }
+
+    fn visual_row(&self, file: usize) -> usize {
+        let previous = self
+            .entries
+            .partition_point(|item| item.file.is_some_and(|i| i < file));
+        let extra = self.entries[..previous].last().map_or(0, |item| {
+            item.visual + item.lines.len() - item.file.unwrap()
+        });
+        file + extra
+    }
+
+    fn file_row(&self, visual: usize) -> (usize, Option<SharedString>) {
+        let previous = self.entries.partition_point(|item| item.visual < visual);
+        if let Some(item) = self.entries[..previous].last() {
+            let offset = visual - item.visual - 1;
+            if let Some(line) = item.lines.get(offset) {
+                return (item.file.unwrap(), Some(line.clone()));
+            }
+            return (item.file.unwrap() + offset + 1 - item.lines.len(), None);
+        }
+        (visual, None)
+    }
+}
+
 struct Rows {
     notify: ModelNotify,
     count: Cell<usize>,
@@ -142,6 +202,8 @@ struct Rows {
     waiting: RefCell<HashSet<usize>>,
     sel: RefCell<Selection>,
     send: RefCell<Option<Sender<Req>>>,
+    previews: RefCell<Previews>,
+    preview_enabled: Cell<bool>,
 }
 impl Rows {
     fn new() -> Self {
@@ -153,6 +215,8 @@ impl Rows {
             waiting: Default::default(),
             sel: Default::default(),
             send: Default::default(),
+            previews: Default::default(),
+            preview_enabled: Cell::new(false),
         }
     }
     fn msg(&self, r: Req) {
@@ -172,21 +236,35 @@ impl Rows {
         self.pages.borrow_mut().clear();
         self.waiting.borrow_mut().clear();
         *self.sel.borrow_mut() = Default::default();
+        self.preview_enabled.set(false);
+        self.previews.take();
         self.notify.reset();
+    }
+    fn disable_previews(&self) {
+        let enabled = self.preview_enabled.replace(false);
+        self.previews.take();
+        if enabled {
+            self.notify.reset();
+        }
     }
     fn size(&self, n: usize) {
         let old = self.count.replace(n);
         if n > old {
-            self.notify.row_added(old, n - old);
+            self.notify
+                .row_added(old + self.previews.borrow().extra_rows, n - old);
         }
     }
     fn page(&self, start: usize, items: Vec<Data>) {
-        let changed = self.cache_page(start, items);
+        let (changed, attached) = self.cache_page(start, items);
+        if attached {
+            self.notify.reset();
+            return;
+        }
         for i in changed {
-            self.notify.row_changed(i)
+            self.notify.row_changed(self.visual_row(i))
         }
     }
-    fn cache_page(&self, start: usize, items: Vec<Data>) -> Range<usize> {
+    fn cache_page(&self, start: usize, items: Vec<Data>) -> (Range<usize>, bool) {
         self.waiting.borrow_mut().remove(&start);
         let values = items
             .into_iter()
@@ -232,12 +310,27 @@ impl Rows {
                             )
                         })
                         .unwrap_or_default(),
-                    selected: false,
+                    ..Default::default()
                 };
                 (h, row)
             })
             .collect::<Vec<_>>();
         let n = values.len();
+        let mut previews = self.previews.borrow_mut();
+        let mut attached = false;
+        for item in previews
+            .entries
+            .iter_mut()
+            .filter(|item| item.file.is_none())
+        {
+            if let Some(offset) = values.iter().position(|(hit, _)| hit.id == item.id) {
+                item.file = Some(start + offset);
+                attached = true;
+            }
+        }
+        if attached {
+            previews.layout();
+        }
         {
             let mut pages = self.pages.borrow_mut();
             if pages.len() >= 12 && !pages.contains_key(&start) {
@@ -246,7 +339,7 @@ impl Rows {
             }
             pages.insert(start, values);
         }
-        start..start + n
+        (start..start + n, attached)
     }
     fn replace_results(
         &self,
@@ -259,6 +352,13 @@ impl Rows {
         self.pages.borrow_mut().clear();
         self.waiting.borrow_mut().clear();
         *self.sel.borrow_mut() = Default::default();
+        {
+            let mut previews = self.previews.borrow_mut();
+            for item in &mut previews.entries {
+                item.file = None;
+            }
+            previews.layout();
+        }
         for (start, items) in pages.into_iter().rev() {
             self.cache_page(start, items);
         }
@@ -268,7 +368,7 @@ impl Rows {
         let pages = self.pages.borrow();
         for (&first, rows) in pages.iter() {
             for index in first..first + rows.len() {
-                self.notify.row_changed(index);
+                self.notify.row_changed(self.visual_row(index));
             }
         }
     }
@@ -279,18 +379,88 @@ impl Rows {
             .get(i % PAGE)
             .map(|(h, _)| h.clone())
     }
+
+    fn visual_row(&self, file: usize) -> usize {
+        self.previews.borrow().visual_row(file)
+    }
+
+    fn toggle_preview(
+        &self,
+        file: usize,
+        id: i64,
+        loading: SharedString,
+    ) -> Option<Arc<AtomicBool>> {
+        let mut previews = self.previews.borrow_mut();
+        let visual = previews.visual_row(file);
+        let update = if let Some(at) = previews.entries.iter().position(|item| item.id == id) {
+            Err(previews.entries.remove(at).lines.len())
+        } else {
+            let cancel = Arc::default();
+            previews.entries.push(Expanded {
+                id,
+                file: Some(file),
+                visual,
+                lines: vec![loading],
+                cancel: Arc::clone(&cancel),
+            });
+            Ok(cancel)
+        };
+        previews.layout();
+        drop(previews);
+        self.notify.row_changed(visual);
+        match update {
+            Ok(cancel) => {
+                self.notify.row_added(visual + 1, 1);
+                Some(cancel)
+            }
+            Err(count) => {
+                self.notify.row_removed(visual + 1, count);
+                None
+            }
+        }
+    }
+
+    fn finish_preview(&self, id: i64, cancel: &Arc<AtomicBool>, lines: Vec<SharedString>) {
+        let mut previews = self.previews.borrow_mut();
+        let Some(item) = previews
+            .entries
+            .iter_mut()
+            .find(|item| item.id == id && Arc::ptr_eq(&item.cancel, cancel))
+        else {
+            return;
+        };
+        let visual = item.file.map(|_| item.visual);
+        let count = lines.len();
+        item.lines = lines;
+        previews.layout();
+        drop(previews);
+        if let Some(visual) = visual {
+            if count > 1 {
+                self.notify.row_added(visual + 2, count - 1);
+            }
+            self.notify.row_changed(visual + 1);
+        }
+    }
 }
 impl Model for Rows {
     type Data = FileRow;
     fn row_count(&self) -> usize {
-        self.count.get()
+        self.count.get() + self.previews.borrow().extra_rows
     }
     fn row_data(&self, i: usize) -> Option<FileRow> {
+        let (i, preview) = self.previews.borrow().file_row(i);
         if i >= self.count.get() {
             return None;
         }
+        if let Some(text) = preview {
+            return Some(FileRow {
+                preview: true,
+                preview_text: text,
+                ..Default::default()
+            });
+        }
         let start = i / PAGE * PAGE;
-        if let Some((_, row)) = self
+        if let Some((hit, row)) = self
             .pages
             .borrow()
             .get(&start)
@@ -298,12 +468,27 @@ impl Model for Rows {
         {
             let mut r = row.clone();
             r.selected = self.sel.borrow().has(i);
+            r.file_index = i as i32;
+            r.expandable = self.preview_enabled.get() && !hit.directory;
+            if r.expandable {
+                let previews = self.previews.borrow();
+                let at = previews
+                    .entries
+                    .partition_point(|item| item.file.is_some_and(|file| file < i));
+                r.expanded = previews
+                    .entries
+                    .get(at)
+                    .is_some_and(|item| item.file == Some(i));
+            }
             return Some(r);
         }
         if self.waiting.borrow_mut().insert(start) {
             self.msg(Req::Page(start));
         }
-        Some(FileRow::default())
+        Some(FileRow {
+            file_index: i as i32,
+            ..Default::default()
+        })
     }
     fn model_tracker(&self) -> &dyn ModelTracker {
         &self.notify
@@ -318,6 +503,7 @@ struct State {
     result_view: RefCell<Option<ResultView>>,
     generation: Cell<u64>,
     cancel: RefCell<Arc<AtomicBool>>,
+    preview_filters: RefCell<Arc<[content::Filter]>>,
     debounce: slint::Timer,
     history_timer: slint::Timer,
     pending_history: RefCell<Option<SharedString>>,
@@ -538,6 +724,51 @@ fn reading_result_pages_does_not_move_the_writer() {
     let ids: Vec<_> = bytes.as_chunks::<8>().0.iter().map(|&id| i64::from_le_bytes(id)).collect();
     assert_eq!(ids, (PAGE as i64 + 3..2 * PAGE as i64 + 3).collect::<Vec<_>>());
 }
+
+#[cfg(test)]
+#[test]
+fn matching_lines_expand_without_changing_file_selection_and_follow_reordered_files() {
+    let rows = Rows::new();
+    let data = |id, name: &str| Data {
+        hit: Hit {
+            id,
+            name: name.into(),
+            path: name.into(),
+            directory: false,
+            size: None,
+            modified: None,
+            native: name.into(),
+        },
+        pixels: None,
+    };
+    rows.preview_enabled.set(true);
+    rows.size(2);
+    rows.page(0, vec![data(1, "first.txt"), data(2, "second.txt")]);
+    assert!(!rows.row_data(0).unwrap().expanded);
+    let first = rows.toggle_preview(0, 1, "Loading".into()).unwrap();
+    let second = rows.toggle_preview(1, 2, "Loading".into()).unwrap();
+    rows.finish_preview(1, &first, vec!["1: first".into(), "9: other".into()]);
+    assert_eq!(rows.row_count(), 5);
+    assert_eq!(rows.visual_row(1), 3);
+    assert_eq!(rows.row_data(2).unwrap().preview_text, "9: other");
+    assert_eq!(rows.row_data(3).unwrap().file_index, 1);
+    assert_eq!(rows.selected(1).unwrap().name, "second.txt");
+
+    rows.replace_results(
+        2,
+        None,
+        vec![(0, vec![data(2, "second.txt"), data(1, "first.txt")])],
+    );
+    rows.finish_preview(2, &second, vec!["7: second".into()]);
+    assert_eq!(rows.row_data(1).unwrap().preview_text, "7: second");
+    assert_eq!(rows.row_data(4).unwrap().preview_text, "9: other");
+    assert!(rows.toggle_preview(0, 2, "Loading".into()).is_none());
+    assert!(second.load(Ordering::Relaxed));
+    assert_eq!(rows.row_count(), 4);
+    assert_eq!(rows.visual_row(1), 1);
+    rows.reset();
+    assert!(first.load(Ordering::Relaxed));
+}
 struct Icons {
     map: HashMap<(String, bool), Option<Arc<Vec<u8>>>>,
     limit: usize,
@@ -686,6 +917,9 @@ fn show_filtered_results(
     first: Vec<Data>,
 ) {
     s.rows.send.replace(Some(sender));
+    s.rows
+        .preview_enabled
+        .set(!s.preview_filters.borrow().is_empty());
     w.set_current(-1);
     s.rows.replace_results(n, None, vec![(0, first)]);
     if let Some(order) = s.pending_sort.take() {
@@ -1115,6 +1349,9 @@ fn worker(
             let same = s.rows.count.get() == n && s.rows.fingerprint.get() == Some(fingerprint);
             if !same {
                 s.rows.reset();
+                s.rows
+                    .preview_enabled
+                    .set(!s.preview_filters.borrow().is_empty());
                 w.set_current(-1);
             } else {
                 for (start, data) in updated_pages {
@@ -1266,9 +1503,11 @@ fn start_search(s: &State, w: &MainWindow, mode: SearchMode) {
         return;
     }
     s.cancel.borrow().store(true, Ordering::Relaxed);
+    s.preview_filters.take();
     s.result_view.take();
     if matches!(mode, SearchMode::Filter { .. }) {
         s.rows.stop_worker();
+        s.rows.disable_previews();
     } else {
         s.rows.reset();
         w.set_current(-1);
@@ -1377,6 +1616,13 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
         sort: c.sort.clone(),
         desc: c.descending,
     };
+    if !matches!(mode, SearchMode::Refresh) {
+        let filters = search::preview_filters(&q, &opt).unwrap_or_default();
+        if matches!(mode, SearchMode::Query) {
+            s.rows.preview_enabled.set(!filters.is_empty());
+        }
+        s.preview_filters.replace(filters.into());
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let cache = s.cache.borrow().clone();
     let (tx, rx) = mpsc::channel();
@@ -1463,6 +1709,95 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
         spawn();
     } else {
         s.debounce.start(slint::TimerMode::SingleShot, Duration::from_millis(delay), spawn);
+    }
+}
+
+fn preview_text(result: Result<LineMatches>, ko: bool) -> Vec<SharedString> {
+    match result {
+        Ok(result) if !result.lines.is_empty() => {
+            let mut lines = result
+                .lines
+                .into_iter()
+                .map(|line| {
+                    let suffix = if line.truncated { "…" } else { "" };
+                    format!(
+                        "{}: {}{suffix}",
+                        line.line_number,
+                        line.text.replace('\t', "    ")
+                    )
+                    .into()
+                })
+                .collect::<Vec<_>>();
+            if result.truncated {
+                lines.push(
+                    if ko {
+                        "나머지 일치 줄이 생략되었습니다"
+                    } else {
+                        "More matching lines omitted"
+                    }
+                    .into(),
+                );
+            }
+            lines
+        }
+        Ok(_) => vec![
+            if ko {
+                "일치하는 줄이 없습니다"
+            } else {
+                "No matching lines"
+            }
+            .into(),
+        ],
+        Err(_) => vec![
+            if ko {
+                "파일의 일치 줄을 읽을 수 없습니다"
+            } else {
+                "Could not read matching lines"
+            }
+            .into(),
+        ],
+    }
+}
+
+fn toggle_content_preview(s: &State, w: &MainWindow, file: i32) {
+    if file < 0 || !s.rows.preview_enabled.get() {
+        return;
+    }
+    let Some(hit) = s.rows.selected(file as usize).filter(|hit| !hit.directory) else {
+        return;
+    };
+    let loading = if w.get_ko() {
+        "일치 줄 검색 중…"
+    } else {
+        "Searching for matching lines…"
+    };
+    let Some(cancel) = s.rows.toggle_preview(file as usize, hit.id, loading.into()) else {
+        return;
+    };
+    let filters = s.preview_filters.borrow().clone();
+    let task_cancel = cancel.clone();
+    let spawn = std::thread::Builder::new().spawn(move || {
+        let limits = LineLimits {
+            count: 50,
+            line_bytes: 4096,
+            total_bytes: 32 << 10,
+        };
+        let result = std::panic::catch_unwind(|| {
+            search::preview_lines(&hit.path, &filters, limits, &task_cancel)
+        })
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("File parser failed unexpectedly")));
+        if !task_cancel.load(Ordering::Relaxed) {
+            let _ = slint::invoke_from_event_loop(move || {
+                state(|s, w| {
+                    s.rows
+                        .finish_preview(hit.id, &task_cancel, preview_text(result, w.get_ko()));
+                });
+            });
+        }
+    });
+    if let Err(error) = spawn {
+        s.rows
+            .finish_preview(hit.id, &cancel, preview_text(Err(error.into()), w.get_ko()));
     }
 }
 fn strings(label: &str, v: &[String]) -> ModelRc<SharedString> {
@@ -2302,6 +2637,7 @@ fn window(
         result_view: Default::default(),
         generation: Cell::new(0),
         cancel: Default::default(),
+        preview_filters: Default::default(),
         debounce: Default::default(),
         history_timer: Default::default(),
         pending_history: Default::default(),
@@ -2359,6 +2695,18 @@ fn window(
             }
         })
     });
+    w.on_move_file(|delta| {
+        state(|s, w| {
+            let count = s.rows.count.get();
+            if count > 0 {
+                let current = (w.get_current() + delta).clamp(0, count as i32 - 1);
+                w.set_current(current);
+                w.invoke_select_row(current, false, false);
+                w.invoke_reveal_row(s.rows.visual_row(current as usize) as i32);
+            }
+        })
+    });
+    w.on_toggle_preview(|file| state(|s, w| toggle_content_preview(s, w, file)));
     w.on_context(|i| {
         state(|s, w| {
             // Explorer-like: right-clicking outside the current selection selects that row,
@@ -2630,6 +2978,7 @@ fn release_search(s: &State, w: &MainWindow) {
     s.result_view.take();
     s.generation.set(s.generation.get() + 1);
     s.cancel.borrow().store(true, Ordering::Relaxed);
+    s.preview_filters.take();
     cancel_work(&s.refreshing);
     cancel_work(&s.sorting);
     s.pending_sort.take();

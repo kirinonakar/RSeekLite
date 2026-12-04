@@ -2,7 +2,7 @@ mod pages;
 
 use crate::{
     config::{Config, TRAY_RELEASE_SECONDS},
-    content::Request,
+    content::{LineLimits, LineMatches, Request},
     index, search, search_cache,
 };
 use anyhow::{Context, Result, ensure};
@@ -28,7 +28,7 @@ const SEARCH_INSTRUCTIONS: &str = concat!(
     "The scope includes descendants and applies to every branch of the query. ",
     r#"For example, pass {"folder":"D:\\Projects\\My Workspace","query":"ext:pdf"} in raw JSON."#,
     "\nBoth search tools accept the same filters in query. ",
-    "For search_content, put the literal text to find inside files in text.\n",
+    "For search_content, use text for a literal search, or set rg to true to search each line with a regular expression and include matching lines.\n",
     "Use dm: or date-modified: for modification dates, dc: or date-created: for creation dates, and da: for access dates. ",
     "For example, tip.txt dm:2026-01-01..2026-10-12 includes both local calendar dates. ",
     "Use YYYY-MM-DD, YYYY-MM, YYYY, today, yesterday, thismonth, thisyear, or a rolling interval like 7days. ",
@@ -110,8 +110,8 @@ fn definitions() -> Value {
         props.clone(),
         json!([]),
     );
-    props["text"] =
-        json!({"type":"string","description":"Literal text to find inside candidate files"});
+    props["text"] = json!({"type":"string","description":"Literal text to find, or a regular expression with rg enabled"});
+    props["rg"] = json!({"type":"boolean","description":"Return matching lines with 1-based line numbers. Treat text as a case-sensitive regular expression unless case_sensitive is false."});
     props["types"] = json!({"enum":["text","office","pdf","all","custom"]});
     props["extensions"] =
         json!({"type":"string","description":"Semicolon-separated list for the custom preset"});
@@ -129,7 +129,8 @@ fn definitions() -> Value {
 struct Args {
     query: String,
     folder: Option<PathBuf>,
-    text: String,
+    text: Option<String>,
+    rg: bool,
     types: String,
     extensions: String,
     limit: Option<u64>,
@@ -138,7 +139,7 @@ struct Args {
     cursor: Option<String>,
     sort: String,
     descending: bool,
-    case_sensitive: bool,
+    case_sensitive: Option<bool>,
     whole_word: bool,
 }
 
@@ -226,16 +227,30 @@ impl Query {
         cache: &SearchCache,
         cancel: Arc<AtomicBool>,
         end: Option<u64>,
-        mut emit: impl FnMut(i64) -> Result<()>,
+        mut emit: impl FnMut(i64, Option<LineMatches>) -> Result<()>,
     ) -> Result<u64> {
+        if matches!(&self.options.content, Some(search::ContentSearch::Preset(request)) if request.rg_case.is_some())
+        {
+            let plan = search::plan_cancellable(&self.db, &self.text, &self.options, end, &cancel)?;
+            let limits = LineLimits {
+                count: 100,
+                line_bytes: 4096,
+                total_bytes: 48 << 10,
+            };
+            return search::stream_lines(&self.db, &plan, cancel, limits, |id, lines| {
+                emit(id, Some(lines))
+            });
+        }
         if let Some(query) = search_cache::Names::query(&self.text, &self.options)
             && let Some(view) = cache.view(&self.db, self.path.clone(), c)
-            && view.stream(&self.db, &query, &self.options, &cancel, 48, end, &mut emit)?
+            && view.stream(&self.db, &query, &self.options, &cancel, 48, end, |id| {
+                emit(id, None)
+            })?
         {
             return Ok(0);
         }
         let plan = search::plan_cancellable(&self.db, &self.text, &self.options, end, &cancel)?;
-        Ok(search::stream(&self.db, &plan, cancel, emit)?.3)
+        Ok(search::stream(&self.db, &plan, cancel, |id| emit(id, None))?.3)
     }
 }
 
@@ -292,11 +307,13 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
         .transpose()?;
     let content = if name == "search_content" {
         Some(search::ContentSearch::Preset(Request {
-            text: a.text,
+            text: a.text.context("Enter content search text")?,
             types: a.types,
             extensions: a.extensions,
+            rg_case: a.rg.then(|| a.case_sensitive.unwrap_or(true)),
         }))
     } else {
+        ensure!(!a.rg, "rg is available with search_content");
         ensure!(
             folder.is_some() || !a.query.trim().is_empty(),
             "Enter a filename query or folder"
@@ -304,7 +321,7 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
         None
     };
     let opts = search::Options {
-        case: a.case_sensitive,
+        case: a.case_sensitive.unwrap_or(false),
         word: a.whole_word,
         sort: a.sort,
         desc: a.descending,
@@ -339,12 +356,21 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
         let job = std::thread::Builder::new().spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let mut parents = HashMap::new();
-                query.stream(&c, &writer_cache, writer.cancel.clone(), None, |id| {
-                    if parents.len() >= 1024 {
-                        parents.clear();
-                    }
-                    writer.push(&search::page_hit(&query.db, id, &mut parents)?.json())
-                })
+                query.stream(
+                    &c,
+                    &writer_cache,
+                    writer.cancel.clone(),
+                    None,
+                    |id, lines| {
+                        if parents.len() >= 1024 {
+                            parents.clear();
+                        }
+                        writer.push(
+                            &search::page_hit(&query.db, id, &mut parents)?
+                                .json_with_matches(lines),
+                        )
+                    },
+                )
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Search request failed unexpectedly")));
             writer.finish(result);
@@ -361,12 +387,15 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
     let mut n = 0;
     let mut bytes = 0;
     let mut parents = HashMap::new();
-    let emit = |id| {
+    let emit = |id, lines| {
         if n >= a.offset && results.len() < limit as usize && bytes < PAGE_BYTES {
             let h = search::page_hit(&query.db, id, &mut parents)?;
-            let item = h.json();
-            bytes += serde_json::to_vec(&item)?.len();
-            results.push(item);
+            let item = h.json_with_matches(lines);
+            let size = serde_json::to_vec(&item)?.len();
+            if bytes + size <= PAGE_BYTES || results.is_empty() {
+                results.push(item);
+            }
+            bytes += size;
         }
         n += 1;
         Ok(())

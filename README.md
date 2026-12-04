@@ -37,20 +37,25 @@ To search an indexed folder from File Explorer, enable **Add File Explorer conte
 | `report <draft\|final> !old` | Reports containing draft or final and excluding old |
 | `ext:txt content:"release notes"` | TXT files containing the phrase |
 
-Enable **File contents** to search document text. RSeekLite reads file contents on demand and indexes filenames and metadata.
+Enable **File contents** to search document text. Matching files start collapsed. Select the arrow before a filename to load and display its matching lines, then select it again to collapse them. RSeekLite reads file contents on demand and indexes filenames and metadata.
 
 ## CLI
 
 ```powershell
 .\RSeekLite.exe --search 'ext:pdf' --folder 'D:\Projects' --limit 100 --json
 .\RSeekLite.exe --content 'quarterly revenue' --types office --json
+.\RSeekLite.exe --content '^(ERROR|WARN)\b' --rg --folder 'D:\Projects' --ext log
 ```
+
+`--rg` searches each line with a regular expression and prints `path:line:text`. Add `--ignore-case` (`-i`) to ignore case, or `--json` to include `matches` with `line_number` and `text` on each matching file. `--limit` counts files. For Office and PDF, line numbers refer to the extracted text.
 
 ## MCP
 
 Start the local stdio server with `RSeekLite.exe --mcp` or copy the client configuration from **Tools → MCP…**.
 
-Use `search_files` for names and metadata, `search_content` for literal text inside files, and `index_status` to check indexed roots. Both search tools accept an absolute Windows directory in `folder` to search its descendants and filename or metadata filters in `query`. Use `dc:` for creation dates and `dm:` for modification dates.
+Use `search_files` for names and metadata, `search_content` for text inside files, and `index_status` to check indexed roots. Both search tools accept an absolute Windows directory in `folder` to search its descendants and filename or metadata filters in `query`. Use `dc:` for creation dates and `dm:` for modification dates.
+
+Pass `{"text":"^(ERROR|WARN)\\b","rg":true,"types":"custom","extensions":"log"}` to `search_content` for case-sensitive regex matching by line. Use `"case_sensitive":false` to ignore case. Each file includes `matches` with 1-based `line_number` and `text`. MCP returns up to 100 matches per file, with at most 4 KiB per line and 48 KiB of line text per file. `matches_truncated` marks omitted lines, and a line's `truncated` field marks shortened text. Cursor pagination counts files.
 
 [MCP configuration](REFERENCE.md#mcp-and-agent-skill) · [Agent skill](skills/rseeklite/SKILL.md)
 

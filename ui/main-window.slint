@@ -1,6 +1,9 @@
 import { LineEdit, Button, CheckBox, ComboBox, ListView, Palette, ScrollView, TabWidget } from "std-widgets.slint";
 import { SearchPalette, SearchGlyph, Glyph, SearchButton, SearchField, FilterGroup, FilterOption, FilterChip } from "search-style.slint";
-export struct FileRow { name:string, path:string, size:string, date:string, icon:image, selected:bool }
+export struct FileRow {
+    name:string, path:string, size:string, date:string, icon:image, selected:bool,
+    file-index:int, expandable:bool, expanded:bool, preview:bool, preview-text:string,
+}
 export struct DriveChoice {path:string,excluded:bool}
 export struct FolderChoice {name:string,excluded:bool}
 export struct Column { label:string, width:length, shown:bool }
@@ -210,6 +213,7 @@ export component MainWindow inherits Window {
     in-out property <string> cache-mib; in-out property <string> icon-cache; in-out property <string> threads; in-out property <string> retention; in-out property <string> checkpoint;
     in-out property <string> document-cache-mib;
     callback search(); callback filter-search(bool); callback action(string); callback select-row(int,bool,bool);
+    callback move-file(int); callback toggle-preview(int);
     callback sorting(int); callback resizing(int,length); callback context(int); callback drag(int);
     callback save-config(); callback query-edited(); callback record-query();
     public function focus-query() { input.focus(); }
@@ -228,13 +232,9 @@ export component MainWindow inherits Window {
     public function close-mcp-config() { mcp-popup.close(); }
     out property <int> visible-result-rows: Math.ceil(view.visible-height / root.row-height) + 1;
     public function scroll-results-to-top() { view.content-y = 0px; }
-    public function move-row(delta:int) {
-        if root.rows.length > 0 {
-            root.current=max(0,min(root.rows.length - 1,root.current + delta));
-            root.select-row(root.current,false,false);
-            view.content-y=min(-root.current * root.row-height + view.visible-height - root.row-height,
-                max(-root.current * root.row-height, view.content-y));
-        }
+    public function reveal-row(index:int) {
+        view.content-y=min(-index * root.row-height + view.visible-height - root.row-height,
+            max(-index * root.row-height, view.content-y));
     }
     forward-focus:input;
     MenuBar {
@@ -293,7 +293,7 @@ export component MainWindow inherits Window {
                     edited => { root.query-edited(); }
                     accepted => { root.record-query(); root.action("open"); }
                     key-pressed(event) => {
-                        if event.text == Key.DownArrow { root.move-row(1); keys.focus(); return accept; }
+                        if event.text == Key.DownArrow { root.move-file(1); keys.focus(); return accept; }
                         if event.text == Key.Escape { root.action("escape"); return accept; }
                         return reject;
                     }
@@ -532,18 +532,18 @@ export component MainWindow inherits Window {
                         vertical-stretch: 1;
                         clip: true;
                         view := ListView {
-                            for row[i] in root.rows: Rectangle {
+                            for row in root.rows: Rectangle {
                                 width: max(view.visible-width, root.columns-width);
                                 height: root.row-height;
-                                private property <bool> selected: root.plain-selection ? root.current == i : row.selected;
+                                private property <bool> selected: !row.preview && (root.plain-selection ? root.current == row.file-index : row.selected);
                                 accessible-role: list-item;
-                                accessible-label: row.name;
+                                accessible-label: row.preview ? row.preview-text : row.name;
                                 Rectangle {
                                     x: 3px; y: 1px;
                                     width: max(0px, parent.width - 6px);
                                     height: parent.height - 2px;
                                     border-radius: 5px;
-                                    background: parent.selected ? SearchPalette.blue-tint
+                                    background: row.preview ? SearchPalette.tint : parent.selected ? SearchPalette.blue-tint
                                         : touch.has-hover ? SearchPalette.tint : transparent;
                                 }
                                 if self.selected: Rectangle {
@@ -556,6 +556,7 @@ export component MainWindow inherits Window {
                                     background: SearchPalette.divider;
                                 }
                                 touch := TouchArea {
+                                    enabled: !row.preview;
                                     // Right-click opens the native menu on release: opening it on
                                     // pointer-down left `pressed` stuck, so the following move
                                     // re-armed the drag path instead of acting as a click.
@@ -566,14 +567,14 @@ export component MainWindow inherits Window {
                                             self.dragged = false;
                                             self.left-pressed = event.button == PointerEventButton.left;
                                             if event.button == PointerEventButton.left {
-                                                root.current = i;
-                                                root.select-row(i, event.modifiers.control, event.modifiers.shift);
+                                                root.current = row.file-index;
+                                                root.select-row(row.file-index, event.modifiers.control, event.modifiers.shift);
                                                 keys.focus();
                                             }
                                         }
                                         if event.kind == PointerEventKind.up {
                                             self.left-pressed = false;
-                                            if event.button == PointerEventButton.right { root.context(i); }
+                                            if event.button == PointerEventButton.right { root.context(row.file-index); }
                                         }
                                         if event.kind == PointerEventKind.cancel { self.left-pressed = false; }
                                     }
@@ -581,7 +582,7 @@ export component MainWindow inherits Window {
                                         if self.pressed && self.left-pressed && !self.dragged
                                             && abs(self.mouse-x - self.pressed-x) + abs(self.mouse-y - self.pressed-y) > 8px {
                                             self.dragged = true;
-                                            root.drag(i);
+                                            root.drag(row.file-index);
                                         }
                                     }
                                     double-clicked => {
@@ -591,14 +592,15 @@ export component MainWindow inherits Window {
                                         } else { root.action("open"); }
                                     }
                                 }
-                                HorizontalLayout {
+                                if !row.preview: HorizontalLayout {
+                                    x: 0px; y: 0px; width: parent.width; height: parent.height;
                                     alignment: start;
                                     for col[j] in root.columns: Rectangle {
                                         visible: col.shown;
                                         width: col.shown ? col.width : 0px;
                                         clip: true;
                                         if j == 0: Image {
-                                            x: 12px; width: 16px; height: 16px;
+                                            x: row.expandable ? 31px : 12px; width: 16px; height: 16px;
                                             source: row.icon; image-fit: contain;
                                         }
                                         if j == 1: Glyph {
@@ -606,7 +608,7 @@ export component MainWindow inherits Window {
                                             glyph: SearchGlyph.folder; ink: SearchPalette.muted;
                                         }
                                         ElidedText {
-                                            x: j <= 1 ? 36px : 12px;
+                                            x: j == 0 && row.expandable ? 55px : j <= 1 ? 36px : 12px;
                                             width: max(0px, parent.width - self.x - 12px);
                                             height: parent.height;
                                             vertical-alignment: center;
@@ -619,13 +621,44 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
+                                if row.expandable: Rectangle {
+                                    x: 7px; y: 4px; width: 22px; height: parent.height - 8px;
+                                    border-radius: 4px;
+                                    background: expand-touch.has-hover ? SearchPalette.blue-tint : transparent;
+                                    accessible-role: button;
+                                    accessible-label: row.expanded ? (root.ko ? "일치 줄 접기" : "Collapse matching lines")
+                                        : (root.ko ? "일치 줄 펼치기" : "Expand matching lines");
+                                    accessible-action-default => { root.toggle-preview(row.file-index); }
+                                    Path {
+                                        x: 6px; y: 6px; width: 10px; height: 10px;
+                                        viewbox-width: 10; viewbox-height: 10;
+                                        commands: row.expanded ? "M 2 4 L 5 7 L 8 4" : "M 4 2 L 7 5 L 4 8";
+                                        fill: transparent; stroke: SearchPalette.ink; stroke-width: 1.4px;
+                                    }
+                                    expand-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { keys.focus(); root.toggle-preview(row.file-index); }
+                                    }
+                                }
+                                if row.preview: ElidedText {
+                                    x: 55px; y: 0px;
+                                    width: max(0px, min(parent.width, view.visible-width) - self.x - 12px);
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                    visible-width: max(0px, min(self.absolute-position.x + self.width, view.absolute-position.x + view.visible-width)
+                                        - max(self.absolute-position.x, view.absolute-position.x));
+                                    show-tooltip: true;
+                                    color: SearchPalette.ink;
+                                    text: row.preview-text;
+                                }
                             }
                         }
                         keys := FocusScope {
                             focus-on-click: false;
                             key-pressed(event) => {
-                                if event.text == Key.DownArrow { root.move-row(1); return accept; }
-                                if event.text == Key.UpArrow { root.move-row(-1); return accept; }
+                                if event.text == Key.DownArrow { root.move-file(1); return accept; }
+                                if event.text == Key.UpArrow { root.move-file(-1); return accept; }
+                                if event.text == " " { root.toggle-preview(root.current); return accept; }
                                 if event.text == Key.Return { root.action("open"); return accept; }
                                 if event.text == Key.Escape { root.action("escape"); return accept; }
                                 if event.modifiers.control && event.text == "a" { root.action("all"); return accept; }

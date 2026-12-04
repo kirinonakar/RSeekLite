@@ -28,7 +28,7 @@ RSeekLite [--tray | --ui] [--data-dir DIRECTORY]
 RSeekLite --search-folder DIRECTORY  Open the search window scoped to a folder
 RSeekLite --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
 RSeekLite --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
-RSeekLite --content TEXT [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
+RSeekLite --content TEXT [--rg] [--ignore-case] [--word] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
 RSeekLite --install-service | --uninstall-service
 RSeekLite --indexer                  One-shot elevated NTFS indexing
 RSeekLite --service                  Service Control Manager entry point
@@ -62,7 +62,9 @@ Search syntax (--search and the GUI search field)
   !draft  NOT draft          Excludes the term
   \"exact phrase\"             Double quotes keep words with spaces together
 Regex mode (--regex) treats the whole query as one regular expression.
-Use --content TEXT for a literal search inside files.";
+Use --content TEXT for a literal search inside files.
+Add --rg to search each line with a regular expression and print path:line:text.
+rg mode is case-sensitive by default. Use -i or --ignore-case to ignore case.";
 fn run(mut args: Vec<OsString>) -> Result<()> {
     // Set the portable data root before starting any threads.
     if let Some(i) = args.iter().position(|v| v == "--data-dir") {
@@ -251,6 +253,9 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 .to_string_lossy();
             let q = if cmd == "--content" { "" } else { &first_arg };
             let mut body = crate::content::Request::default();
+            let mut has_content = cmd == "--content";
+            let mut rg = false;
+            let mut body_case = None;
             if cmd == "--content" {
                 body.text = first_arg.to_string();
             }
@@ -261,6 +266,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             while let Some(k) = rest.next() {
                 match k.to_str().unwrap_or("") {
                     "--content" => {
+                        has_content = true;
                         body.text = rest
                             .next()
                             .context("Expected content text")?
@@ -291,7 +297,15 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                         )
                     }
                     "--json" => json = true,
-                    "--case" => opt.case = true,
+                    "--rg" => rg = true,
+                    "--case" => {
+                        opt.case = true;
+                        body_case = Some(true);
+                    }
+                    "--ignore-case" | "-i" => {
+                        opt.case = false;
+                        body_case = Some(false);
+                    }
                     "--word" => opt.word = true,
                     "--regex" => opt.regex = true,
                     "--path" => opt.path = true,
@@ -311,7 +325,9 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     _ => bail!("Unknown search option: {k:?}"),
                 }
             }
-            if cmd == "--content" || !body.text.is_empty() {
+            ensure!(!rg || has_content, "--rg requires --content PATTERN");
+            if has_content {
+                body.rg_case = rg.then(|| body_case.unwrap_or(true));
                 opt.content = Some(search::ContentSearch::Preset(body));
             }
             let c = config::Config::load()?;
@@ -333,7 +349,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 w.write_all(b"[")?;
             }
             let mut parents = HashMap::new();
-            let mut emit = |id| {
+            let mut emit = |id, lines: Option<content::LineMatches>| {
                 // Bound memory when streaming matches from many unrelated directories.
                 if parents.len() >= 1024 {
                     parents.clear();
@@ -344,15 +360,21 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                         w.write_all(b",")?;
                     }
                     first = false;
-                    serde_json::to_writer(&mut w, &h.json())?;
+                    serde_json::to_writer(&mut w, &h.json_with_matches(lines))?;
                 } else {
                     let path = search::page_path(&db, id, &mut parents)?;
-                    writeln!(w, "{}", path.display())?
+                    if let Some(lines) = lines {
+                        for line in lines.lines {
+                            writeln!(w, "{}:{}:{}", path.display(), line.line_number, line.text)?;
+                        }
+                    } else {
+                        writeln!(w, "{}", path.display())?;
+                    }
                 }
                 Ok(())
             };
             let cached = if let Some((view, parsed)) = view {
-                view.stream(&db, &parsed, &opt, &cancel, 48, limit, &mut emit)?
+                view.stream(&db, &parsed, &opt, &cancel, 48, limit, |id| emit(id, None))?
             } else {
                 false
             };
@@ -363,7 +385,17 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     Some(plan) => plan,
                     None => search::plan_cancellable(&db, q, &opt, limit, &cancel)?,
                 };
-                search::stream(&db, &plan, cancel, emit)?.3
+                if rg {
+                    search::stream_lines(
+                        &db,
+                        &plan,
+                        cancel,
+                        content::LineLimits::UNLIMITED,
+                        |id, lines| emit(id, Some(lines)),
+                    )?
+                } else {
+                    search::stream(&db, &plan, cancel, |id| emit(id, None))?.3
+                }
             };
             if json {
                 w.write_all(b"]\n")?

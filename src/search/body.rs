@@ -1,5 +1,5 @@
 use super::page_path;
-use crate::content::{Cancellation, Filter};
+use crate::content::{Cancellation, Filter, LineLimits, LineMatches};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Rows};
 use std::{
@@ -154,7 +154,8 @@ pub(super) fn stream(
     exclude_hidden: bool,
     cancel: &AtomicBool,
     as_completed: bool,
-    mut visit: impl FnMut(Option<(i64, Result<bool>)>) -> Result<bool>,
+    lines: Option<LineLimits>,
+    mut visit: impl FnMut(Option<(i64, Result<Option<LineMatches>>)>) -> Result<bool>,
 ) -> Result<()> {
     let workers = *WORKERS;
     let finished = AtomicBool::new(false);
@@ -209,7 +210,20 @@ pub(super) fn stream(
                     let result =
                         ScanSlot::acquire(cancellation).and_then(|_slot| {
                             match catch_unwind(AssertUnwindSafe(|| {
-                                scanner.matches(&path, exclude_hidden, cancellation)
+                                if let Some(limits) = lines {
+                                    let lines = scanner.matching_lines(
+                                        &path,
+                                        exclude_hidden,
+                                        cancellation,
+                                        limits,
+                                        &[],
+                                    )?;
+                                    Ok((!lines.lines.is_empty()).then_some(lines))
+                                } else {
+                                    Ok(scanner
+                                        .matches(&path, exclude_hidden, cancellation)?
+                                        .then(LineMatches::default))
+                                }
                             })) {
                                 Ok(result) => result,
                                 Err(_) => {
@@ -251,7 +265,7 @@ pub(super) fn stream(
                 let id = pending
                     .remove(&sequence)
                     .context("Unexpected parser result")?;
-                let matched = matches!(&result, Ok(true));
+                let matched = matches!(&result, Ok(Some(_)));
                 let more = visit(Some((id, result)))?;
                 if matched {
                     candidates.keep_result(id)?;
@@ -272,6 +286,23 @@ pub(super) fn stream(
         drop(send);
         result
     })
+}
+
+pub(crate) fn preview(
+    path: &std::path::Path,
+    filters: &[Filter],
+    limits: LineLimits,
+    stop: &AtomicBool,
+) -> Result<LineMatches> {
+    let cancel = Cancellation {
+        request: stop,
+        finished: stop,
+    };
+    let _slot = ScanSlot::acquire(&cancel)?;
+    let (filter, alternatives) = filters.split_first().context("Missing content filter")?;
+    filter
+        .scanner()
+        .matching_lines(path, false, &cancel, limits, alternatives)
 }
 
 #[cfg(test)]

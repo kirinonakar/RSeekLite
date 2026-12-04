@@ -392,18 +392,11 @@ impl Compiler<'_> {
     }
 
     fn contents(&mut self, value: &str, mode: Mode) -> Result<String> {
-        ensure!(
-            !mode.normalizes(),
-            "Content search does not support text normalization modifiers"
-        );
-        ensure!(!value.is_empty(), "Enter content search text");
-        let pattern = mode.pattern(value, false)?;
         let cache_mib = self
             .opt
             .document_cache_mib
             .unwrap_or(Config::DEFAULT_DOCUMENT_CACHE_MIB);
-        let filter =
-            content::Filter::from_pattern(pattern.as_str(), true, value.len() * 4 + 12, cache_mib)?;
+        let filter = content_filter(value, mode, cache_mib)?;
         let scanner = Mutex::new(filter.scanner());
         let request = self.cancel.clone();
         let finished = Default::default();
@@ -446,6 +439,16 @@ impl Compiler<'_> {
             })?;
         Ok(name)
     }
+}
+
+pub(super) fn content_filter(value: &str, mode: Mode, cache_mib: u32) -> Result<content::Filter> {
+    ensure!(
+        !mode.normalizes(),
+        "Content search does not support text normalization modifiers"
+    );
+    ensure!(!value.is_empty(), "Enter content search text");
+    let pattern = mode.pattern(value, false)?;
+    content::Filter::from_pattern(pattern.as_str(), true, value.len() * 4 + 12, cache_mib)
 }
 
 fn accessed_seconds(path: &Path) -> Option<i64> {

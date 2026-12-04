@@ -10,6 +10,7 @@ const DOCUMENT_LIMIT: usize = 128 << 20;
 
 pub(super) fn matches(
     mut file: &File,
+    line_breaks: bool,
     cancel: &Cancellation<'_>,
     visit: impl FnMut(&str) -> bool,
 ) -> Result<bool> {
@@ -32,11 +33,12 @@ pub(super) fn matches(
         LoadOptions::with_max_decompressed_size(STREAM_LIMIT),
     )?;
     drop(bytes);
-    scan(pdf, cancel, visit)
+    scan(pdf, line_breaks, cancel, visit)
 }
 
 pub(super) fn matches_mapped(
     file: &File,
+    line_breaks: bool,
     cancel: &Cancellation<'_>,
     visit: impl FnMut(&str) -> bool,
 ) -> Result<bool> {
@@ -55,7 +57,7 @@ pub(super) fn matches_mapped(
         )?;
     }
     drop(bytes);
-    scan(pdf, cancel, visit)
+    scan(pdf, line_breaks, cancel, visit)
 }
 
 fn text_objects(id: ObjectId, object: &mut Object) -> Option<(ObjectId, Object)> {
@@ -73,6 +75,7 @@ fn text_objects(id: ObjectId, object: &mut Object) -> Option<(ObjectId, Object)>
 
 fn scan(
     mut pdf: Document,
+    line_breaks: bool,
     cancel: &Cancellation<'_>,
     mut visit: impl FnMut(&str) -> bool,
 ) -> Result<bool> {
@@ -86,6 +89,7 @@ fn scan(
         pdf: &pdf,
         cancel,
         remaining: DOCUMENT_LIMIT,
+        line_breaks,
     };
     let mut page_error = None;
     for (number, id) in pdf.page_iter().enumerate() {
@@ -94,6 +98,9 @@ fn scan(
         let mut text = String::new();
         if let Err(error) = scanner.page(id, &mut text) {
             page_error.get_or_insert(error);
+        }
+        if line_breaks {
+            text.truncate(text.trim_end_matches([' ', '\t']).len());
         }
         if visit(&text) {
             return Ok(true);
@@ -109,6 +116,7 @@ struct Scanner<'a> {
     pdf: &'a Document,
     cancel: &'a Cancellation<'a>,
     remaining: usize,
+    line_breaks: bool,
 }
 
 fn separator(text: &mut String) {
@@ -125,6 +133,17 @@ fn resolve<'a>(pdf: &'a Document, value: &'a Object) -> Option<&'a Object> {
 }
 
 impl Scanner<'_> {
+    fn next_line(&self, text: &mut String) {
+        if self.line_breaks {
+            text.truncate(text.trim_end_matches([' ', '\t']).len());
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+        } else {
+            separator(text);
+        }
+    }
+
     fn page(&mut self, id: ObjectId, text: &mut String) -> Result<()> {
         let bytes = self
             .pdf
@@ -186,14 +205,15 @@ impl Scanner<'_> {
                         font = previous;
                     }
                 }
-                "ET" | "T*" => separator(text),
+                "ET" => separator(text),
+                "T*" => self.next_line(text),
                 "Td" | "TD"
                     if args
                         .get(1)
                         .and_then(|v| v.as_float().ok())
                         .is_some_and(|y| y.abs() > 0.1) =>
                 {
-                    separator(text);
+                    self.next_line(text);
                     line_y = None;
                 }
                 "Tm" => {
@@ -202,13 +222,13 @@ impl Scanner<'_> {
                         .zip(y)
                         .is_some_and(|(previous, y)| (previous - y).abs() > 1.)
                     {
-                        separator(text);
+                        self.next_line(text);
                     }
                     line_y = y;
                 }
                 "Tj" | "TJ" | "'" | "\"" => {
                     if matches!(operation.operator.as_str(), "'" | "\"") {
-                        separator(text);
+                        self.next_line(text);
                     }
                     let Some(encoding) = font else { continue };
                     if let Some(operand) = args.last() {

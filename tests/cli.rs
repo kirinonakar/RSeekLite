@@ -41,7 +41,11 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
     let (_fixture, root, home) = fixture();
     let scope = root.join("Projects");
     fs::write(scope.join("later.txt"), b"cursor text").unwrap();
-    fs::write(scope.join("inside.txt"), b"unique body and cursor text").unwrap();
+    fs::write(
+        scope.join("inside.txt"),
+        b"unique body and cursor text\r\nSecond line",
+    )
+    .unwrap();
     fs::create_dir(root.join("Projects-old")).unwrap();
     fs::write(
         root.join("Projects-old").join("outside.txt"),
@@ -142,6 +146,35 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         }}),
     );
     assert_eq!(content["structuredContent"]["results"], body);
+    let rg = request(
+        "tools/call",
+        json!({"name":"search_content","arguments":{
+            "folder":scope,"text":"cursor text$|^second","rg":true,"case_sensitive":false
+        }}),
+    )["structuredContent"]
+        .clone();
+    assert_eq!(
+        rg["results"][0]["matches"],
+        json!([
+            {"line_number":1,"text":"unique body and cursor text"},
+            {"line_number":2,"text":"Second line"}
+        ])
+    );
+    let rg_page = request(
+        "tools/call",
+        json!({"name":"search_content","arguments":{
+            "folder":scope,"text":"cursor text$|^second","rg":true,"case_sensitive":false,
+            "paginate":true,"limit":1
+        }}),
+    )["structuredContent"]
+        .clone();
+    assert_eq!(rg_page["results"][0], rg["results"][0]);
+    let rg_next = request(
+        "tools/call",
+        json!({"name":"search_content","arguments":{"cursor":rg_page["next_cursor"],"limit":1}}),
+    )["structuredContent"]
+        .clone();
+    assert_eq!(rg_next["results"][0], rg["results"][1]);
     let first = request(
         "tools/call",
         json!({"name":"search_content","arguments":{
@@ -183,8 +216,104 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         json!({"name":"search_files","arguments":{"folder":"Projects"}}),
     );
     assert_eq!(invalid["isError"], true);
+    let long = format!("MARK {}", "한".repeat(2000));
+    fs::write(
+        scope.join("inside.txt"),
+        format!("{long}\n{}", "MARK more\n".repeat(105)),
+    )
+    .unwrap();
+    let rg_capped = request(
+        "tools/call",
+        json!({"name":"search_content","arguments":{
+            "folder":scope,"text":"^MARK","rg":true
+        }}),
+    )["structuredContent"]["results"][0].clone();
+    let lines = rg_capped["matches"].as_array().unwrap();
+    assert_eq!(lines.len(), 100);
+    assert_eq!(lines[0]["truncated"], true);
+    assert!(long.starts_with(lines[0]["text"].as_str().unwrap()));
+    assert_eq!(rg_capped["matches_truncated"], true);
     drop(input);
     assert!(process.wait().unwrap().success());
+}
+
+#[test]
+fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
+    use serde_json::json;
+
+    let (_temp, root, home) = fixture();
+    let log = root.join("server.log");
+    fs::write(&log, "skip\r\nERROR 42\r\nerror 43\r\nERROR 7").unwrap();
+    let mut utf16 = vec![0xff, 0xfe];
+    utf16.extend("skip\r\n한글 42".encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(root.join("utf16.txt"), utf16).unwrap();
+    let long_line = format!("{} ERROR 19", "가".repeat(30_000));
+    fs::write(root.join("long.txt"), format!("first\n{long_line}\nlast\n")).unwrap();
+    fs::write(root.join("meeting.rtf"), br"{\rtf1 first\par ERROR 13}").unwrap();
+    ok(&home, &["--reindex"]);
+
+    let plain = cli(
+        &home,
+        &["--content", "^ERROR [0-9]+$", "--rg", "--ext", "log"],
+    );
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(plain.stdout).unwrap(),
+        format!(
+            "{}:2:ERROR 42\n{}:4:ERROR 7\n",
+            log.display(),
+            log.display()
+        )
+    );
+    let insensitive = ok(
+        &home,
+        &[
+            "--search",
+            "server.log",
+            "--content",
+            "^ERROR [0-9]+$",
+            "--rg",
+            "-i",
+            "--json",
+        ],
+    );
+    assert_eq!(insensitive[0]["matches"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        insensitive[0]["matches"][1],
+        json!({"line_number":3,"text":"error 43"})
+    );
+    let unicode = ok(&home, &["--content", "^한글.*42$", "--rg", "--json"]);
+    assert_eq!(
+        unicode[0]["matches"][0],
+        json!({"line_number":2,"text":"한글 42"})
+    );
+    let long = ok(&home, &["--content", "ERROR 19$", "--rg", "--json"]);
+    assert_eq!(
+        long[0]["matches"][0],
+        json!({"line_number":2,"text":long_line})
+    );
+    for _ in 0..2 {
+        let office = ok(
+            &home,
+            &[
+                "--content",
+                "^ERROR 13$",
+                "--rg",
+                "--types",
+                "office",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            office[0]["matches"][0],
+            json!({"line_number":2,"text":"ERROR 13"})
+        );
+    }
+    assert!(!cli(&home, &["--content", "[", "--rg"]).status.success());
 }
 
 #[test]
@@ -687,6 +816,25 @@ endcmap CMapName currentdict /CMap defineresource pop end end
             .unwrap(),
         1,
     );
+    let rg = &["--content", "^한글$", "--types", "pdf", "--rg", "--json"];
+    for _ in 0..2 {
+        let hits = ok(&home, rg);
+        assert_eq!(
+            hits[0]["matches"][0],
+            serde_json::json!({"line_number":2,"text":"한글"})
+        );
+    }
+    // The large-PDF worker uses the same line boundaries as the in-process parser.
+    pdf.add_object(Stream::new(
+        dictionary! { "Subtype" => "Image" },
+        vec![0; 32 << 20],
+    ));
+    pdf.save(root.join("large.PDF")).unwrap();
+    ok(&home, &["--reindex"]);
+    let hits = ok(&home, rg);
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[1]["name"], "large.PDF");
+    assert_eq!(hits[1]["matches"], hits[0]["matches"]);
     assert_eq!(
         ok(
             &home,
