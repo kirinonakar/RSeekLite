@@ -139,41 +139,41 @@ Search responses include results, elapsed time, the number of skipped candidates
 
 ## Measurements
 
-Measured on December 3, 2026 using the RSeekLite 1.0.0 x64 release build. This build loads desktop DLLs on first use and reuses parent paths during CLI output. The machine ran Windows 11 Pro x64 (build 26300) with an Intel Core i5-13600K, 64 GiB of RAM, and a Samsung SSD 980 NVMe drive.
+Measured on December 4, 2026 with the RSeekLite 1.0.0 x64 release build from commit `1ecd3ea`. The test machine ran Windows 11 Pro x64 (build 26300) with an Intel Core i5-13600K and 64 GiB of RAM. Both tests used temporary files on the Samsung SSD 980 NVMe system drive (NTFS).
 
-### RSeekLite search engine
+### RSeekLite synthetic SQLite benchmark
 
-`RSeekLite.exe --benchmark COUNT` generated a synthetic SQLite index with the optional acceleration indexes enabled. Each scale ran once. The benchmark searches for `report` sorted by name and measures time to the first matching ID and to completion of ID iteration.
+`RSeekLite.exe --benchmark COUNT` built a synthetic SQLite index with the optional acceleration indexes enabled. Each scale ran once. The `report` query used ascending filename order. The search timings measure time to the first matching ID and to the end of ID iteration.
 
 | Synthetic files | Matches | Index build (s) | Database (MB) | Cold first / complete (ms) | Warm first / complete (ms) |
 |---:|---:|---:|---:|---:|---:|
-| 100,000 | 204 | 0.21 | 11.2 | 14.82 / 14.85 | 0.36 / 0.39 |
-| 1,000,000 | 2,037 | 2.60 | 114.3 | 40.61 / 40.80 | 1.78 / 1.93 |
-| 5,000,000 | 10,184 | 15.51 | 570.5 | 398.70 / 399.36 | 8.13 / 8.77 |
-| 10,000,000 | 20,367 | 32.35 | 1,144.1 | 951.41 / 952.64 | 40.58 / 41.85 |
-| 30,000,000 | 61,100 | 102.56 | 3,481.6 | 3,666.42 / 3,669.88 | 184.74 / 188.38 |
+| 100,000 | 204 | 0.22 | 11.2 | 6.78 / 6.82 | 0.30 / 0.32 |
+| 1,000,000 | 2,037 | 2.73 | 114.3 | 43.41 / 43.58 | 1.84 / 1.99 |
+| 5,000,000 | 10,184 | 15.77 | 570.5 | 488.35 / 489.05 | 8.32 / 9.02 |
+| 10,000,000 | 20,367 | 33.89 | 1,144.1 | 905.86 / 907.22 | 44.04 / 46.72 |
+| 30,000,000 | 61,100 | 105.53 | 3,481.6 | 3,963.38 / 3,967.15 | 195.68 / 199.43 |
 
-The cold trial used a fresh database copy written with Windows unbuffered I/O. The warm trial immediately repeated the query on the same connection. The tests ran with normal background activity and storage-controller caching. [100K records](benchmarks/100000.jsonl) · [1M](benchmarks/1000000.jsonl) · [5M](benchmarks/5000000.jsonl) · [10M](benchmarks/10000000.jsonl) · [30M](benchmarks/30000000.jsonl)
+The cold trial opened a fresh database copy written with Windows unbuffered I/O. The warm trial repeated the query immediately on the same connection. Storage-controller caching and normal background activity were present. [100K records](benchmarks/100000.jsonl) · [1M](benchmarks/1000000.jsonl) · [5M](benchmarks/5000000.jsonl) · [10M](benchmarks/10000000.jsonl) · [30M](benchmarks/30000000.jsonl)
 
-### Everything comparison
+### Everything CLI comparison
 
-RSeekLite used its default compact index. Everything 1.4.1.1032 x64 used an isolated portable instance queried through ES 1.1.1.40. Both indexed the same two NTFS folder trees with file sizes, creation dates, modification dates, and attributes enabled. Each query asked for every matching path in ascending name order. [Everything downloads](https://www.voidtools.com/downloads/) · [Benchmark script](scripts/compare-everything.py)
+RSeekLite used its default compact index. Everything 1.4.1.1032 x64 ran as an isolated portable instance queried through ES 1.1.1.40 x64. Both tools indexed the same NTFS folders with file sizes, creation times, modification times, and attributes. The fixtures contained 16 folders with 64 empty files each and 250 folders with 200 empty files each. [Everything downloads](https://www.voidtools.com/downloads/) · [Comparison script](scripts/compare-everything.py)
 
-The comparison measured end-to-end CLI time, including process launch and text output. ES queries a running Everything process, and each RSeekLite invocation opens the saved index directly. The script checked every returned path against the fixture and alternated tool order across nine timed runs after one warm-up per tool and query.
+Each search requested every matching path in ascending filename order. Wall time includes CLI process launch, search, and writing the full paths to a pipe. RSeekLite opened its saved index on each invocation, and ES queried the running Everything instance. Each tool ran one warm-up and nine timed trials per query and fixture, with alternating tool order. The script checked the returned paths against the fixture on every run.
 
 | Files | Query | Matching paths | RSeekLite median (ms) | Everything / ES median (ms) |
 |---:|---|---:|---:|---:|
-| 1,024 | `report-5` | 176 | 9.15 | 34.91 |
-| 1,024 | `report` | 1,024 | 10.52 | 37.18 |
-| 50,000 | `report-5` | 2,750 | 19.40 | 41.44 |
-| 50,000 | `report` | 50,000 | 64.13 | 130.45 |
+| 1,024 | `report-5` | 176 | 12.86 | 39.56 |
+| 1,024 | `report` | 1,024 | 13.50 | 39.83 |
+| 50,000 | `report-5` | 2,750 | 34.01 | 49.42 |
+| 50,000 | `report` | 50,000 | 87.86 | 156.96 |
 
-| Files | RSeekLite saved database (KiB) | Everything saved database (KiB) |
+| Files | RSeekLite main database (KiB) | Everything main database (KiB) |
 |---:|---:|---:|
-| 1,024 | 100.0 | 46.1 |
-| 50,000 | 2,580.0 | 2,207.2 |
+| 1,024 | 104.0 | 46.1 |
+| 50,000 | 2,584.0 | 2,207.2 |
 
-RSeekLite used 26–49% of the Everything CLI wall time in these searches. At 50,000 files its main database was 16.9% larger. These figures describe folder indexes, CLI filename searches, and the saved main database files. [Comparison records](benchmarks/everything.jsonl)
+RSeekLite's median CLI wall time was 31% to 67% lower across the four searches. At 50,000 files its main database was 17.1% larger. The size rows report the logical sizes of the saved main database files. These results cover warmed CLI filename searches on folder indexes. [Comparison records](benchmarks/everything.jsonl)
 
 ## Build, test and distribute
 
