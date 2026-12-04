@@ -25,6 +25,7 @@ Use these options in the `query` argument of `search_files` or `search_content`.
 | `dm:>=2026-01-01 dm:<2026-02-01` | Entries last modified in January 2026 |
 | `file:` or `folder:` | Files only or folders only |
 | `ext:pdf;docx` | Files with any listed extension |
+| `initial:ㅎㄱ` | Consecutive Hangul initials in a filename, such as 한글 and 한국 |
 | `drive:D` | Entries on drive D |
 | `size:>=10MB` | Entries at least 10 MiB in size |
 | `hidden:no` or `system:yes` | Entries without the Windows Hidden attribute or with the System attribute, respectively |
@@ -32,6 +33,8 @@ Use these options in the `query` argument of `search_files` or `search_content`.
 Dates use the local calendar. Both `dc:` and `dm:` accept `YYYY-MM-DD`, `today`, or `yesterday`, optionally preceded by `=`, `>`, `>=`, `<`, or `<=`. A bare date or `=` matches the whole day. `>=` and `<=` include that day. The same comparison operators apply to `size:`. Sizes default to bytes, and `KB`, `MB`, `GB`, and `TB` use powers of 1024.
 
 Plain terms match filenames. Double quotes keep spaces together, and `*` and `?` are wildcards. Spaces or `AND` require all terms, `OR` or `|` matches either group, and `!` or `NOT` excludes a term. Use `path:` to match path text or wildcards.
+
+For filename relevance, pass `"sort":"relevance"` in MCP or `--sort relevance` on the CLI. Exact names and stems rank ahead of prefixes, whole words, and other substrings.
 
 ## CLI
 

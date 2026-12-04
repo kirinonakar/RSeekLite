@@ -413,6 +413,75 @@ fn regex_inlines_case_and_accepts_pasted_filename_escaping() {
 }
 
 #[test]
+fn hangul_initials_and_relevance_match_with_or_without_the_saved_cache() {
+    let (_temp, root, home) = fixture();
+    for name in [
+        "한글.txt",
+        "한국.md",
+        "한-글.txt",
+        "한글.txt",
+        "annual_report.xlsx",
+        "myreports_backup.txt",
+        "report_2026.xlsx",
+        "report.pdf",
+        "report",
+    ] {
+        fs::write(root.join(name), b"").unwrap();
+    }
+    let names = |hits: serde_json::Value| {
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for action in ["--reindex", "--compact-index"] {
+        ok(&home, &[action]);
+        assert_eq!(
+            names(ok(&home, &["--search", "initial:ㅎㄱ ext:txt", "--json"])),
+            ["한글.txt", "한글.txt"],
+        );
+        assert_eq!(
+            names(ok(
+                &home,
+                &[
+                    "--search",
+                    "report",
+                    "--sort",
+                    "relevance",
+                    "--limit",
+                    "5",
+                    "--json"
+                ]
+            )),
+            [
+                "report",
+                "report.pdf",
+                "report_2026.xlsx",
+                "annual_report.xlsx",
+                "보고서 Report.PDF"
+            ],
+        );
+        assert_eq!(
+            names(ok(
+                &home,
+                &[
+                    "--search",
+                    "report",
+                    "--sort",
+                    "relevance",
+                    "--desc",
+                    "--limit",
+                    "1",
+                    "--json"
+                ]
+            )),
+            ["myreports_backup.txt"],
+        );
+    }
+}
+
+#[test]
 fn searches_pdf_text_by_type_and_custom_extension() {
     use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 

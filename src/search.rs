@@ -6,7 +6,7 @@ use rusqlite::{Connection, functions::FunctionFlags, params_from_iter, types::Va
 use serde::Serialize;
 use std::{
     collections::{HashMap, hash_map::Entry},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -299,6 +299,99 @@ pub(crate) fn attribute_enabled(value: &str) -> Result<bool> {
 pub(crate) fn drive_prefix(value: &str) -> String {
     format!("{}:", value.trim_end_matches(['\\', ':']).to_lowercase())
 }
+
+pub(crate) fn initial_pattern(query: &str) -> Result<regex::Regex> {
+    const INITIALS: [char; 19] = [
+        'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ',
+        'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ',
+    ];
+    ensure!(
+        !query.is_empty(),
+        "Enter one or more Hangul initials after initial:"
+    );
+    let mut pattern = String::new();
+    for initial in query.chars() {
+        let index = INITIALS
+            .iter()
+            .position(|&consonant| consonant == initial)
+            .or_else(|| {
+                ('ᄀ'..='ᄒ')
+                    .contains(&initial)
+                    .then(|| (initial as u32 - 'ᄀ' as u32) as usize)
+            })
+            .context("initial: accepts only Hangul initial consonants")?;
+        let offset = index as u32;
+        let first = char::from_u32(0xac00 + offset * 588).unwrap();
+        let last = char::from_u32(first as u32 + 587).unwrap();
+        let leading = char::from_u32(0x1100 + offset).unwrap();
+        let compatibility = INITIALS[index];
+        // Match composed syllables and decomposed UTF-16 names.
+        pattern.push_str(&format!("[{first}-{last}{compatibility}{leading}][ᅡ-ᅵᆨ-ᇂ]*"));
+    }
+    Ok(regex::Regex::new(&pattern)?)
+}
+
+pub(crate) struct NameRelevance(Vec<String>);
+
+impl NameRelevance {
+    pub(crate) fn new(clauses: &[Vec<(String, bool)>], options: &Options) -> Self {
+        let mut names = Vec::new();
+        if !options.regex {
+            for (token, inverted) in clauses.iter().flatten() {
+                if *inverted {
+                    continue;
+                }
+                let name = match token.split_once(':') {
+                    Some((key, value))
+                        if key.eq_ignore_ascii_case("file")
+                            || key.eq_ignore_ascii_case("folder") =>
+                    {
+                        value
+                    }
+                    None if !options.path => token,
+                    _ => continue,
+                };
+                if !name.is_empty() && !name.contains(['*', '?']) {
+                    names.push(if options.case {
+                        name.into()
+                    } else {
+                        name.to_lowercase()
+                    });
+                }
+            }
+        }
+        Self(names)
+    }
+
+    // Lower scores sort first. Windows filename separators, including
+    // underscores, delimit words for this ranking.
+    pub(crate) fn score(&self, name: &str) -> u8 {
+        let stem = Path::new(name).file_stem().and_then(OsStr::to_str);
+        let mut best = 4;
+        for term in &self.0 {
+            if name == term || stem == Some(term.as_str()) {
+                return 0;
+            }
+            if name.starts_with(term) {
+                best = best.min(1);
+            } else {
+                for (start, found) in name.match_indices(term) {
+                    let end = start + found.len();
+                    let before = name[..start].chars().next_back();
+                    let after = name[end..].chars().next();
+                    let word = before.is_none_or(|c| !c.is_alphanumeric())
+                        && after.is_none_or(|c| !c.is_alphanumeric());
+                    best = best.min(if word { 2 } else { 3 });
+                    if word {
+                        break;
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 struct Compiler<'a> {
     db: &'a Connection,
     opt: &'a Options,
@@ -356,6 +449,10 @@ impl Compiler<'_> {
                 return Ok(self.file_extensions(query_extensions(v)));
             }
             "path" => return self.text(v, true),
+            "initial" => {
+                let function = self.regex_function(initial_pattern(v)?)?;
+                return Ok(format!("{function}(f.name)"));
+            }
             "drive" => {
                 self.path = true;
                 let a = self.arg(drive_prefix(v));
@@ -394,14 +491,7 @@ impl Compiler<'_> {
             "f.name"
         };
         if let Some(re) = text_pattern(v, self.opt)? {
-            self.functions += 1;
-            let fun = format!("test_{}", self.functions);
-            self.db.create_scalar_function(
-                fun.as_str(),
-                1,
-                FunctionFlags::SQLITE_DETERMINISTIC,
-                move |ctx| Ok(re.is_match(ctx.get_raw(0).as_str()?)),
-            )?;
+            let fun = self.regex_function(re)?;
             // A plain extension wildcard can use the extension B-tree before regex verification.
             if !path
                 && !self.opt.regex
@@ -452,6 +542,18 @@ impl Compiler<'_> {
         }
         Ok(format!("({})", terms.join(" AND ")))
     }
+
+    fn regex_function(&mut self, regex: regex::Regex) -> Result<String> {
+        self.functions += 1;
+        let name = format!("test_{}", self.functions);
+        self.db.create_scalar_function(
+            name.as_str(),
+            1,
+            FunctionFlags::SQLITE_DETERMINISTIC,
+            move |ctx| Ok(regex.is_match(ctx.get_raw(0).as_str()?)),
+        )?;
+        Ok(name)
+    }
 }
 const DIRECTORY_PATHS: &str = "t(id,path) AS MATERIALIZED (SELECT 0,'' UNION ALL SELECT f.id,CASE WHEN f.parent=0 THEN f.name ELSE rtrim(t.path,'\\')||'\\'||f.name END FROM files f JOIN t ON f.parent=t.id WHERE (f.attr&16)!=0)";
 const PATH_JOIN: &str = " LEFT JOIN t ON t.id=f.parent";
@@ -500,7 +602,7 @@ pub fn order_results(
     };
     let order = order_by(sort, descending)?;
     let mut stmt = db.prepare(&format!(
-        "{cte}SELECT f.id FROM temp.result_ids r CROSS JOIN main.files f ON f.id=r.id{join} ORDER BY {order}"
+        "{cte}SELECT f.id FROM temp.result_ids r CROSS JOIN files f ON f.id=r.id{join} ORDER BY {order}"
     ))?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -577,7 +679,9 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
         functions: 0,
     };
     let mut groups = Vec::new();
-    for terms in clauses(query, opt)? {
+    let clauses = clauses(query, opt)?;
+    let relevance = (opt.sort == "relevance").then(|| NameRelevance::new(&clauses, opt));
+    for terms in clauses {
         let mut group = Vec::new();
         for (value, invert) in terms {
             let term = if opt.regex {
@@ -731,7 +835,22 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
     } else {
         format!("WITH RECURSIVE {} ", ctes.join(", "))
     };
-    let order = order_by(&opt.sort, opt.desc)?;
+    let order = if let Some(relevance) = relevance {
+        db.create_scalar_function(
+            "name_relevance",
+            1,
+            FunctionFlags::SQLITE_DETERMINISTIC,
+            move |ctx| Ok(relevance.score(ctx.get_raw(0).as_str()?)),
+        )?;
+        let field = if opt.case { "f.name" } else { "f.fold" };
+        let direction = if opt.desc { "DESC" } else { "ASC" };
+        format!(
+            "name_relevance({field}) {direction},{}",
+            order_by("name", opt.desc)?
+        )
+    } else {
+        order_by(&opt.sort, opt.desc)?
+    };
     let lim = limit
         .filter(|_| body.is_none() && !check_hidden_on_disk)
         .map(|n| format!(" LIMIT {}", n.min(i64::MAX as u64)))
@@ -767,8 +886,6 @@ pub(crate) fn stream_until_ready(
         1024,
         Some(move || flag.load(Ordering::Relaxed) || ready.as_ref().is_some_and(|ready| ready())),
     );
-    let mut stmt = db.prepare(&plan.sql)?;
-    let mut rows = stmt.query(params_from_iter(&plan.args))?;
     let mut n = 0;
     let mut first = None;
     let mut skipped = 0;
@@ -798,15 +915,23 @@ pub(crate) fn stream_until_ready(
     };
     if plan.limit != Some(0) {
         if let Some(body) = &plan.body {
+            // Body searches use a dedicated reader. After its snapshot is
+            // released, that connection serves results from its temp tables.
+            if db.is_autocommit() {
+                db.execute_batch("BEGIN")?;
+            }
+            let mut stmt = db.prepare(&plan.sql)?;
             body::stream(
                 db,
-                &mut rows,
+                stmt.query(params_from_iter(&plan.args))?,
                 body,
                 plan.check_hidden_on_disk,
                 &cancel,
                 &mut visit,
             )?;
         } else {
+            let mut stmt = db.prepare(&plan.sql)?;
+            let mut rows = stmt.query(params_from_iter(&plan.args))?;
             while let Some(row) = rows.next()? {
                 let id = row.get(0)?;
                 let matched = if plan.check_hidden_on_disk {

@@ -2050,6 +2050,15 @@ fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
         "apply-filter" => apply_saved_filter(s, w),
         "clear-history" => clear_history(s, w)?,
         "delete-filter" => delete_saved_filter(s, w)?,
+        "sort-relevance" => {
+            {
+                let mut config = s.config.borrow_mut();
+                config.sort = "relevance".into();
+                config.descending = false;
+                columns(w, &config);
+            }
+            search(s, w);
+        }
         "rebuild" => {
             tray::signal("rebuild")?;
         }

@@ -22,6 +22,7 @@ use std::{
 
 mod file;
 use file::Data;
+pub(crate) use file::version_path as saved_mapping_path;
 
 pub(crate) struct Cache {
     pub path: PathBuf,
@@ -203,7 +204,7 @@ impl View {
             };
             if query.narrow.is_none()
                 && options.sort == "path"
-                && let Some(order) = self.base.path_order.get()
+                && let Some(order) = self.base.path_order()
             {
                 if !delta.is_empty() && !self.base.prepare_prefixes() {
                     return Ok(false);
@@ -240,7 +241,7 @@ impl View {
         }
         if options.sort == "path"
             && (base.len() > 16_384 || (delta.is_empty() && self.base.prefixes.get().is_none()))
-            && let Some(order) = self.base.path_order.get()
+            && let Some(order) = self.base.path_order()
         {
             if !delta.is_empty() && !self.base.prepare_prefixes() {
                 return Ok(false);
@@ -265,15 +266,35 @@ impl View {
             .into_iter()
             .map(|i| (i, false))
             .chain(delta.into_iter().map(|i| (i, true)))
+            .map(|(i, changed)| {
+                let (names, _) = decode((i, changed));
+                let relevance = query.relevance.as_ref().map_or(0, |ranking| {
+                    let name = if options.case {
+                        names.original_name(i as usize)
+                    } else {
+                        names.name(i as usize)
+                    };
+                    std::str::from_utf8(name).map_or(4, |name| ranking.score(name))
+                });
+                (i, changed, relevance)
+            })
             .collect();
         if options.sort == "path" && matches.len() > 1 && !self.base.prepare_prefixes() {
             return Ok(false);
         }
-        let compare_matches = |&a: &(u32, bool), &b: &(u32, bool)| {
-            let (left, a) = decode(a);
-            let (right, b) = decode(b);
-            compare(left, a, right, b, options)
-        };
+        let compare_matches =
+            |&(a, a_changed, ar): &(u32, bool, u8), &(b, b_changed, br): &(u32, bool, u8)| {
+                let score = if options.desc {
+                    br.cmp(&ar)
+                } else {
+                    ar.cmp(&br)
+                };
+                score.then_with(|| {
+                    let (left, a) = decode((a, a_changed));
+                    let (right, b) = decode((b, b_changed));
+                    compare(left, a, right, b, options)
+                })
+            };
         let first_batch = first_batch
             .min(matches.len())
             .min(limit.unwrap_or(u64::MAX) as usize);
@@ -284,9 +305,9 @@ impl View {
         for batch in [first, rest] {
             ensure!(!cancel.load(Relaxed), "Cancelled");
             batch.sort_unstable_by(compare_matches);
-            for &position in batch.iter() {
+            for &(i, changed, _) in batch.iter() {
                 ensure!(!cancel.load(Relaxed), "Cancelled");
-                let (names, i) = decode(position);
+                let (names, i) = decode((i, changed));
                 if !send(names.entries[i as usize].id)? {
                     return Ok(true);
                 }
@@ -480,6 +501,9 @@ impl<'a> Predicate<'a> {
             (Test::Text(_), Some(matcher)) => {
                 Some(self.text(matcher, term.path, names, i, scratch))
             }
+            (Test::Initials(pattern), _) => {
+                Some(std::str::from_utf8(names.name(i)).is_ok_and(|name| pattern.is_match(name)))
+            }
             (Test::Size(op, size), _) => {
                 entry.flag(HAS_SIZE).then(|| op.matches(entry.size, *size))
             }
@@ -579,7 +603,16 @@ impl<'a> Predicate<'a> {
             // Scan contiguous name bytes for selective terms. Verify the hit fits
             // inside one filename, then skip to the next filename.
             let mut offset = 0;
-            for attempt in 0..4096 {
+            let mut block_start = 0;
+            for attempt in 0usize.. {
+                if attempt > 0 && attempt % 4096 == 0 {
+                    // Dense matches cost less in a sequential entry scan than
+                    // in repeated binary searches through the entry offsets.
+                    if start - block_start < 4096 * 64 {
+                        break;
+                    }
+                    block_start = start;
+                }
                 if attempt % 64 == 0 {
                     ensure!(!cancel.load(Relaxed), "Cancelled");
                 }
@@ -700,6 +733,7 @@ pub(crate) struct Query {
     groups: Vec<Vec<Term>>,
     narrow: Option<String>,
     types: FileTypes,
+    relevance: Option<search::NameRelevance>,
     pub date_anchor: Option<chrono::NaiveDate>,
 }
 
@@ -714,6 +748,7 @@ struct Term {
 enum Test {
     Any,
     Text(Pattern),
+    Initials(regex::Regex),
     Size(Comparison, i64),
     Date {
         created: bool,
@@ -883,6 +918,10 @@ impl Term {
                 "path" => {
                     term.path = true;
                     value = argument;
+                }
+                "initial" => {
+                    term.test = Test::Initials(search::initial_pattern(argument)?);
+                    return Ok(term);
                 }
                 "drive" => {
                     term.test = Test::Drive(search::drive_prefix(argument));
@@ -1423,6 +1462,7 @@ pub(crate) struct Names {
     extensions: Extensions,
     stored_attributes: bool,
     path_order: OnceLock<Data<u32>>,
+    path_order_checked: OnceLock<bool>,
 }
 
 impl Names {
@@ -1509,6 +1549,7 @@ impl Names {
             extensions: Extensions::default(),
             stored_attributes,
             path_order: OnceLock::new(),
+            path_order_checked: OnceLock::new(),
         }
     }
 
@@ -1654,8 +1695,17 @@ impl Names {
                 self.compare_path(a as usize, self, b as usize)
                     .then(a.cmp(&b))
             });
+            let _ = self.path_order_checked.set(true);
             order.into()
         });
+    }
+
+    fn path_order(&self) -> Option<&[u32]> {
+        let order = self.path_order.get()?;
+        // Filename queries need neither the sorted path indices nor their pages.
+        self.path_order_checked
+            .get_or_init(|| order.iter().all(|&i| (i as usize) < self.entries.len()))
+            .then_some(&order[..])
     }
 
     fn prepare_prefixes(&self) -> bool {
@@ -1866,12 +1916,14 @@ impl Names {
         if options.content.is_some()
             || !matches!(
                 options.sort.as_str(),
-                "" | "name" | "path" | "size" | "date"
+                "" | "name" | "path" | "size" | "date" | "relevance"
             )
         {
             return None;
         }
         let clauses = search::clauses(query, options).ok()?;
+        let relevance =
+            (options.sort == "relevance").then(|| search::NameRelevance::new(&clauses, options));
         let one_group = clauses.len() == 1;
         let mut types = FileTypes::from_filters(&options.files).ok()?;
         let mut groups = Vec::new();
@@ -1935,6 +1987,7 @@ impl Names {
             groups,
             narrow,
             types,
+            relevance,
             date_anchor,
         })
     }

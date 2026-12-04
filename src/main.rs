@@ -26,7 +26,7 @@ use windows_sys::Win32::{System::Console::*, UI::WindowsAndMessaging::*};
 const HELP:&str="RSeekLite — Fast file search. Minimal memory. Powered by Rust.
 RSeekLite [--tray | --ui] [--data-dir DIRECTORY]
 RSeekLite --search-folder DIRECTORY  Open the search window scoped to a folder
-RSeekLite --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date] [--desc]
+RSeekLite --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
 RSeekLite --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
 RSeekLite --content TEXT [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
 RSeekLite --install-service | --uninstall-service
@@ -34,7 +34,7 @@ RSeekLite --indexer                  One-shot elevated NTFS indexing
 RSeekLite --service                  Service Control Manager entry point
 RSeekLite --mcp                      Local stdio MCP server
 RSeekLite --licenses NEW.zip         Extract distribution notices
-RSeekLite --benchmark [COUNT]        Synthetic disk-backed index, JSON Lines
+RSeekLite --benchmark [COUNT] [--mmap]   Synthetic disk-backed index, JSON Lines
 RSeekLite --version
 
 Search syntax (--search, --content and the search field)
@@ -42,6 +42,7 @@ Search syntax (--search, --content and the search field)
   *.pdf  ext:pdf             PDF files
   ext:jpg;png;webp           Any listed extension
   file:  folder:             Files only, folders only
+  initial:ㅎㄱ               Match consecutive Hangul initials, such as 한글
   path:\"My Documents\"        Path contains the quoted text
   drive:D                    Entries on drive D
   size:>=100MB               Size filter with >, >=, <, <= or = (KB, MB, GB, TB use 1024)
@@ -158,12 +159,19 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
         "--quit" => tray::quit()?,
         "--help" | "-h" => println!("{HELP}"),
         "--version" => println!("RSeekLite {}", env!("CARGO_PKG_VERSION")),
-        "--benchmark" => benchmark::run(
-            args.get(1)
+        "--benchmark" => {
+            let (values, mmap) = if args.last().is_some_and(|arg| arg == "--mmap") {
+                (&args[1..args.len() - 1], true)
+            } else {
+                (&args[1..], false)
+            };
+            ensure!(values.len() <= 1, "Expected --benchmark [COUNT] [--mmap]");
+            let count = values
+                .first()
                 .map(|v| v.to_string_lossy().parse())
-                .transpose()?
-                .unwrap_or(100000),
-        )?,
+                .transpose()?;
+            benchmark::run(count.unwrap_or(100000), mmap)?;
+        }
         "--reindex" => {
             let mut c = config::Config::load()?;
             let mut roots = vec![];

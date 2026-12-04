@@ -31,7 +31,8 @@ const SEARCH_INSTRUCTIONS: &str = concat!(
     "Size comparisons support =, >, >=, <, and <=. Units are bytes by default, and KB, MB, GB, and TB use powers of 1024.\n",
     "Plain terms match filenames. Double quotes keep spaces together, and * and ? are wildcards. ",
     "Spaces or AND require all terms, OR or | matches either group, and ! or NOT excludes a term. ",
-    "Use path: in query to match path text or a wildcard pattern."
+    "Use path: in query to match path text or a wildcard pattern. ",
+    "Use initial:ㅎㄱ to match consecutive Hangul initials, such as 한글."
 );
 
 pub fn client_config(executable: &Path, data_dir: Option<&Path>) -> Result<String> {
@@ -86,7 +87,7 @@ fn definitions() -> Value {
         },
         "limit": {"type": "integer", "minimum": 1, "maximum": 200},
         "offset": {"type": "integer", "minimum": 0},
-        "sort": {"enum": ["name", "path", "size", "date"]},
+        "sort": {"enum": ["name", "path", "size", "date", "relevance"]},
         "descending": {"type": "boolean"},
         "case_sensitive": {"type": "boolean"},
         "whole_word": {"type": "boolean"}

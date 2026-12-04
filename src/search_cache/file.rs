@@ -64,7 +64,7 @@ impl<T: Pod> Data<T> {
     }
 }
 
-fn version_path(db: &Path, stamp: i64) -> PathBuf {
+pub(crate) fn version_path(db: &Path, stamp: i64) -> PathBuf {
     db.with_extension(format!("db{SUFFIX}{stamp}"))
 }
 
@@ -214,10 +214,6 @@ fn read(file: File, budget: usize) -> Result<Names> {
             <= budget.saturating_sub(offset),
         "Directory prefixes exceed memory budget"
     );
-    ensure!(
-        order.iter().all(|&i| (i as usize) < entries.len()),
-        "Invalid search cache order"
-    );
     let root = &directories[0];
     ensure!(
         root.end == 0 && root.original_end == 0 && root.folded_end == 0,
@@ -242,6 +238,7 @@ fn read(file: File, budget: usize) -> Result<Names> {
         extensions,
         stored_attributes: header.attributes == 1,
         path_order: OnceLock::from(order),
+        path_order_checked: OnceLock::new(),
     })
 }
 fn section<T: Pod>(map: &Arc<MappedFile>, offset: &mut usize, count: u64) -> Result<Data<T>> {
@@ -256,7 +253,7 @@ fn section<T: Pod>(map: &Arc<MappedFile>, offset: &mut usize, count: u64) -> Res
 }
 
 pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) -> Result<()> {
-    let order = names.path_order.get().context("Search order unavailable")?;
+    let order = names.path_order().context("Search order unavailable")?;
     let path = version_path(db, stamp);
     let mut temp = config::temp_file(db.parent().context("Missing index directory")?)?;
     // The filesystem decompresses pages as they are mapped. Unsupported volumes

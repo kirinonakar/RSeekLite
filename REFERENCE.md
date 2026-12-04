@@ -31,6 +31,7 @@ In **Behavior**, enable **Add File Explorer context menu** and click **Save sett
 | `file: report !draft` | Files containing report and excluding draft |
 | `invoice OR receipt` | Either term |
 | `path:"My Documents" drive:D` | Paths on the selected drive |
+| `initial:ㅎㄱ` | Filenames with consecutive Hangul initials, such as 한글 and 한국 |
 | `size:>100MB dm:today` | Files over 100 MiB modified today |
 | `dc:>=2026-01-01 hidden:false` | Entries created on or after the local date without the Hidden attribute |
 | `dm:>=2026-01-01 dm:<2026-02-01` | Entries last modified in January 2026 |
@@ -59,6 +60,7 @@ Enable **File contents** and enter a phrase. The type checkboxes and filename in
 - Built-in readers extract text from DOCX/DOCM, XLSX/XLSM, PPTX/PPTM, Word 97–2003 DOC files, BIFF8 XLS files, binary PPT files, RTF, HWP 2.00/2.10/3.00/5, HWPX, ODT, ODS, and ODP. The RTF reader handles formatting groups, code pages, and Unicode escapes. Text in adjacent formatting runs is joined. Spreadsheet readers resolve referenced shared strings. Numbers are searched using stored or cached values.
 - Built-in PDF search reads the page text layer, including Unicode font mappings. Image-only scans require a text layer from OCR. The PDF reader accepts files up to 1 GiB and handles PDFs that open without a password.
 - Content searches share up to four active file scans per process and return results in the selected sort order. Office and PDF containers of at least 32 MiB are parsed one at a time per process.
+- During a long content scan, the search copies remaining candidates and result metadata into temporary SQLite storage and releases its read transaction on the main index. The search retains the paths and sort order from its original snapshot. Other index readers can still hold a WAL snapshot.
 - The application can cache extracted Office and PDF text on disk with Zstandard level 1 compression for later searches, including after a restart. Existing uncompressed entries are compressed when reused. The 200 MiB cache evicts least recently accessed entries, recording accesses in ten-minute intervals. New entries contain up to 8 MiB of extracted data before compression. On a cache miss, documents of at least 1 MiB stop scanning at the first match. Changed files are parsed again. The cache is stored as `document-text-v1.db` in the application data directory.
 - The application opens documents with the current user's permissions. Office, external converters and preview handlers are unnecessary. Limits are 512 MiB per Office container, 48 MiB per decoded part and 128 MiB of decoded parts per document. Unreadable or unsupported candidates are counted as skipped.
 - File contents are read on demand. The persistent index stores filenames and metadata. The program performs no telemetry or advertising requests. Selecting a network drive can generate normal file-sharing traffic.
@@ -86,6 +88,8 @@ Enable **File contents** and enter a phrase. The type checkboxes and filename in
 CLI search reads a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types text`. Use `--types all` to include supported documents or `--ext 'toml;json'` to choose extensions. When calling the GUI-subsystem executable from an interactive PowerShell session, piping to `Out-Host` makes the shell wait for textual output.
 
 Pass `--folder DIRECTORY` with `--search` or `--content` to search only the directory's indexed descendants. The scope applies to every branch of an `OR` expression.
+
+Choose **Search → Sort by filename relevance** in the search window, pass `--sort relevance` on the CLI, or send `"sort":"relevance"` in MCP. The best positive literal filename term determines the rank. Exact names and stems come first, followed by prefixes, whole words, and other substrings. Ties use filename order.
 
 Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Supply `--data-dir D:\Portable\RSeekData` or set `RSEEKLITE_HOME` for a portable profile. Apply the same profile to tray, CLI and MCP processes. **Tools → Settings → Index** shows the current **Index folder**. Use **Open** to view it in File Explorer, or **Browse…** and **Save settings** to change it. Use a user-private location for the database and search history. `--reindex --root D:\Projects` saves an explicit folder scope and builds it synchronously.
 
@@ -173,6 +177,20 @@ Measured on December 4, 2026 with the RSeekLite 1.0.0 x64 release build from com
 | 30,000,000 | 61,100 | 105.53 | 3,481.6 | 3,963.38 / 3,967.15 | 195.68 / 199.43 |
 
 The cold trial opened a fresh database copy written with Windows unbuffered I/O. The warm trial repeated the query immediately on the same connection. Storage-controller caching and normal background activity were present. [100K records](benchmarks/100000.jsonl) · [1M](benchmarks/1000000.jsonl) · [5M](benchmarks/5000000.jsonl) · [10M](benchmarks/10000000.jsonl) · [30M](benchmarks/30000000.jsonl)
+
+### Saved mmap benchmark
+
+`RSeekLite.exe --benchmark COUNT --mmap` builds a compact index and a saved mmap file, then searches `report` on a fresh unbuffered copy of each file. The second pass uses a new SQLite connection and reuses the validated mapping. The JSON Lines output reports mapping time, time to the first matching ID, and time to finish iterating IDs.
+
+Measured on Windows on December 4, 2026. The 100K and 1M rows are single runs. The 5M row is the median of three runs per implementation.
+
+| Synthetic files | Matches | Cold first / complete (ms) | Warm first / complete (ms) |
+|---:|---:|---:|---:|
+| 100,000 | 204 | 11.59 / 11.62 | 1.02 / 1.05 |
+| 1,000,000 | 2,037 | 65.60 / 65.99 | 4.61 / 5.03 |
+| 5,000,000 | 10,184 | 295.48 / 298.61 | 23.42 / 26.80 |
+
+The earlier mmap implementation returned the first ID in 359.47 ms cold and 70.96 ms warm at 5M records with the same query and result count. The current implementation validates the stored path order when a query uses it and keeps scanning contiguous filename bytes for sparse literal matches. Storage-controller caching and normal system activity can affect the timings.
 
 ### Everything CLI comparison
 
