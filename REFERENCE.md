@@ -127,11 +127,13 @@ Open **Tools → MCP…** to view and copy the JSON configuration with the runni
 
 | Tool | Example arguments |
 |---|---|
-| `search_files` | `{"query":"file: ext:pdf path:\"D:\\Projects\\*\"","limit":25}` |
-| `search_content` | `{"text":"quarterly revenue","types":"office","query":"path:\"D:\\Projects\\*\" ext:xlsx;docx","limit":25}` |
+| `search_files` | `{"query":"file: ext:pdf path:\"D:\\Projects\\*\" dc:today","limit":25}` |
+| `search_content` | `{"text":"quarterly revenue","types":"office","query":"path:\"D:\\Projects\\*\" ext:xlsx;docx dm:>=yesterday","limit":25}` |
 | `index_status` | `{}` |
 
-Use absolute Windows paths in MCP `path:` filters. For a workspace or folder search, include its `path:` filter in the `query` argument on every search call.
+Both search tools accept the same filters in `query`. Use `dc:` for creation dates and `dm:` for last modification dates. For `search_content`, supply the literal text to find inside files in `text`. See [Searching](#searching) for more query examples.
+
+Use absolute Windows paths in MCP `path:` filters. For a workspace or folder search, include its `path:` filter in the `query` argument on every search call and in every `OR` group.
 
 Use one backslash per separator in the decoded `query` string. When writing raw JSON, write each backslash as `\\` and each quote around the path as `\"`. Pass the decoded string directly when the client serializes structured arguments.
 

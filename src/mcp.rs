@@ -21,7 +21,20 @@ const SEARCH_INSTRUCTIONS: &str = concat!(
     r#"For example, path:"D:\Projects\My Workspace\*" includes files in that folder and its subfolders."#,
     "\nFor structured arguments, pass the decoded query string and let the client serialize it. ",
     "When writing raw JSON, escape each backslash and each quote in the query once. ",
-    r#"For example, pass {"query":"path:\"D:\\Projects\\My Workspace\\*\""}."#
+    r#"For example, pass {"query":"path:\"D:\\Projects\\My Workspace\\*\""}."#,
+    "\nBoth search tools accept the same filters in query. ",
+    "For search_content, put the literal text to find inside files in text.\n",
+    "dc: filters by creation date and dm: filters by last modification date. ",
+    "Use a local calendar date in YYYY-MM-DD format, today, or yesterday. ",
+    "Prefix the date with =, >, >=, <, or <=. A bare date or = matches the entire day. ",
+    "Use >= and <= to include the specified day. ",
+    "For example, dc:today matches entries created today, and dm:>=2026-01-01 dm:<2026-02-01 matches entries modified in January 2026.\n",
+    "Use file: or folder: for entry type, ext:pdf;docx for a list of file extensions, ",
+    "drive:D for a drive, size:>=10MB to compare sizes, and hidden:no or system:yes for Windows attributes. ",
+    "Size comparisons support =, >, >=, <, and <=. Units are bytes by default, and KB, MB, GB, and TB use powers of 1024.\n",
+    "Plain terms match filenames. Double quotes keep spaces together, and * and ? are wildcards. ",
+    "Spaces or AND require all terms, OR or | matches either group, and ! or NOT excludes a term. ",
+    "For a folder-scoped OR query, repeat the path: filter in every group."
 );
 
 pub fn client_config(executable: &Path, data_dir: Option<&Path>) -> Result<String> {
