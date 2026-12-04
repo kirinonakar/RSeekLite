@@ -666,10 +666,10 @@ export component MainWindow inherits Window {
                             Text { text: root.ko ? "색인 설정" : "Index settings"; color: Palette.foreground; font-weight: 600; }
                             HorizontalLayout {
                                 spacing: 8px;
-                                SettingLabel { text: root.ko ? "제외 경로" : "Excluded paths"; }
+                                SettingLabel { text: root.ko ? "제외 경로/이름" : "Excluded paths/names"; }
                                 LineEdit {
                                     text <=> root.excludes;
-                                    placeholder-text: "c:\\temp | c:\\tmp";
+                                    placeholder-text: "c:\\temp | c:\\tmp | temp | pagefile.sys";
                                     horizontal-stretch: 1;
                                 }
                             }

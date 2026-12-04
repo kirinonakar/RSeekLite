@@ -432,6 +432,10 @@ fn localized_error(w: &MainWindow, e: &anyhow::Error) -> String {
             "검색 대상과 제외 경로는 절대 경로로 입력하세요",
         ),
         (
+            "Enter absolute paths or separate folder and file names",
+            "제외 항목은 절대 경로 또는 폴더·파일 이름으로 입력하세요",
+        ),
+        (
             "Index folder requires a Unicode path",
             "색인 저장 폴더는 유니코드 경로만 사용할 수 있습니다",
         ),
@@ -1487,23 +1491,33 @@ fn display_path_input(path: &Path) -> String {
     }
 }
 
-fn parse_excluded_paths(text: &str) -> Vec<PathBuf> {
-    text.split('|')
-        .map(path_input)
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .collect()
+fn parse_excludes(text: &str) -> (Vec<PathBuf>, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut names = Vec::new();
+    for entry in text.split('|').map(path_input).filter(|e| !e.is_empty()) {
+        if Path::new(entry).is_absolute() {
+            paths.push(PathBuf::from(entry));
+        } else {
+            names.push(entry.to_owned());
+        }
+    }
+    (paths, names)
 }
 
 #[test]
 fn settings_path_inputs_preserve_spaces_and_accept_copied_paths() {
     assert_eq!(
-        parse_excluded_paths(r#" c:\temp | C:\Program Files | "C:\My Documents" | "#),
-        [
-            PathBuf::from(r"c:\temp"),
-            PathBuf::from(r"C:\Program Files"),
-            PathBuf::from(r"C:\My Documents"),
-        ]
+        parse_excludes(
+            r#" c:\temp | C:\Program Files | "C:\My Documents" | temp | pagefile.sys | "#
+        ),
+        (
+            vec![
+                PathBuf::from(r"c:\temp"),
+                PathBuf::from(r"C:\Program Files"),
+                PathBuf::from(r"C:\My Documents"),
+            ],
+            vec!["temp".to_owned(), "pagefile.sys".to_owned()],
+        )
     );
     let store = Path::new(r"C:\My Index");
     assert_eq!(Path::new(path_input(r#" "C:\My Index" "#)), store);
@@ -1535,6 +1549,7 @@ fn setup(w: &MainWindow, c: &Config) {
         c.exclude
             .iter()
             .map(|path| display_path_input(path))
+            .chain(c.excluded_names.iter().cloned())
             .collect::<Vec<_>>()
             .join(" | ")
             .into(),
@@ -1602,7 +1617,9 @@ fn setup(w: &MainWindow, c: &Config) {
 }
 fn save(s: &State, w: &MainWindow) -> Result<()> {
     let mut c = s.config.borrow().clone();
-    c.exclude = parse_excluded_paths(&w.get_excludes());
+    let (paths, names) = parse_excludes(&w.get_excludes());
+    c.exclude = paths;
+    c.excluded_names = names;
     c.excluded_folder_names = w
         .get_folder_choices()
         .iter()
@@ -1617,8 +1634,10 @@ fn save(s: &State, w: &MainWindow) -> Result<()> {
         .map(|d| PathBuf::from(d.path.as_str()))
         .collect();
     ensure!(
-        c.exclude.iter().all(|p| p.is_absolute()),
-        "Use absolute indexing paths"
+        c.excluded_names
+            .iter()
+            .all(|name| !name.contains(['\\', '/', ':'])),
+        "Enter absolute paths or separate folder and file names"
     );
     let store_path = w.get_store_path();
     let store_path = Path::new(path_input(&store_path));

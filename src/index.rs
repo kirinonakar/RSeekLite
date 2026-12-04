@@ -494,6 +494,7 @@ pub fn excluded(c: &Config, p: &Path) -> bool {
     excluded_by_path(c, p)
         || (!c.excluded_folder_names.is_empty()
             && p.parent().is_some_and(|p| c.excludes_folder_path(p)))
+        || (!c.excluded_names.is_empty() && p.parent().is_some_and(|p| c.excludes_name_path(p)))
 }
 pub(crate) fn excluded_by_path(c: &Config, p: &Path) -> bool {
     within(p, &c.app_home.join("scratch").join(WORK_DIR))
@@ -503,9 +504,15 @@ pub(crate) fn excluded_by_path(c: &Config, p: &Path) -> bool {
         .any(|v| within(p, v))
 }
 pub fn excluded_entry(c: &Config, p: &Path, attributes: u32) -> bool {
+    let Some(name) = p.file_name() else {
+        return false;
+    };
+    // Name exclusions cover files as well as folders, unlike the folder-only list.
+    if !c.excluded_names.is_empty() && c.excludes_name(name) {
+        return true;
+    }
     if attributes & 16 != 0 {
-        p.file_name()
-            .is_some_and(|name| c.excludes_folder_name(name))
+        c.excludes_folder_name(name)
     } else {
         app_artifact(c, p)
     }
@@ -805,9 +812,20 @@ pub fn signature(c: &Config) -> Result<String> {
             paths: &'a [PathBuf],
             folder_names: &'a [String],
         },
+        PathsFoldersAndNames {
+            paths: &'a [PathBuf],
+            folder_names: &'a [String],
+            names: &'a [String],
+        },
     }
-    // Keep the path-only representation when all folder exclusions are disabled.
-    let exclusions = if c.excluded_folder_names.is_empty() {
+    // Keep the older representations while the newer exclusions stay unused.
+    let exclusions = if !c.excluded_names.is_empty() {
+        Exclusions::PathsFoldersAndNames {
+            paths: &c.exclude,
+            folder_names: &c.excluded_folder_names,
+            names: &c.excluded_names,
+        }
+    } else if c.excluded_folder_names.is_empty() {
         Exclusions::Paths(&c.exclude)
     } else {
         Exclusions::PathsAndFolders {

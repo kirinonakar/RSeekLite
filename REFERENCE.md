@@ -6,7 +6,7 @@ Detailed usage, implementation notes, benchmarks, and redistribution information
 
 ## Getting started
 
-Download **RSeekLite.exe** for portable use or **RSeekLite-Setup-x64.exe** for a per-user installation on Windows 11 x64. Start the application as your normal Windows user. The first run indexes accessible files and folders on connected drives. In **Tools → Settings → Index**, choose which drives to exclude and separate excluded paths with `|`. Folder names can contain spaces, and paths copied with surrounding quotes can be pasted directly.
+Download **RSeekLite.exe** for portable use or **RSeekLite-Setup-x64.exe** for a per-user installation on Windows 11 x64. Start the application as your normal Windows user. The first run indexes accessible files and folders on connected drives. In **Tools → Settings → Index**, choose which drives to exclude and separate excluded paths with `|`. Folder names can contain spaces, and paths copied with surrounding quotes can be pasted directly. An entry without a drive or separator is a name, not a path, so `temp` and `pagefile.sys` exclude every folder and file with that name.
 
 The window opens with an empty result table. Type a filename or turn on **File contents** and enter a phrase. Double-click a name to open the item. Double-click the **Path** column to open its containing folder. **Open location** selects the item in Explorer. Right-click a result for its Windows Shell menu.
 
@@ -15,6 +15,8 @@ Double-click the tray icon or press **Ctrl+Alt+Space** to open search. Closing t
 **Tools → Settings** has five tabs for Index, Drives, Appearance, Behavior, and Performance. The Drives tab displays the exclusion checkboxes in a grid. In **Appearance**, choose an installed font. **Automatic** uses Noto Sans CJK JP when available and falls back to Segoe UI. **Save settings** and **Back** stay visible below every tab.
 
 In **Index**, select individual development folders to exclude from every indexed location. Each option starts unchecked. Saving a change rebuilds the index. The match uses the exact folder name, ignoring case, and excludes everything inside it.
+
+**Excluded paths** accepts both absolute paths and plain names separated by `|`. Entries with a drive letter or separator are treated as paths. Entries such as `temp` or `pagefile.sys` are matched against folder and file names at any depth on every indexed location, ignoring case, so `c:\temp | temp | pagefile.sys` skips that folder, every folder named `temp`, and every file named `pagefile.sys`. Name entries cannot contain `\`, `/`, or `:`. Each name also drops an index root that contains it.
 
 ## Searching
 

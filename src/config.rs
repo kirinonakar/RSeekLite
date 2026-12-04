@@ -124,6 +124,7 @@ pub struct Config {
     pub roots: Vec<PathBuf>,
     pub exclude: Vec<PathBuf>,
     pub excluded_folder_names: Vec<String>,
+    pub excluded_names: Vec<String>,
     pub index_dir: Option<PathBuf>,
     pub language: String,
     pub theme: String,
@@ -166,6 +167,7 @@ impl Default for Config {
             index_store: PathBuf::new(),
             exclude: vec![],
             excluded_folder_names: vec![],
+            excluded_names: vec![],
             index_dir: None,
             language: "system".into(),
             theme: "system".into(),
@@ -267,8 +269,10 @@ impl Config {
             self.targets.extend(drives());
         }
         let folder_names = &self.excluded_folder_names;
+        let names = &self.excluded_names;
         self.targets.retain(|p| {
             !folder_path_matches(p, folder_names)
+                && !folder_path_matches(p, names)
                 && !self
                     .excluded_drives
                     .iter()
@@ -289,6 +293,12 @@ impl Config {
     }
     pub fn excludes_folder_path(&self, path: &Path) -> bool {
         folder_path_matches(path, &self.excluded_folder_names)
+    }
+    pub fn excludes_name(&self, name: &OsStr) -> bool {
+        folder_name_matches(name, &self.excluded_names)
+    }
+    pub fn excludes_name_path(&self, path: &Path) -> bool {
+        folder_path_matches(path, &self.excluded_names)
     }
     pub fn save(&self) -> Result<()> {
         let home = home()?;
