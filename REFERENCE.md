@@ -6,17 +6,19 @@ Detailed usage, implementation notes, benchmarks, and redistribution information
 
 ## Getting started
 
-Download **RSeekLite.exe** for portable use or **RSeekLite-Setup-x64.exe** for a per-user installation on Windows 11 x64. Start the application as your normal Windows user. The first run indexes accessible files and folders on connected drives. In **Tools → Settings → Index**, choose which drives to exclude and separate excluded paths with `|`. Folder names can contain spaces, and paths copied with surrounding quotes can be pasted directly. An entry without a drive or separator is a name, not a path, so `temp` and `pagefile.sys` exclude every folder and file with that name.
+Run **RSeekLite.exe** for portable use or **RSeekLite-Setup-x64.exe** for a per-user installation on Windows 11 x64. Start the application as your normal Windows user. By default, the first run indexes accessible files and folders on connected drives.
 
 The window opens with an empty result table. Type a filename or turn on **File contents** and enter a phrase. Double-click a name to open the item. Double-click the **Path** column to open its containing folder. **Open location** selects the item in Explorer. Right-click a result for its Windows Shell menu.
 
 Double-click the tray icon or press **Ctrl+Alt+Space** to open search. Closing the window or pressing Esc returns to the tray by default. **Start in tray at sign-in** registers the executable under the current user's Windows startup settings. The language follows the user's preferred Windows display language, selecting Korean on Korean Windows and English otherwise. Settings include explicit English and Korean choices, system/light/dark themes, and a themed application menu and title bar.
 
-**Tools → Settings** has five tabs for Index, Drives, Appearance, Behavior, and Performance. The Drives tab displays the exclusion checkboxes in a grid. In **Appearance**, choose an installed font. **Automatic** uses Noto Sans CJK JP when available and falls back to Segoe UI. **Save settings** and **Back** stay visible below every tab.
+**Tools → Settings** has four tabs for **Index**, **Appearance**, **Behavior**, and **Performance**. **Save settings** and **Back** stay visible below every tab. In **Appearance**, choose an installed font. **Automatic** uses Noto Sans CJK JP when available and falls back to Segoe UI.
 
-In **Index**, select individual development folders to exclude from every indexed location. Each option starts unchecked. Saving a change rebuilds the index. The match uses the exact folder name, ignoring case, and excludes everything inside it.
+In **Index**, use **Index connected drives** and **Excluded drives** to control which drives are indexed. **Development folders to exclude** removes selected folders and their contents from the index wherever the exact folder name matches, ignoring ASCII letter case. Each option starts unchecked.
 
-**Excluded paths** accepts both absolute paths and plain names separated by `|`. Entries with a drive letter or separator are treated as paths. Entries such as `temp` or `pagefile.sys` are matched against folder and file names at any depth on every indexed location, ignoring case, so `c:\temp | temp | pagefile.sys` skips that folder, every folder named `temp`, and every file named `pagefile.sys`. Name entries cannot contain `\`, `/`, or `:`. Each name also drops an index root that contains it.
+**Excluded paths/names** accepts absolute paths and exact file or folder names separated by `|`. For example, `"C:\My Temp" | temp | pagefile.sys` excludes the specified subtree and any entries named `temp` or `pagefile.sys` across all indexed locations. Names match at any depth, ignoring ASCII letter case, and an indexed root is skipped if any component matches an excluded name. Quoted paths copied from Explorer can be pasted directly. Name entries cannot contain `\`, `/`, or `:`. Saving changes to the indexing scope rebuilds the index.
+
+In **Behavior**, enable **Add File Explorer context menu** and click **Save settings** to register the command for your Windows account. Right-click a folder in File Explorer and choose **Search with RSeekLite** (or **RSeekLite로 검색** in Korean). On Windows 11, look under **Show more options** if the command is in the classic menu. The search window opens scoped to that folder and its indexed subfolders. You can also open the same folder scope with `RSeekLite.exe --search-folder "D:\My Projects"`.
 
 ## Searching
 
@@ -30,30 +32,34 @@ In **Index**, select individual development folders to exclude from every indexe
 | `invoice OR receipt` | Either term |
 | `path:"My Documents" drive:D` | Paths on the selected drive |
 | `size:>100MB dm:today` | Files over 100 MiB modified today |
-| `dc:>=2026-01-01 hidden:false` | Visible entries created on or after the local date |
+| `dc:>=2026-01-01 hidden:false` | Entries created on or after the local date without the Hidden attribute |
+| `dm:>=2026-01-01 dm:<2026-02-01` | Entries last modified in January 2026 |
+| `file: system:yes` | Files with the Windows System attribute |
 
-Space-separated terms use AND. Use double quotes for spaces, `!` or `NOT` for negation, and `|` or `OR` for alternatives. Date filters accept local calendar dates, today, and yesterday. Size suffixes use powers of 1024. Regex mode treats the filename input as a single regular expression.
+Spaces or `AND` require all terms, `!` or `NOT` excludes a term, and `OR` or `|` matches either group. Use double quotes to keep spaces together and `*` or `?` for wildcards. Regex mode treats the entire filename query as one regular expression. **About → Help** lists the query syntax in the app.
+
+Use `dc:` for creation dates and `dm:` for modification dates. Both accept `YYYY-MM-DD`, `today`, or `yesterday` in the local calendar. Date and size filters accept `=`, `>`, `>=`, `<`, and `<=`. For dates, a bare value or `=` matches the whole day, and `>=` and `<=` include that day. Sizes default to bytes. `KB`, `MB`, `GB`, and `TB` use powers of 1024.
 
 Select any combination of **Files**, **Folders**, **Text**, **Office**, **PDF**, and **Custom**. Results can match any selected type. **Files** includes every file type, and **All** clears the type selection. Text, Office, PDF, and Custom can work with an empty filename field. For **Custom**, enter extensions such as `md;log;toml`.
 
-Enable **Exclude dev folders** to hide folders named `venv`, `.venv`, `node_modules`, `.git`, `dist`, `obj`, `bin`, `build`, `target`, `__pycache__`, `.next`, `.nuxt`, `.gradle`, and `.vs` and their contents from search results.
+Enable **Skip dev folders** to hide folders named `venv`, `.venv`, `node_modules`, `.git`, `dist`, `obj`, `bin`, `build`, `target`, `__pycache__`, `.next`, `.nuxt`, `.gradle`, and `.vs` and their contents from search results.
 
-Enable **Exclude hidden files** to omit entries with the Windows Hidden attribute.
+Enable **Skip hidden** to omit entries with the Windows Hidden attribute.
 
-Click **Search in folder…** beside the search field to limit filename and content searches to indexed entries in the selected folder and its subfolders. Use **Clear** beside the folder path to search all indexed locations again. **Save filter** captures the filename and content queries, the folder scope, the file types and custom extensions, and the search options. Selecting an entry in **Saved filters** restores its search criteria and reruns the search. Older entries restore the filename query they originally saved.
+Click **Search in folder…** beside the search field to limit filename and content searches to indexed entries in the selected folder and its subfolders. Use **Clear search folder** beside the folder path to search all indexed locations again. **Save filter** captures the filename and content queries, the folder scope, the file types and custom extensions, and the search options. Selecting an entry in **Saved filters** restores its search criteria and reruns the search. Older entries restore the filename query they originally saved.
 
 Hover over a truncated filename or path to read the full text. Click a column header to sort and drag its edge to resize. Columns, sort order and window geometry are saved. Use Ctrl-click or Shift-click for multiple selection, Ctrl+A in the results for all matches, and **Edit** to copy names or paths. Export writes the ordered results to UTF-8 TSV.
 
 ### Searching inside files
 
-Enable **File contents** and enter a phrase. The type checkboxes and filename input narrow candidates before files are opened. With no type selected, content search covers supported documents and text files, including uncommon extensions and filenames without an extension. Content matching uses literal text with the current case and whole-word settings.
+Enable **File contents** and enter a phrase. The type checkboxes and filename input narrow candidates before files are opened. **All** searches supported documents and text files. **Text** includes plain text with uncommon extensions or no extension. Content matching uses literal text with the current case and whole-word settings.
 
-- Common binary extensions are excluded before opening the file. For unfamiliar extensions or files without an extension, the search checks the first read buffer for binary signatures and text encoding, then reuses that buffer for matching. Text is decoded in chunks with overlap for matches spanning a buffer boundary. The Office preset includes RTF.
+- Common binary extensions are excluded before opening the file. For unfamiliar extensions or files without an extension, the search checks the first read buffer for binary signatures and text encoding, then reuses that buffer for matching. Text is decoded in chunks with overlap for matches spanning a buffer boundary.
 - Detection checks byte-order marks, UTF-16 byte patterns, declared HTML/XML encodings, JIS escape sequences, UTF-8 validity, and legacy decoding candidates. It supports UTF-8, UTF-16, UTF-32 with a BOM, Windows-949, Shift-JIS, ISO-2022-JP, Johab, GB18030, Big5, and a Western single-byte fallback. Short unmarked byte sequences can be ambiguous.
-- Built-in readers extract text from DOCX/DOCM, XLSX/XLSM, PPTX/PPTM, Word 97–2003 DOC files, BIFF8 XLS files, binary PPT files, HWP 2.00/2.10/3.00/5, HWPX, ODT, ODS, and ODP. Text in adjacent formatting runs is joined. Spreadsheet readers resolve referenced shared strings. Numbers are searched using stored or cached values.
+- Built-in readers extract text from DOCX/DOCM, XLSX/XLSM, PPTX/PPTM, Word 97–2003 DOC files, BIFF8 XLS files, binary PPT files, RTF, HWP 2.00/2.10/3.00/5, HWPX, ODT, ODS, and ODP. The RTF reader handles formatting groups, code pages, and Unicode escapes. Text in adjacent formatting runs is joined. Spreadsheet readers resolve referenced shared strings. Numbers are searched using stored or cached values.
 - Built-in PDF search reads the page text layer, including Unicode font mappings. Image-only scans require a text layer from OCR. The PDF reader accepts files up to 1 GiB and handles PDFs that open without a password.
 - Content searches scan candidate files on up to four workers and return results in the selected sort order. Large Office and PDF containers are parsed one at a time to limit peak memory use.
-- Successfully extracted Office and PDF text is cached on disk with Zstandard level 1 compression for later searches, including after a restart. Existing cached text is compressed when used. The cache database is limited to 200 MiB and evicts the oldest stored entries as needed. Changed files are parsed again. The cache is stored as `document-text-v1.db` in the application data directory.
+- The application can cache extracted Office and PDF text on disk with Zstandard level 1 compression for later searches, including after a restart. Existing uncompressed entries are compressed when reused. The cache database is limited to 200 MiB and evicts the oldest stored entries as needed. Changed files are parsed again. The cache is stored as `document-text-v1.db` in the application data directory.
 - The application opens documents with the current user's permissions. Office, external converters and preview handlers are unnecessary. Limits are 512 MiB per Office container, 48 MiB per decoded part and 128 MiB of decoded parts per document. Unreadable or unsupported candidates are counted as skipped.
 - File contents are read on demand. The persistent index stores filenames and metadata. The program performs no telemetry or advertising requests. Selecting a network drive can generate normal file-sharing traffic.
 
@@ -63,18 +69,21 @@ Enable **File contents** and enter a phrase. The type checkboxes and filename in
 .\RSeekLite.exe --search 'report.pdf' --json
 .\RSeekLite.exe --search '*.hwp' --limit 100 --json
 .\RSeekLite.exe --search 'ext:rs' --sort date --desc --json
+.\RSeekLite.exe --search 'path:D:\Projects\* ext:pdf dm:today' --json
 .\RSeekLite.exe --content 'quarterly revenue' --types office --limit 30 --json
 .\RSeekLite.exe --content 'quarterly revenue' --types pdf --limit 30 --json
 .\RSeekLite.exe --search 'path:Projects' --content 'timeout' --ext 'toml;json' --json
 .\RSeekLite.exe --status
 .\RSeekLite.exe --reindex
+.\RSeekLite.exe --compact-index
+.\RSeekLite.exe --search-folder 'D:\My Projects'
 .\RSeekLite.exe --tray
 .\RSeekLite.exe --ui
 .\RSeekLite.exe --hide
 .\RSeekLite.exe --quit
 ```
 
-CLI search reads a transactionally consistent snapshot of the active database directly. JSON results are UTF-8 arrays. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. When calling the GUI-subsystem executable from an interactive PowerShell session, piping to `Out-Host` makes the shell wait for textual output.
+CLI search reads a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types text`. Use `--types all` to include supported documents or `--ext 'toml;json'` to choose extensions. When calling the GUI-subsystem executable from an interactive PowerShell session, piping to `Out-Host` makes the shell wait for textual output.
 
 Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Supply `--data-dir D:\Portable\RSeekData` or set `RSEEKLITE_HOME` for a portable profile. Apply the same profile to tray, CLI and MCP processes. **Tools → Settings → Index** shows the current **Index folder**. Use **Open** to view it in File Explorer, or **Browse…** and **Save settings** to change it. Use a user-private location for the database and search history. `--reindex --root D:\Projects` saves an explicit folder scope and builds it synchronously.
 
@@ -82,12 +91,14 @@ Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Suppl
 
 | Mode | Startup | Changes |
 |---|---|---|
-| Standard user | Enumerate accessible names and metadata in batches | Windows directory notifications, startup reconciliation and a timed fallback for unavailable watches |
-| Service | Use the batched directory scan with a USN checkpoint | Replay changes made during the scan and while the tray was closed |
-| One-shot elevated indexer | Obtain the USN checkpoint through a temporary broker after elevation | Replay changes made during construction before publishing the generation |
+| Standard user | Enumerate accessible names and metadata in batches | Windows directory notifications, startup reconciliation, and a timed fallback for unavailable watches |
+| Optional NTFS service | Add USN checkpoints to directory scans on eligible drives and support explicit MFT scans | Replay changes made during the scan and while the tray was closed |
+| One-shot `--indexer` | Use the installed service for MFT scans or obtain a USN checkpoint for the directory scan through a temporary elevated helper | Replay changes made during construction before publishing the generation |
 
 ```powershell
 .\RSeekLite.exe --install-service
+.\RSeekLite.exe --reindex --scan directory
+.\RSeekLite.exe --reindex --scan mft
 .\RSeekLite.exe --indexer
 .\RSeekLite.exe --uninstall-service
 ```
@@ -96,15 +107,19 @@ Service installation is optional. It copies the binary to **Program Files\RSeekL
 
 The service uses a local-only named pipe. Clients verify the server PID against the SCM. The service opens fixed-format volume device paths and impersonates the requesting client before resolving directories or listing their entries. It accepts a drive letter and journal cursor. The tray owns the on-disk index. The service never starts Slint.
 
-New indexes and full rebuilds use the directory scan with a USN checkpoint wherever the journal is available. Use `--reindex --scan mft` to explicitly enumerate the NTFS MFT on selected drive roots. The service reads accessible directory entries in batches to include hard links and file metadata. Selected folders, non-NTFS drives, and volumes where MFT enumeration fails use the directory scan. The USN checkpoint covers changes made during indexing and while the tray was closed. The running tray follows directory notifications. Choose **Install NTFS service (administrator)** to update an older service binary. [Windows MFT enumeration](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_enum_usn_data) · [Microsoft change journal documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-operations)
+First-run indexing and **Tools → Rebuild index** use the directory scan. A plain `--reindex` queues a rebuild when the tray is running. Pass `--scan directory` to run it synchronously. `--scan mft` requests Master File Table enumeration on indexed NTFS drive roots through the installed service. The service reads accessible directory entries in batches to include hard-link names and file metadata. RSeekLite uses directory scanning for folder roots and whenever MFT enumeration is unavailable or fails. Use `--status` to see the indexing source recorded for each root. Choose **Install NTFS service (administrator)…** to update an older service binary. [Windows MFT enumeration](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_enum_usn_data) · [Microsoft change journal documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-operations)
+
+With a usable USN checkpoint, RSeekLite replays changes made during indexing and while the tray was closed. If startup replay encounters a stale journal cursor, RSeekLite rolls back the partial replay and reconciles the existing index against the directory tree. The running tray follows Windows directory notifications and applies queued live updates during longer reconciliations.
 
 ## Storage and memory
 
-A Win32 tray host owns the hotkey, notification icon, watchers and writer. It prepares a reusable filename search file in the background. The search window maps the file on startup and applies changes from the same SQLite snapshot it uses for result details. Path-sorted searches reuse the saved path order. SQLite handles advanced searches and covers periods when a search file is being prepared. The status bar shows the total indexed entry count. Index updates that leave the current results unchanged keep the existing list and scroll position. After ten seconds in the tray the window releases its search workers, mappings and database handles. The search window process exits at that point by default. **Keep UI (seconds)** can retain the window process longer.
+A Win32 tray host owns the hotkey, notification icon, watchers, and index writer. It prepares a reusable, memory-mapped search cache in the background. The search window and CLI can reuse the saved cache and apply recent changes from the same SQLite snapshot used for result details. The cache supports folder scopes, Boolean and regex queries, extension and metadata filters, and sorting by name, path, size, or modification date. Path-sorted searches can reuse the saved path order. SQLite handles content search and serves filename searches when a usable cache is unavailable.
+
+The status bar shows the total number of indexed entries. Index updates that leave the current results unchanged keep the existing list and scroll position. After ten seconds in the tray, the window releases its search workers, mappings, and database handles. The search window process exits at that point by default. **Keep UI (seconds)** can retain the window process longer.
 
 The application uses an application-specific SQLite schema with a statically linked engine, memory-mapped database pages, WAL transactions, parent IDs, losslessly stored native names and Unicode-aware search keys. The compact default omits the independent extension and trigram indexes. **Accelerate search (larger index)** enables both and can improve eligible queries. Existing indexes can be converted from their stored records when the configured scope and metadata match. [SQLite FTS5](https://www.sqlite.org/fts5.html)
 
-Rebuilds create a new database and atomically replace the generation pointer after committing it. Live writes update individual entries and index terms in a transaction. Search results are spooled as 64-bit IDs. A custom Slint model requests visible pages and uses separate read and write handles for the result spool. Background refresh keeps unchanged rows and selection visible. Selecting all uses a compact selection representation.
+Rebuilds create a new database and atomically replace the generation pointer after committing it. Startup retries temporary sharing violations and can rebuild a corrupt index. Live writes update individual entries and index terms in a transaction. Search results are spooled as 64-bit IDs. A custom Slint model requests visible pages and uses separate read and write handles for the result spool. Background refresh keeps unchanged rows and selection visible. Selecting all uses a compact selection representation.
 
 The `.db` file is the SQLite index. The `.db.search-*` file is a disposable filename search cache. The cache refers to the directory entries already stored in it and assembles full paths in memory when a search needs path text. New database and cache files use transparent compression on volumes that support it. Windows shows the reduction under **Size on disk**. Use `RSeekLite.exe --compact-index` to reclaim unused SQLite space after many deletions, apply compression to an existing index, and regenerate its search cache from the stored records. The operation keeps the existing index available while it writes the compacted copy, so the index volume needs free space for that copy.
 
@@ -127,17 +142,17 @@ Open **Tools → MCP…** to view and copy the JSON configuration with the runni
 
 | Tool | Example arguments |
 |---|---|
-| `search_files` | `{"query":"file: ext:pdf path:\"D:\\Projects\\*\" dc:today","limit":25}` |
-| `search_content` | `{"text":"quarterly revenue","types":"office","query":"path:\"D:\\Projects\\*\" ext:xlsx;docx dm:>=yesterday","limit":25}` |
+| `search_files` | `{"query":"file: ext:pdf path:\"D:\\Projects\\*\" dm:today","limit":25}` |
+| `search_content` | `{"text":"quarterly revenue","types":"office","query":"path:\"D:\\Projects\\*\" ext:xlsx;docx dc:>=yesterday","limit":25}` |
 | `index_status` | `{}` |
 
-Both search tools accept the same filters in `query`. Use `dc:` for creation dates and `dm:` for last modification dates. For `search_content`, supply the literal text to find inside files in `text`. See [Searching](#searching) for more query examples.
+Use `index_status` to check that the index is ready and covers the intended folder. Both search tools accept filename, path, extension, date, size, and attribute filters in `query`. The server includes query syntax and escaping examples in its initialization instructions and tool schemas. For `search_content`, put the literal phrase in `text` and use `types` to choose `text` (the default), `office`, `pdf`, `all`, or `custom`. With `custom`, pass a semicolon-separated list in `extensions`. See [Searching](#searching) for more query examples.
 
 Use absolute Windows paths in MCP `path:` filters. For a workspace or folder search, include its `path:` filter in the `query` argument on every search call and in every `OR` group.
 
 Use one backslash per separator in the decoded `query` string. When writing raw JSON, write each backslash as `\\` and each quote around the path as `\"`. Pass the decoded string directly when the client serializes structured arguments.
 
-Search responses include results, elapsed time, the number of skipped candidates, and the next offset if available. The default page size is 50 and the maximum is 200. Separate pages observe the current index. Connect only clients intended to access the current user's local search results. The repository includes an English [agent skill](skills/rseeklite/SKILL.md).
+Search responses include `results`, `elapsed_ms`, `skipped_files`, and `next_offset`. The default page size is 50 and the maximum is 200. If `next_offset` is a number, send it as `offset` with the same search arguments. Each page uses the current index. Connect only clients intended to access the current user's local search results. The repository includes an English [agent skill](skills/rseeklite/SKILL.md).
 
 ## Measurements
 
@@ -185,7 +200,7 @@ cargo build --release --locked
 python scripts/check-content.py
 python scripts/check-client.py
 python scripts/measure-windows.py
-.\scripts\package.ps1
+.\scripts\package.ps1 -Version 1.0.0
 ```
 
 Use stable Rust with the x64 MSVC toolchain and Windows SDK. Packaging uses Inno Setup 6. The Cargo target statically links the MSVC runtime. The release executable is **target/x86_64-pc-windows-msvc/release/RSeekLite.exe**. The packaging script creates the portable EXE, the per-user installer and SHA-256 checksums under **dist**.
