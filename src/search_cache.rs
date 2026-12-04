@@ -130,7 +130,7 @@ impl View {
         if self.revision == old.revision {
             return Ok(false);
         }
-        if options.exclude_hidden && !self.base.stored_attributes {
+        if options.folder.is_some() || (options.exclude_hidden && !self.base.stored_attributes) {
             return Ok(true);
         }
         if !self.base.prepare_query_paths(query, options)
@@ -165,6 +165,7 @@ impl View {
 
     pub fn stream(
         &self,
+        db: &Connection,
         query: &Query,
         options: &Options,
         cancel: &AtomicBool,
@@ -188,48 +189,52 @@ impl View {
             Ok::<_, anyhow::Error>(remaining > 0)
         };
         let filter = Predicate::new(query, options);
-        let shadowed = self
-            .overlay
-            .as_ref()
-            .map_or(&[][..], |overlay| overlay.shadowed.as_slice());
-        let delta = if let Some(overlay) = &self.overlay {
-            filter.collect(&overlay.names, &[], cancel)?
+        let (base, delta) = if let Some(folder) = &options.folder {
+            self.collect_folder(db, folder, &filter, cancel)?
         } else {
-            Vec::new()
-        };
-        if query.narrow.is_none()
-            && options.sort == "path"
-            && let Some(order) = self.base.path_order.get()
-        {
-            if !delta.is_empty() && !self.base.prepare_prefixes() {
-                return Ok(false);
-            }
-            let types = SelectedTypes::new(&query.types, &self.base.extensions);
-            let mut excluded = Vec::new();
-            let mut path = MatchScratch::default();
-            if !shadowed.is_empty() {
-                excluded.resize(self.base.entries.len(), false);
-                for &i in shadowed {
-                    excluded[i] = true;
+            let shadowed = self
+                .overlay
+                .as_ref()
+                .map_or(&[][..], |overlay| overlay.shadowed.as_slice());
+            let delta = if let Some(overlay) = &self.overlay {
+                filter.collect(&overlay.names, &[], cancel)?
+            } else {
+                Vec::new()
+            };
+            if query.narrow.is_none()
+                && options.sort == "path"
+                && let Some(order) = self.base.path_order.get()
+            {
+                if !delta.is_empty() && !self.base.prepare_prefixes() {
+                    return Ok(false);
                 }
+                let types = SelectedTypes::new(&query.types, &self.base.extensions);
+                let mut excluded = Vec::new();
+                let mut path = MatchScratch::default();
+                if !shadowed.is_empty() {
+                    excluded.resize(self.base.entries.len(), false);
+                    for &i in shadowed {
+                        excluded[i] = true;
+                    }
+                }
+                // With only filters selected, the stored order can emit matches
+                // immediately without a full scan before the first page.
+                self.stream_ordered(
+                    if types.empty() { &[] } else { order },
+                    delta,
+                    options,
+                    cancel,
+                    |i| {
+                        excluded.get(i).copied() != Some(true)
+                            && types.matches(&self.base.entries[i])
+                            && filter.matches(&self.base, i, &mut path)
+                    },
+                    send,
+                )?;
+                return Ok(true);
             }
-            // With only filters selected, the stored order can emit matches
-            // immediately without a full scan before the first page.
-            self.stream_ordered(
-                if types.empty() { &[] } else { order },
-                delta,
-                options,
-                cancel,
-                |i| {
-                    excluded.get(i).copied() != Some(true)
-                        && types.matches(&self.base.entries[i])
-                        && filter.matches(&self.base, i, &mut path)
-                },
-                send,
-            )?;
-            return Ok(true);
-        }
-        let base = filter.collect(&self.base, shadowed, cancel)?;
+            (filter.collect(&self.base, shadowed, cancel)?, delta)
+        };
         if base.is_empty() && delta.is_empty() {
             return Ok(true);
         }
@@ -288,6 +293,41 @@ impl View {
             }
         }
         Ok(true)
+    }
+
+    fn collect_folder(
+        &self,
+        db: &Connection,
+        folder: &std::path::Path,
+        filter: &Predicate<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        let mut base = Vec::new();
+        let mut delta = Vec::new();
+        let base_types = SelectedTypes::new(filter.types, &self.base.extensions);
+        let delta_types = self
+            .overlay
+            .as_ref()
+            .map(|overlay| SelectedTypes::new(filter.types, &overlay.names.extensions));
+        if base_types.empty() && delta_types.as_ref().is_none_or(SelectedTypes::empty) {
+            return Ok((base, delta));
+        }
+        let mut scratch = MatchScratch::default();
+        search::folder_candidates(db, folder, |id| {
+            ensure!(!cancel.load(Relaxed), "Cancelled");
+            if let Some((names, i)) = self.find(id) {
+                let (types, output) = if std::ptr::eq(names, self.base.as_ref()) {
+                    (&base_types, &mut base)
+                } else {
+                    (delta_types.as_ref().unwrap(), &mut delta)
+                };
+                if types.matches(&names.entries[i]) && filter.matches(names, i, &mut scratch) {
+                    output.push(i as u32);
+                }
+            }
+            Ok(())
+        })?;
+        Ok((base, delta))
     }
 
     fn stream_ordered(
@@ -355,7 +395,7 @@ struct CompiledTerm<'a> {
 
 enum Matcher<'a> {
     Literal(Finder<'a>),
-    Pattern(&'a regex::Regex),
+    Pattern(&'a regex::Regex, Option<Finder<'a>>),
 }
 
 impl<'a> Predicate<'a> {
@@ -371,7 +411,15 @@ impl<'a> Predicate<'a> {
                             Test::Text(Pattern::Literal(text)) => {
                                 Some(Matcher::Literal(Finder::new(text.as_bytes())))
                             }
-                            Test::Text(Pattern::Regex(regex)) => Some(Matcher::Pattern(regex)),
+                            Test::Text(Pattern::Regex {
+                                regex,
+                                edge,
+                                interior,
+                            }) => {
+                                let required = interior.as_ref().or(edge.as_ref())
+                                    .map(|text| Finder::new(text.as_bytes()));
+                                Some(Matcher::Pattern(regex, required))
+                            }
                             _ => None,
                         };
                         CompiledTerm { term, matcher }
@@ -392,11 +440,8 @@ impl<'a> Predicate<'a> {
 
     fn matches(&self, names: &Names, i: usize, scratch: &mut MatchScratch) -> bool {
         let entry = &names.entries[i];
-        let folder = entry.attributes & 16 != 0;
         (!self.options.exclude_hidden || entry.attributes & 2 == 0)
-            && (!self.options.exclude_dev
-                || (names.directories[entry.directory as usize].flags & DIR_EXCLUDED == 0
-                    && (!folder || !std::str::from_utf8(names.name(i)).is_ok_and(dev_path))))
+            && (!self.options.exclude_dev || entry.in_dev_folder == 0)
             && (self.groups.is_empty()
                 || self.groups.iter().any(|group| {
                     group.iter().all(|condition| {
@@ -505,7 +550,10 @@ impl<'a> Predicate<'a> {
                             || matches_boundary(finder, prefix, name, &mut scratch.boundary)
                     })
             }
-            Matcher::Pattern(regex) => {
+            Matcher::Pattern(regex, required) => {
+                if required.as_ref().is_some_and(|finder| finder.find(names.name(i)).is_none()) {
+                    return false;
+                }
                 let name = names.original_name(i);
                 let value = if path {
                     scratch.full_path(names.original_prefix(directory), name)
@@ -526,7 +574,7 @@ impl<'a> Predicate<'a> {
         }
         let mut start = 0;
         if names.entries.len() >= 4096
-            && let Some(finder) = &self.narrow
+            && let Some(finder) = self.name_finder(&names.names)
         {
             // Scan contiguous name bytes for selective terms. Verify the hit fits
             // inside one filename, then skip to the next filename.
@@ -568,6 +616,30 @@ impl<'a> Predicate<'a> {
             }
         }
         Ok(found)
+    }
+
+    fn name_finder(&self, names: &[u8]) -> Option<&Finder<'a>> {
+        let edge = self.narrow.as_ref()?;
+        if self.options.regex
+            && let [group] = self.groups.as_slice()
+            && let [term] = group.as_slice()
+            && let Some(Matcher::Pattern(_, Some(interior))) = &term.matcher
+            && edge.needle() != interior.needle()
+        {
+            // A short required literal can be rarer than an extension. Sample
+            // only to pick a starting point; both literals are mandatory.
+            let sample = 16 * 1024;
+            let hits = |finder: &Finder<'_>| {
+                [0, names.len() / 2, names.len().saturating_sub(sample)]
+                    .into_iter()
+                    .map(|i| finder.find_iter(&names[i..(i + sample).min(names.len())]).count())
+                    .sum::<usize>()
+            };
+            if hits(interior) < hits(edge) {
+                return Some(interior);
+            }
+        }
+        Some(edge)
     }
 }
 
@@ -655,17 +727,23 @@ enum Test {
 
 enum Pattern {
     Literal(String),
-    Regex(regex::Regex),
+    Regex {
+        regex: regex::Regex,
+        edge: Option<String>,
+        interior: Option<String>,
+    },
 }
 
-fn regex_prefilter(regex: &regex::Regex, case: bool) -> Option<String> {
+fn regex_prefilters(regex: &regex::Regex, case: bool) -> (Option<String>, Option<String>) {
+    use regex_syntax::hir::{Class, HirKind};
     use regex_syntax::hir::literal::{ExtractKind, Extractor};
-    let hir = regex_syntax::ParserBuilder::new()
+    let Ok(hir) = regex_syntax::ParserBuilder::new()
         .case_insensitive(!case)
         .build()
-        .parse(regex.as_str())
-        .ok()?;
-    [ExtractKind::Prefix, ExtractKind::Suffix]
+        .parse(regex.as_str()) else {
+            return (None, None);
+        };
+    let edge = [ExtractKind::Prefix, ExtractKind::Suffix]
         .into_iter()
         .filter_map(|kind| {
             // Only a prefix or suffix shared by every regex alternative is
@@ -705,7 +783,44 @@ fn regex_prefilter(regex: &regex::Regex, case: bool) -> Option<String> {
                     .collect()
             })
         })
-        .max_by_key(String::len)
+        .max_by_key(String::len);
+
+    let mut interior = String::new();
+    if let HirKind::Concat(parts) = hir.kind() {
+        // Anchors do not turn an edge literal into a separate interior needle.
+        let is_text = |part: &regex_syntax::hir::Hir| !matches!(part.kind(), HirKind::Look(_));
+        let span = parts.iter().position(is_text).unwrap_or(0)
+            ..parts.iter().rposition(is_text).map_or(0, |i| i + 1);
+        let mut run = String::new();
+        let mut start = 0;
+        for (i, part) in parts[span].iter().enumerate() {
+            match part.kind() {
+                HirKind::Literal(literal) if literal.0.is_ascii() => {
+                    run.extend(literal.0.iter().map(|byte| byte.to_ascii_lowercase() as char));
+                    continue;
+                }
+                HirKind::Class(Class::Unicode(class)) => {
+                    let ranges = class.ranges();
+                    if let Some(first) = ranges.first() {
+                        let folded = first.start().to_ascii_lowercase();
+                        if folded.is_ascii() && ranges.iter().all(|range| {
+                            range.start() == range.end() && range.start().to_ascii_lowercase() == folded
+                        }) {
+                            run.push(folded);
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if start > 0 && run.len() > interior.len() {
+                std::mem::swap(&mut run, &mut interior);
+            }
+            run.clear();
+            start = i + 1;
+        }
+    }
+    (edge, (interior.len() >= 2).then_some(interior))
 }
 
 enum Comparison {
@@ -807,7 +922,12 @@ impl Term {
             {
                 term.extensions = Some(vec![ext.to_lowercase()]);
             }
-            Pattern::Regex(regex)
+            let (edge, interior) = if term.path {
+                (None, None)
+            } else {
+                regex_prefilters(&regex, options.case)
+            };
+            Pattern::Regex { regex, edge, interior }
         } else {
             Pattern::Literal(if options.case {
                 value.to_owned()
@@ -1161,7 +1281,7 @@ struct Entry {
     directory: u32,
     attributes: u32,
     flags: u32,
-    reserved: u32,
+    in_dev_folder: u32,
 }
 
 impl Entry {
@@ -1555,7 +1675,7 @@ impl Names {
                     if !self.prepare_prefixes() {
                         return false;
                     }
-                    if options.case || matches!(pattern, Pattern::Regex(_)) {
+                    if options.case || matches!(pattern, Pattern::Regex { .. }) {
                         self.original_prefixes
                             .get_or_init(|| self.expand_original_prefixes());
                     }
@@ -1700,6 +1820,10 @@ impl Names {
         if normalized.is_none() {
             names[start..end].make_ascii_lowercase();
         }
+        let attributes: u32 = row.get(2)?;
+        let in_dev_folder = self.directories[directory as usize].flags & DIR_EXCLUDED != 0
+            || (attributes & 16 != 0
+                && std::str::from_utf8(&names[start..end]).is_ok_and(dev_path));
         let differs = names[start..end] != *name;
         ensure!(
             self.original_names.len() + if differs { name.len() } else { 0 } <= name_budget - end,
@@ -1723,12 +1847,12 @@ impl Names {
             end: u32::try_from(end)?,
             original_end: u32::try_from(self.original_names.len())?,
             directory,
-            attributes: row.get(2)?,
+            attributes,
             flags: u32::from(normalized.is_some()) * ALT_NAME
                 | u32::from(size.is_some()) * HAS_SIZE
                 | u32::from(modified.is_some()) * HAS_DATE
                 | u32::from(created.is_some()) * HAS_CREATED,
-            reserved: 0,
+            in_dev_folder: in_dev_folder.into(),
         };
         entry.set_extension(self.extensions.intern(extension)?);
         self.entries.vec().push(entry);
@@ -1737,7 +1861,6 @@ impl Names {
 
     pub fn query(query: &str, options: &Options) -> Option<Query> {
         if options.content.is_some()
-            || options.folder.is_some()
             || !matches!(
                 options.sort.as_str(),
                 "" | "name" | "path" | "size" | "date"
@@ -1779,8 +1902,8 @@ impl Names {
                                     text.clone()
                                 })
                             }
-                            Test::Text(Pattern::Regex(regex)) => {
-                                regex_prefilter(regex, options.case)
+                            Test::Text(Pattern::Regex { edge, interior, .. }) => {
+                                edge.as_ref().or(interior.as_ref()).cloned()
                             }
                             _ => None,
                         };
@@ -2075,7 +2198,7 @@ mod tests {
                 };
                 let parsed = Names::query(query, &options).unwrap();
                 let mut cached = Vec::new();
-                view.stream(&parsed, &options, &Default::default(), 48, None, |id| {
+                view.stream(&db, &parsed, &options, &Default::default(), 48, None, |id| {
                     cached.push(id);
                     Ok(())
                 })
@@ -2101,6 +2224,8 @@ mod tests {
                 .is_some()
         );
         assert!(Names::query(r"report|.*", &opts).unwrap().narrow.is_none());
+        let regex = search::text_pattern(r"(?i).*bd[0-9]+\.txt$", &opts).unwrap().unwrap();
+        assert_eq!(regex_prefilters(&regex, false), (Some(".txt".into()), Some("bd".into())));
     }
 
     #[test]
@@ -2209,7 +2334,7 @@ mod tests {
                     let mut actual = Vec::new();
                     assert!(
                         cache
-                            .stream(&parsed, &opt, &Default::default(), 2, None, |id| {
+                            .stream(&db, &parsed, &opt, &Default::default(), 2, None, |id| {
                                 actual.push(id);
                                 Ok(())
                             })
@@ -2263,7 +2388,7 @@ mod tests {
             let query = Names::query(query, &options).unwrap();
             let mut hits = Vec::new();
             assert!(view
-                .stream(&query, &options, &cancel, 48, None, |id| {
+                .stream(&db, &query, &options, &cancel, 48, None, |id| {
                     hits.push(id);
                     Ok(())
                 })
@@ -2280,6 +2405,56 @@ mod tests {
             assert_eq!(mapped.original_prefix(slot), original.original_prefix(slot));
             assert_eq!(mapped.folded_prefix(slot), original.folded_prefix(slot));
         }
+    }
+
+    #[test]
+    fn cached_folder_scope_tracks_nested_roots_and_live_moves() {
+        let db = Connection::open_in_memory().unwrap();
+        index::schema(&db).unwrap();
+        let root = add(&db, 0, r"C:\Project", 16);
+        let work = add(&db, root, "Work", 16);
+        let dev = add(&db, work, "NODE_MODULES", 16);
+        let dev_file = add(&db, dev, "dev.txt", 0);
+        let moved = add(&db, work, "moved.txt", 0);
+        let nested_root = add(&db, 0, r"C:\Project\Work\External", 16);
+        let kept = add(&db, nested_root, "kept.txt", 0);
+        add(&db, root, "outside.txt", 0);
+        index::finish(&db, false).unwrap();
+        index::enable_search_changes(&db).unwrap();
+        let names = Names::load(&db, 8, &Default::default(), 1024 * 1024).unwrap();
+        names.prepare_path_order(&Default::default());
+        let base = Base { names: Arc::new(names), revision: 0 };
+        let mut options = Options {
+            folder: Some(r"c:\project\work".into()),
+            exclude_dev: true,
+            sort: "path".into(),
+            ..Default::default()
+        };
+        let find = |revision, options: &Options| {
+            let view = View::with_changes(&base, &db, revision, None).unwrap().unwrap();
+            let query = Names::query("", options).unwrap();
+            let mut hits = Vec::new();
+            assert!(view.stream(&db, &query, options, &Default::default(), 48, None, |id| {
+                hits.push(id);
+                Ok(())
+            }).unwrap());
+            let plan = search::plan(&db, "", options, None).unwrap();
+            let mut expected = Vec::new();
+            search::stream(&db, &plan, Default::default(), |id| {
+                expected.push(id);
+                Ok(())
+            }).unwrap();
+            assert_eq!(hits, expected);
+            hits
+        };
+        assert_eq!(find(0, &options), [nested_root, kept, moved]);
+
+        index::relocate(&db, moved, root, OsStr::new("moved.txt")).unwrap();
+        index::relocate(&db, dev, work, OsStr::new("Packages")).unwrap();
+        let revision = index::search_revision(&db).unwrap().unwrap();
+        assert_eq!(find(revision, &options), [nested_root, kept, dev, dev_file]);
+        options.folder = Some(r"C:\Project\Missing".into());
+        assert!(find(revision, &options).is_empty());
     }
 
     #[test]
@@ -2354,7 +2529,7 @@ mod tests {
             let parsed = Names::query("keep", &options).unwrap();
             let mut hits = Vec::new();
             mapped
-                .stream(&parsed, &options, &Default::default(), 48, None, |id| {
+                .stream(&reader, &parsed, &options, &Default::default(), 48, None, |id| {
                     hits.push(id);
                     Ok(())
                 })
@@ -2406,7 +2581,7 @@ mod tests {
                 .unwrap()
         );
         let mut hits = Vec::new();
-        view.stream(&parsed, &options, &Default::default(), 48, None, |id| {
+        view.stream(&fresh, &parsed, &options, &Default::default(), 48, None, |id| {
             hits.push(id);
             Ok(())
         })
@@ -2459,7 +2634,7 @@ mod tests {
             .unwrap();
             let mut cached = Vec::new();
             let query = Names::query(term, &options).unwrap();
-            view.stream(&query, &options, &Default::default(), 48, limit, |id| {
+            view.stream(&db, &query, &options, &Default::default(), 48, limit, |id| {
                 cached.push(id);
                 Ok(())
             })

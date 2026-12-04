@@ -65,7 +65,11 @@ pub fn needs_generation(c: &Config) -> Result<bool> {
         let signature: Option<String> = db
             .query_row("SELECT value FROM meta WHERE key='signature'", [], |r| r.get(0))
             .optional()?;
-        Ok(signature != Some(self::signature(c)?))
+        if signature != Some(self::signature(c)?) {
+            return Ok(true);
+        }
+        ensure_dev_index(&db)?;
+        Ok(false)
     };
     match check() {
         Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| {
@@ -237,6 +241,23 @@ pub fn lock(c: &Config) -> Result<fs::File> {
     Ok(f)
 }
 pub const PARENT_INDEX: &str = "CREATE INDEX IF NOT EXISTS by_parent ON files(parent)";
+pub(crate) fn dev_directory_condition() -> String {
+    let names = crate::config::DEVELOPMENT_FOLDERS
+        .iter()
+        .map(|name| format!("'{}'", name.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("parent!=0 AND (attr&16)!=0 AND fold IN ({names})")
+}
+
+fn ensure_dev_index(db: &Connection) -> Result<()> {
+    db.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS by_dev_name ON files(id) WHERE {}",
+        dev_directory_condition()
+    ))?;
+    Ok(())
+}
+
 pub fn schema(db: &Connection) -> Result<()> {
     db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA user_version=4;
     CREATE TABLE files(id INTEGER PRIMARY KEY,parent INTEGER NOT NULL,raw BLOB NOT NULL,display TEXT,norm TEXT,
@@ -255,6 +276,7 @@ pub fn schema(db: &Connection) -> Result<()> {
 pub fn finish(db: &Connection, tri: bool) -> Result<()> {
     db.execute_batch(PARENT_INDEX)?;
     db.execute_batch("CREATE INDEX by_dir_parent ON files(parent) WHERE (attr&16)!=0;")?;
+    ensure_dev_index(db)?;
     if tri {
         db.execute_batch("CREATE INDEX by_ext ON files(ext) WHERE ext IS NOT NULL; CREATE INDEX by_parent_name ON files(parent,raw);")?;
         db.execute_batch("CREATE VIRTUAL TABLE grams USING fts5(fold,content='files',content_rowid='id',tokenize='trigram case_sensitive 1',detail=none,columnsize=0);
@@ -926,6 +948,7 @@ pub fn compact(c: &Config) -> Result<(PathBuf, u64, u64)> {
         let compacted = Connection::open_with_flags(&destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         if compacted.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))? == VERSION {
             enable_search_changes(&compacted)?;
+            ensure_dev_index(&compacted)?;
         }
         compacted.execute_batch("PRAGMA journal_mode=WAL")?;
         drop(compacted);
@@ -970,7 +993,7 @@ fn generation_file(name: &str) -> Option<(&str, &str)> {
     (pid.parse::<u32>().is_ok()
         && timestamp.parse::<u128>().is_ok()
         && (matches!(suffix, "" | "-wal" | "-shm" | "-journal" | ".search-lock")
-            || [".search-", ".search-v2-", ".search-v3-", ".search-v4-"].iter().any(|prefix|
+            || [".search-", ".search-v2-", ".search-v3-", ".search-v4-", ".search-v5-"].iter().any(|prefix|
                 suffix.strip_prefix(prefix).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())))))
     .then_some((stem, suffix))
 }

@@ -317,7 +317,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 Ok(())
             };
             let cached = if let Some((view, parsed)) = view.zip(parsed) {
-                view.stream(&parsed, &opt, &cancel, 48, limit, &mut emit)?
+                view.stream(&db, &parsed, &opt, &cancel, 48, limit, &mut emit)?
             } else {
                 false
             };

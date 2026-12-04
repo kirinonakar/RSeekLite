@@ -208,6 +208,26 @@ fn query_language_and_unicode() {
     assert!(!cli(&home, &["--search", "[", "--regex"]).status.success());
 }
 #[test]
+fn regex_inlines_case_and_accepts_pasted_filename_escaping() {
+    let (_temp, root, home) = fixture();
+    for name in ["BD12.TXT", "prefixbd007.txt", "bd3-copy.txt", "bd4.log"] {
+        fs::write(root.join(name), b"").unwrap();
+    }
+    // The first pass uses SQLite and the second uses the persisted search cache.
+    for action in ["--reindex", "--compact-index"] {
+        ok(&home, &[action]);
+        for pattern in [r"(?i).*bd[0-9]+\.txt$", r"(?i).\*bd[0-9]+\\.txt$"] {
+            let result = ok(&home, &["--search", pattern, "--regex", "--case", "--json"]);
+            let names = result.as_array().unwrap().iter()
+                .map(|hit| hit["name"].as_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(names, ["BD12.TXT", "prefixbd007.txt"]);
+        }
+        let untouched = ok(&home, &["--search", r"(?i).\*bd[0-9]+\\.txt$", "--regex", "--path", "--json"]);
+        assert_eq!(untouched, serde_json::json!([]));
+    }
+}
+
+#[test]
 fn searches_pdf_text_by_type_and_custom_extension() {
     use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 
@@ -423,7 +443,7 @@ fn compaction_reclaims_pages_and_preserves_search_index() {
             .unwrap(),
         "ok"
     );
-    let cache = compacted.with_extension(format!("db.search-v4-{stamp}"));
+    let cache = compacted.with_extension(format!("db.search-v5-{stamp}"));
     assert!(cache.is_file());
     assert_eq!([ok(&home, &simple), ok(&home, &advanced)], before);
     assert!(!source.exists());

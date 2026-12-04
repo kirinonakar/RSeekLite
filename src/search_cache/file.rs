@@ -25,8 +25,8 @@ struct Header {
     attributes: u64,
 }
 
-const MAGIC: [u8; 8] = *b"RSLNAME4";
-const SUFFIX: &str = ".search-v4-";
+const MAGIC: [u8; 8] = *b"RSLNAME5";
+const SUFFIX: &str = ".search-v5-";
 
 pub(super) struct MappedFile {
     bytes: Mmap,
@@ -198,7 +198,8 @@ fn read(file: File, budget: usize) -> Result<Names> {
                 && entry.original_end >= last_original
                 && entry.original_end as usize <= original_names.len()
                 && (entry.directory as usize) < directories.len()
-                && entry.extension() as usize <= extensions.len(),
+                && entry.extension() as usize <= extensions.len()
+                && entry.in_dev_folder <= 1,
             "Invalid search cache entry"
         );
         last_id = Some(entry.id);
@@ -312,7 +313,7 @@ pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) ->
             let _ = fs::remove_file(file);
         }
     }
-    for prefix in [".search-", ".search-v2-", ".search-v3-"] {
+    for prefix in [".search-", ".search-v2-", ".search-v3-", ".search-v4-"] {
         for (_, file) in files(db, prefix) {
             let _ = fs::remove_file(file);
         }

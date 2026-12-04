@@ -908,7 +908,7 @@ fn search_ids(
     if let Some((cache, parsed)) = eligible {
         let publication = cache.publication();
         if let Some(view) = cache.begin(db)? {
-            if view.stream(parsed, options, cancel, PAGE, None, &mut emit)? {
+            if view.stream(db, parsed, options, cancel, PAGE, None, &mut emit)? {
                 return Ok((0, Some(ResultView {
                     path: cache.path.clone(),
                     view,
@@ -939,7 +939,7 @@ fn search_ids(
                 db.execute_batch("ROLLBACK")?;
             }
             if let Some(view) = cache.begin(db)?
-                && view.stream(parsed, options, cancel, PAGE, None, &mut emit)?
+                && view.stream(db, parsed, options, cancel, PAGE, None, &mut emit)?
             {
                 return Ok((0, Some(ResultView {
                     path: cache.path.clone(),
@@ -1392,7 +1392,7 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
         }
         .into(),
     );
-    let delay = if cache.is_some() && opt.content.is_none() && opt.folder.is_none() { 18 } else { 35 };
+    let delay = if cache.is_some() && opt.content.is_none() { 18 } else { 35 };
     let pending = RefCell::new(Some((c, q, opt, cancel, rx, update, cache)));
     let spawn = move || {
         if let Some((c, q, opt, cancel, rx, update, cache)) = pending.take() {

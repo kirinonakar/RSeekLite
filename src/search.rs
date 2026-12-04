@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::{
     collections::{HashMap, hash_map::Entry},
     ffi::OsString,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -177,7 +177,10 @@ pub(crate) fn clauses(query: &str, options: &Options) -> Result<Vec<Vec<(String,
 
 pub(crate) fn text_pattern(value: &str, options: &Options) -> Result<Option<regex::Regex>> {
     let pattern = if options.regex {
-        value.to_owned()
+        (!options.path)
+            .then(|| unescape_pasted_filename_regex(value))
+            .flatten()
+            .unwrap_or_else(|| value.to_owned())
     } else if value.contains(['*', '?']) {
         format!(
             "(?s)^{}$",
@@ -195,6 +198,35 @@ pub(crate) fn text_pattern(value: &str, options: &Options) -> Result<Option<rege
             .case_insensitive(!options.case)
             .size_limit(4 << 20)
             .build()?,
+    ))
+}
+
+fn unescape_pasted_filename_regex(value: &str) -> Option<String> {
+    use regex_syntax::ast::{Ast, parse::Parser};
+
+    if !value.contains(r".\*") || !value.contains(r"\\.") {
+        return None;
+    }
+    // A pasted pattern can escape both the wildcard and the extension dot.
+    // Recognize that pair only as mandatory tokens outside character classes
+    // and alternatives. A literal asterisk cannot occur in a Windows filename.
+    let ast = Parser::new().parse(value).ok()?;
+    let Ast::Concat(concat) = &ast else {
+        return None;
+    };
+    let pairs = concat
+        .asts
+        .windows(2)
+        .map(|pair| pair[0].span().start.offset..pair[1].span().end.offset);
+    let wildcard = pairs.clone().find(|p| &value[p.clone()] == r".\*")?;
+    let dot = pairs
+        .filter(|p| p.start >= wildcard.end)
+        .find(|p| &value[p.clone()] == r"\\.")?;
+    Some(format!(
+        "{}.*{}\\.{}",
+        &value[..wildcard.start],
+        &value[wildcard.end..dot.start],
+        &value[dot.end..]
     ))
 }
 
@@ -464,6 +496,52 @@ pub fn order_results(
     Ok(())
 }
 
+fn scope_directories(roots: &str) -> String {
+    format!(
+        "scope_dirs(id) AS (
+            SELECT id FROM files WHERE id IN ({roots})
+            UNION
+            SELECT f.id FROM scope_dirs d JOIN files f ON f.parent=d.id WHERE (f.attr&16)!=0
+        )"
+    )
+}
+
+pub(crate) fn folder_candidates(
+    db: &Connection,
+    folder: &Path,
+    mut visit: impl FnMut(i64) -> Result<()>,
+) -> Result<()> {
+    let roots = index::scope_roots(db, folder)?;
+    if roots.is_empty() {
+        return Ok(());
+    }
+    // These IDs come from SQLite. The parent lookup visits only the selected subtrees.
+    let anchors = roots
+        .iter()
+        .map(|(id, _)| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut sql = format!(
+        "WITH RECURSIVE {} SELECT id FROM files WHERE parent IN (SELECT id FROM scope_dirs)",
+        scope_directories(&anchors)
+    );
+    let nested = roots
+        .iter()
+        .filter(|(_, include)| *include)
+        .map(|(id, _)| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    if !nested.is_empty() {
+        sql.push_str(&format!(" UNION ALL SELECT id FROM files WHERE id IN ({nested})"));
+    }
+    let mut stmt = db.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        visit(row.get(0)?)?;
+    }
+    Ok(())
+}
+
 pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> Result<Plan> {
     ensure!(query.len() <= 16384, "Query too long");
     let tri = db.query_row(
@@ -556,14 +634,7 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
         if ids.is_empty() {
             cond = format!("({cond}) AND 0");
         } else {
-            ctes.push(format!(
-                "scope_dirs(id) AS (
-                    SELECT id FROM files WHERE id IN ({})
-                    UNION
-                    SELECT f.id FROM scope_dirs d JOIN files f ON f.parent=d.id WHERE (f.attr&16)!=0
-                )",
-                ids.join(",")
-            ));
+            ctes.push(scope_directories(&ids.join(",")));
             let parents = "f.parent IN (SELECT id FROM scope_dirs)";
             cond = if nested.is_empty() {
                 format!("({cond}) AND {parents}")
@@ -579,16 +650,28 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
                 .split(['\\', '/'])
                 .any(|name| DEVELOPMENT_FOLDERS.contains(&name)))
         })?;
-        let names = DEVELOPMENT_FOLDERS
-            .iter()
-            .map(|&name| c.arg(name.to_owned()))
-            .collect::<Vec<_>>()
-            .join(",");
-        // Index roots may contain a full path. Other rows store one folder name.
+        let indexed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='by_dev_name')",
+            [],
+            |row| row.get(0),
+        )?;
+        let basename = index::dev_directory_condition();
+        // Index roots contain full paths and use the parent index. The partial
+        // index supplies the matching basenames for the remaining seed folders.
+        let seeds = if indexed {
+            format!(
+                "SELECT id FROM files WHERE parent=0 AND (attr&16)!=0 AND dev_root(fold)
+                 UNION SELECT id FROM files WHERE {basename}"
+            )
+        } else {
+            format!(
+                "SELECT id FROM files WHERE (attr&16)!=0
+                 AND CASE WHEN parent=0 THEN dev_root(fold) ELSE ({basename}) END"
+            )
+        };
         ctes.push(format!(
             "excluded_dirs(id) AS (
-                SELECT id FROM files WHERE (attr&16)!=0
-                AND CASE WHEN parent=0 THEN dev_root(fold) ELSE fold IN ({names}) END
+                {seeds}
                 UNION
                 SELECT f.id FROM excluded_dirs d JOIN files f ON f.parent=d.id WHERE (f.attr&16)!=0
             )"
