@@ -29,17 +29,17 @@ const SEARCH_INSTRUCTIONS: &str = concat!(
     r#"For example, pass {"folder":"D:\\Projects\\My Workspace","query":"ext:pdf"} in raw JSON."#,
     "\nBoth search tools accept the same filters in query. ",
     "For search_content, put the literal text to find inside files in text.\n",
-    "dc: filters by creation date and dm: filters by last modification date. ",
-    "Use a local calendar date in YYYY-MM-DD format, today, or yesterday. ",
-    "Prefix the date with =, >, >=, <, or <=. A bare date or = matches the entire day. ",
-    "Use >= and <= to include the specified day. ",
-    "For example, dc:today matches entries created today, and dm:>=2026-01-01 dm:<2026-02-01 matches entries modified in January 2026.\n",
-    "Use file: or folder: for entry type, ext:pdf;docx for a list of file extensions, ",
-    "drive:D for a drive, size:>=10MB to compare sizes, and hidden:no or system:yes for Windows attributes. ",
-    "Size comparisons support =, >, >=, <, and <=. Units are bytes by default, and KB, MB, GB, and TB use powers of 1024.\n",
+    "Use dm: or date-modified: for modification dates, dc: or date-created: for creation dates, and da: for access dates. ",
+    "For example, tip.txt dm:2026-01-01..2026-10-12 includes both local calendar dates. ",
+    "Use YYYY-MM-DD, YYYY-MM, YYYY, today, yesterday, thismonth, thisyear, or a rolling interval like 7days. ",
+    "Compare with =, !=, <, <=, >=, or >. An inclusive date comparison includes the entire day.\n",
+    "Use file: or folder: for entry type, ext:pdf;docx for a list of extensions, size:1MB..10MB for a size range, ",
+    "and attr:hs to require both Hidden and System. Use parent: for direct children and ancestor: for all descendants of an absolute path.\n",
     "Plain terms match filenames. Double quotes keep spaces together, and * and ? are wildcards. ",
-    "Spaces or AND require all terms, OR or | matches either group, and ! or NOT excludes a term. ",
-    "Use path: in query to match path text or a wildcard pattern. ",
+    "Spaces or AND require both terms. | matches either term and binds before spaces. ! or NOT excludes a term. ",
+    "Group with < >, as in <report draft>|receipt. Use path: for full paths, whole: for an exact filename, ",
+    "case: for case sensitivity, regex: for an inline regular expression, and content:\"release notes\" for a document text filter. ",
+    "Windows file properties such as width:, title:, and artist: depend on the available metadata. ",
     "Use ㅎㄱ or initial:ㅎㄱ to match consecutive Hangul initials, such as 한글. ",
     "For multiple pages, start with paginate:true. Then pass next_cursor as cursor to the same tool with an optional limit."
 );
@@ -234,7 +234,7 @@ impl Query {
         {
             return Ok(0);
         }
-        let plan = search::plan(&self.db, &self.text, &self.options, end)?;
+        let plan = search::plan_cancellable(&self.db, &self.text, &self.options, end, &cancel)?;
         Ok(search::stream(&self.db, &plan, cancel, emit)?.3)
     }
 }

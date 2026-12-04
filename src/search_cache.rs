@@ -498,10 +498,12 @@ impl<'a> Predicate<'a> {
             return Some(false);
         }
         let extension = match &term.extensions {
-            Some(extensions) => names
-                .extensions
-                .name(entry.extension())
-                .map(|ext| extensions.iter().any(|wanted| wanted == ext)),
+            Some(extensions) => Some(
+                names
+                    .extensions
+                    .name(entry.extension())
+                    .is_some_and(|ext| extensions.iter().any(|wanted| wanted == ext)),
+            ),
             None => Some(true),
         };
         if extension == Some(false) {
@@ -513,28 +515,17 @@ impl<'a> Predicate<'a> {
                 Some(self.text(matcher, term.path, names, i, scratch))
             }
             (Test::Initials(pattern), _) => Some(pattern.matches(names.name(i))),
-            (Test::Size(op, size), _) => {
-                entry.flag(HAS_SIZE).then(|| op.matches(entry.size, *size))
-            }
-            (
-                Test::Date {
-                    created,
-                    start,
-                    end,
-                    ..
-                },
-                _,
-            ) => {
+            (Test::Size(test), _) => test.matches(entry.flag(HAS_SIZE).then_some(entry.size)),
+            (Test::Date { created, dates }, _) => {
                 let (flag, stamp) = if *created {
                     (HAS_CREATED, entry.created)
                 } else {
                     (HAS_DATE, entry.modified)
                 };
-                entry
-                    .flag(flag)
-                    .then(|| start.is_none_or(|lo| stamp >= lo) && end.is_none_or(|hi| stamp < hi))
+                dates.matches(entry.flag(flag).then_some(stamp))
             }
             (Test::Attribute(bit, enabled), _) => Some((entry.attributes & bit != 0) == *enabled),
+            (Test::Attributes(mask), _) => Some(entry.attributes & mask == *mask),
             (Test::Drive(drive), _) => {
                 if entry.directory != 0
                     && let Some(pair) = ascii_drive(drive)
@@ -767,14 +758,13 @@ enum Test {
     Any,
     Text(Pattern),
     Initials(search::HangulInitials),
-    Size(Comparison, i64),
+    Size(search::values::NumericTest),
     Date {
         created: bool,
-        start: Option<i64>,
-        end: Option<i64>,
-        relative: bool,
+        dates: search::values::NumericTest,
     },
     Attribute(u32, bool),
+    Attributes(u32),
     Drive(String),
 }
 
@@ -876,65 +866,53 @@ fn regex_prefilters(regex: &regex::Regex, case: bool) -> (Option<String>, Option
     (edge, (interior.len() >= 2).then_some(interior))
 }
 
-enum Comparison {
-    Equal,
-    Less,
-    LessOrEqual,
-    Greater,
-    GreaterOrEqual,
-}
-
-impl Comparison {
-    fn from_symbol(symbol: &str) -> Self {
-        match symbol {
-            "<" => Self::Less,
-            "<=" => Self::LessOrEqual,
-            ">" => Self::Greater,
-            ">=" => Self::GreaterOrEqual,
-            _ => Self::Equal,
-        }
-    }
-
-    fn matches(&self, value: i64, expected: i64) -> bool {
-        match self {
-            Self::Equal => value == expected,
-            Self::Less => value < expected,
-            Self::LessOrEqual => value <= expected,
-            Self::Greater => value > expected,
-            Self::GreaterOrEqual => value >= expected,
-        }
-    }
-}
-
 impl Term {
     fn compile(token: &str, invert: bool, options: &Options) -> Result<Self> {
         let mut term = Self {
             invert,
             directory: None,
             extensions: None,
-            path: options.path,
+            path: options.path
+                || (!options.regex
+                    && (token.contains('\\')
+                        || token.as_bytes().get(1) == Some(&b':')
+                            && token.as_bytes()[0].is_ascii_alphabetic())),
             test: Test::Any,
         };
         let mut value = token;
         if !options.regex
-            && let Some((key, argument)) = token.split_once(':')
+            && let Some((key, argument)) = search::query_key(token)
         {
-            match key.to_ascii_lowercase().as_str() {
+            let key = search::query_key_name(key);
+            match key.as_str() {
                 "ext" => {
+                    ensure!(
+                        !options.case
+                            && !argument.contains(['*', '?'])
+                            && argument.split(';').all(|ext| !ext.is_empty()),
+                        "Extension pattern requires SQLite"
+                    );
                     term.directory = Some(false);
                     term.extensions = Some(search::query_extensions(argument).collect());
                     return Ok(term);
                 }
                 "file" | "folder" => {
+                    ensure!(
+                        search::query_key(argument).is_none(),
+                        "Chained search modifier requires SQLite"
+                    );
                     term.directory = Some(key.eq_ignore_ascii_case("folder"));
                     if argument.is_empty() {
                         return Ok(term);
                     }
-                    term.path = false;
                     value = argument;
                 }
-                "path" => {
-                    term.path = true;
+                "path" | "name" => {
+                    ensure!(
+                        key == "name" || search::query_key(argument).is_none(),
+                        "Chained path modifier requires SQLite"
+                    );
+                    term.path = key == "path";
                     value = argument;
                 }
                 "initial" => {
@@ -946,18 +924,20 @@ impl Term {
                     return Ok(term);
                 }
                 "size" => {
-                    let (symbol, value) = search::comparison(argument);
-                    term.test = Test::Size(Comparison::from_symbol(symbol), search::size(value)?);
+                    term.test = Test::Size(search::values::sizes(argument)?);
                     return Ok(term);
                 }
                 "dm" | "dc" => {
-                    let (start, end) = search::date_bounds(argument)?;
+                    let dates = search::values::dates(argument)?;
+                    ensure!(!dates.rolling, "Rolling date range");
                     term.test = Test::Date {
-                        created: key.eq_ignore_ascii_case("dc"),
-                        start,
-                        end,
-                        relative: matches!(search::comparison(argument).1, "today" | "yesterday"),
+                        created: key == "dc",
+                        dates,
                     };
+                    return Ok(term);
+                }
+                "attributes" => {
+                    term.test = Test::Attributes(search::values::attributes(argument)?);
                     return Ok(term);
                 }
                 "hidden" | "system" => {
@@ -969,7 +949,7 @@ impl Term {
                     term.test = Test::Attribute(bit, search::attribute_enabled(argument)?);
                     return Ok(term);
                 }
-                _ => {}
+                _ => anyhow::bail!("Search function requires SQLite"),
             }
         }
         term.test = Test::Text(if let Some(regex) = search::text_pattern(value, options)? {
@@ -1938,9 +1918,16 @@ impl Names {
         {
             return None;
         }
-        let clauses = search::clauses(query, options).ok()?;
-        let relevance =
-            (options.sort == "relevance").then(|| search::NameRelevance::new(&clauses, options));
+        let clauses = search::clauses(query, options).ok()??;
+        let relevance = (options.sort == "relevance").then(|| {
+            search::NameRelevance::new(
+                clauses
+                    .iter()
+                    .flatten()
+                    .map(|(term, not)| (term.as_str(), *not)),
+                options,
+            )
+        });
         let one_group = clauses.len() == 1;
         let mut types = FileTypes::from_filters(&options.files).ok()?;
         let mut groups = Vec::new();
@@ -1998,7 +1985,7 @@ impl Names {
         let date_anchor = groups
             .iter()
             .flatten()
-            .any(|term| matches!(term.test, Test::Date { relative: true, .. }))
+            .any(|term| matches!(&term.test, Test::Date { dates, .. } if dates.relative))
             .then(|| chrono::Local::now().date_naive());
         Some(Query {
             groups,
@@ -2099,6 +2086,14 @@ mod tests {
     use crate::search::FileFilter;
     use std::ffi::OsStr;
 
+    fn date_fixture() -> (i64, i64) {
+        let test = search::values::dates("2025-06-10").unwrap();
+        let search::values::Interval::Range { first, last, .. } = test.ranges[0] else {
+            unreachable!()
+        };
+        (first, last + 1)
+    }
+
     fn add(db: &Connection, parent: i64, name: &str, attr: u32) -> i64 {
         index::put(db, parent, OsStr::new(name), attr, None, None, None).unwrap()
     }
@@ -2110,8 +2105,7 @@ mod tests {
         let root = add(&db, 0, r"C:\Workspace\", 16);
         let mixed = add(&db, root, "MiXeD", 16);
         let greek = add(&db, mixed, "ΟΣ", 16);
-        let (start, end) = search::date_bounds("2025-06-10").unwrap();
-        let (start, end) = (start.unwrap(), end.unwrap());
+        let (start, end) = date_fixture();
         index::put(
             &db,
             mixed,
@@ -2639,7 +2633,7 @@ mod tests {
             );
         }
 
-        let date = search::date_bounds("2025-06-10").unwrap().0.unwrap();
+        let date = date_fixture().0;
         let previous_revision = mapped.revision;
         writer
             .execute("UPDATE files SET created_delta=? WHERE id=?", (date, kept))

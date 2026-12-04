@@ -35,11 +35,20 @@ In **Behavior**, enable **Add File Explorer context menu** and click **Save sett
 | `size:>100MB dm:today` | Files over 100 MiB modified today |
 | `dc:>=2026-01-01 hidden:false` | Entries created on or after the local date without the Hidden attribute |
 | `dm:>=2026-01-01 dm:<2026-02-01` | Entries last modified in January 2026 |
+| `tip.txt dm:2026-01-01..2026-10-12` | Entries with `tip.txt` in the name, including both dates |
+| `dc:2026-01 da:7days` | Created in January 2026 and last accessed in the past seven days |
+| `parent:"D:\Projects"` | Direct children of the folder. Use `ancestor:` for descendants |
+| `size:1MB..10MB attr:a` | Size range and Archive attribute |
+| `whole:tip.txt` or `case:stem:Readme` | Full filename or case-sensitive match on the stem |
+| `width:1920..3840` | Image width reported by Windows |
+| `ext:txt content:<release notes>` | TXT files containing both words |
 | `file: system:yes` | Files with the Windows System attribute |
 
-Spaces or `AND` require all terms, `!` or `NOT` excludes a term, and `OR` or `|` matches either group. Use double quotes to keep spaces together and `*` or `?` for wildcards. Regex mode treats the entire filename query as one regular expression. **About → Help** lists the query syntax in the app.
+Spaces or `AND` require all terms. `!` or `NOT` excludes a term. `|` binds before spaces, so `report draft | final` requires `report` and either `draft` or `final`. Use `< >` to group terms explicitly. The textual `OR` alias keeps its lower precedence for saved queries. Use double quotes to keep spaces together and `*` or `?` for wildcards. Apply `regex:` to a single term or turn on **Regex** for the entire filename query. **About → Help** lists the query syntax in the app.
 
-Use `dc:` for creation dates and `dm:` for modification dates. Both accept `YYYY-MM-DD`, `today`, or `yesterday` in the local calendar. Date and size filters accept `=`, `>`, `>=`, `<`, and `<=`. For dates, a bare value or `=` matches the whole day, and `>=` and `<=` include that day. Sizes default to bytes. `KB`, `MB`, `GB`, and `TB` use powers of 1024.
+Use `dc:` or `date-created:` for creation dates, `dm:` or `date-modified:` for modification dates, and `da:` or `date-accessed:` for access dates. Dates accept `YYYY-MM-DD`, `YYYY-MM`, `YYYY`, `today`, `yesterday`, `thisweek`, `thismonth`, `thisyear`, and rolling intervals such as `7days`. Day and month ranges use the local calendar and include the last day of the final period. Date and size filters accept `=`, `!=`, `>`, `>=`, `<`, and `<=`, with `..` for ranges and `;` for alternatives. Sizes default to bytes. `KB`, `MB`, `GB`, and `TB` use powers of 1024.
+
+RSeekLite evaluates queries against its own index. Access dates and Windows document, media, and image properties are read from disk when available. Functions tied to Everything's own run history, index configuration, or window layout have no RSeekLite equivalent.
 
 Select any combination of **Files**, **Folders**, **Text**, **Office**, **PDF**, and **Custom**. Results can match any selected type. **Files** includes every file type, and **All** clears the type selection. Text, Office, PDF, and Custom can work with an empty filename field. For **Custom**, enter extensions such as `md;log;toml`.
 

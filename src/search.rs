@@ -1,6 +1,5 @@
 use crate::{config::DEVELOPMENT_FOLDERS, content, index};
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{Duration, Local, NaiveDate, TimeZone};
 use regex::RegexBuilder;
 use rusqlite::{
     Connection,
@@ -21,7 +20,15 @@ use std::{
     time::{Duration as Span, Instant},
 };
 
+mod advanced;
 mod body;
+mod properties;
+mod syntax;
+mod text;
+use text::Mode;
+pub(crate) mod values;
+use syntax::Expr;
+pub(crate) use syntax::{key as query_key, local_key as query_key_name};
 
 #[derive(Clone)]
 pub enum FileFilter {
@@ -118,72 +125,13 @@ pub struct Plan {
     check_hidden_on_disk: bool,
     limit: Option<u64>,
 }
-pub(crate) fn words(s: &str) -> Result<Vec<String>> {
-    let mut words = vec![];
-    let mut word = String::new();
-    let mut quoted = false;
-    for ch in s.chars() {
-        match ch {
-            '"' => quoted = !quoted,
-            c if !quoted && (c.is_whitespace() || c == '|') => {
-                if !word.is_empty() {
-                    words.push(std::mem::take(&mut word));
-                }
-                if c == '|' {
-                    words.push("|".into())
-                }
-            }
-            c => word.push(c),
-        }
-    }
-    ensure!(!quoted, "Unclosed quote");
-    if !word.is_empty() {
-        words.push(word)
-    }
-    Ok(words)
-}
-
-pub(crate) fn clauses(query: &str, options: &Options) -> Result<Vec<Vec<(String, bool)>>> {
-    ensure!(query.len() <= 16384, "Query too long");
-    if options.regex {
-        return Ok(if query.is_empty() {
-            vec![]
-        } else {
-            vec![vec![(query.into(), false)]]
-        });
-    }
-    let tokens = words(query)?;
-    ensure!(tokens.len() <= 128, "Too many search terms");
-    let mut groups = Vec::new();
-    let mut group = Vec::new();
-    let mut negated = false;
-    for token in tokens {
-        if token == "|" || token.eq_ignore_ascii_case("or") {
-            ensure!(!group.is_empty() && !negated, "Missing OR operand");
-            groups.push(std::mem::take(&mut group));
-        } else if token.eq_ignore_ascii_case("not") {
-            negated = !negated;
-        } else if !token.eq_ignore_ascii_case("and") {
-            let (mut term, invert) = if let Some(value) = token.strip_prefix('!') {
-                (value.to_owned(), !negated)
-            } else {
-                (token, negated)
-            };
-            if !term.is_empty() && term.chars().all(|c| initial_index(c).is_some()) {
-                term.insert_str(0, "initial:");
-            }
-            group.push((term, invert));
-            negated = false;
-        }
-    }
-    ensure!(
-        !negated && (groups.is_empty() || !group.is_empty()),
-        "Missing operand"
-    );
-    if !group.is_empty() {
-        groups.push(group);
-    }
-    Ok(groups)
+pub(crate) fn clauses(query: &str, options: &Options) -> Result<Option<Vec<Vec<(String, bool)>>>> {
+    let expr = syntax::parse(query, options)?;
+    Ok(if matches!(&expr, Expr::And(terms) if terms.is_empty()) {
+        Some(Vec::new())
+    } else {
+        expr.clauses(false)
+    })
 }
 
 pub(crate) fn text_pattern(value: &str, options: &Options) -> Result<Option<regex::Regex>> {
@@ -246,59 +194,6 @@ pub(crate) fn wildcard_extension(value: &str) -> Option<&str> {
         .strip_prefix("*.")
         .filter(|ext| !ext.is_empty() && !ext.contains(['*', '?', '.']))
 }
-pub(crate) fn comparison(s: &str) -> (&str, &str) {
-    for op in [">=", "<=", ">", "<", "="] {
-        if let Some(v) = s.strip_prefix(op) {
-            return (op, v);
-        }
-    }
-    ("=", s)
-}
-pub(crate) fn size(s: &str) -> Result<i64> {
-    let split = s
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(s.len());
-    let n = s[..split].parse::<f64>()?;
-    let mult: f64 = match s[split..].to_ascii_lowercase().as_str() {
-        "" | "b" => 1.,
-        "k" | "kb" | "kib" => 1024.,
-        "m" | "mb" | "mib" => 1048576.,
-        "g" | "gb" | "gib" => 1073741824.,
-        "t" | "tb" | "tib" => 1099511627776.,
-        _ => bail!("Invalid size unit"),
-    };
-    ensure!(n.is_finite() && n * mult < i64::MAX as f64, "Invalid size");
-    Ok((n * mult) as i64)
-}
-fn day(s: &str) -> Result<(i64, i64)> {
-    let now = Local::now().date_naive();
-    let d = match s {
-        "today" => now,
-        "yesterday" => now - Duration::days(1),
-        v => NaiveDate::parse_from_str(v, "%Y-%m-%d")?,
-    };
-    let start = |v: NaiveDate| {
-        Local
-            .from_local_datetime(&v.and_hms_opt(0, 0, 0).unwrap())
-            .earliest()
-            .map(|t| t.timestamp())
-            .context("Invalid local date")
-    };
-    Ok((start(d)?, start(d.succ_opt().context("Date overflow")?)?))
-}
-
-pub(crate) fn date_bounds(value: &str) -> Result<(Option<i64>, Option<i64>)> {
-    let (op, value) = comparison(value);
-    let (start, end) = day(value)?;
-    Ok(match op {
-        "=" => (Some(start), Some(end)),
-        ">" => (Some(end), None),
-        ">=" => (Some(start), None),
-        "<=" => (None, Some(end)),
-        _ => (None, Some(start)),
-    })
-}
-
 pub(crate) fn attribute_enabled(value: &str) -> Result<bool> {
     match value {
         "1" | "yes" | "true" | "" => Ok(true),
@@ -380,21 +275,23 @@ impl HangulInitials {
 pub(crate) struct NameRelevance(Vec<String>);
 
 impl NameRelevance {
-    pub(crate) fn new(clauses: &[Vec<(String, bool)>], options: &Options) -> Self {
+    pub(crate) fn new<'a>(
+        terms: impl IntoIterator<Item = (&'a str, bool)>,
+        options: &Options,
+    ) -> Self {
         let mut names = Vec::new();
         if !options.regex {
-            for (token, inverted) in clauses.iter().flatten() {
-                if *inverted {
+            for (token, inverted) in terms {
+                if inverted {
                     continue;
                 }
-                let name = match token.split_once(':') {
+                let name = match query_key(token) {
                     Some((key, value))
-                        if key.eq_ignore_ascii_case("file")
-                            || key.eq_ignore_ascii_case("folder") =>
+                        if matches!(query_key_name(key).as_str(), "file" | "folder" | "name") =>
                     {
                         value
                     }
-                    None if !options.path => token,
+                    None if !options.path && !token.contains('\\') => token,
                     _ => continue,
                 };
                 if !name.is_empty() && !name.contains(['*', '?']) {
@@ -445,6 +342,9 @@ struct Compiler<'a> {
     args: Vec<Value>,
     path: bool,
     functions: usize,
+    count: Option<u64>,
+    cancel: Arc<AtomicBool>,
+    ctes: Vec<String>,
 }
 impl Compiler<'_> {
     fn arg(&mut self, v: impl Into<Value>) -> String {
@@ -463,7 +363,7 @@ impl Compiler<'_> {
         if values.is_empty() {
             return "0".into();
         }
-        format!("(f.attr & 16)=0 AND f.ext IN ({values})")
+        format!("(f.attr & 16)=0 AND f.ext IS NOT NULL AND f.ext IN ({values})")
     }
     fn exclude_extensions(
         &mut self,
@@ -475,26 +375,97 @@ impl Compiler<'_> {
     fn content_text(&mut self) -> String {
         self.exclude_extensions(content::OFFICE.split_whitespace().chain(["pdf"]))
     }
+    fn expression(&mut self, expr: &Expr) -> Result<String> {
+        Ok(match expr {
+            Expr::Term(value) if self.opt.regex => self.text(value, self.opt.path)?,
+            Expr::Term(value) => self.term(value)?,
+            Expr::Not(inner) => format!("(NOT ({}))", self.expression(inner)?),
+            Expr::And(terms) | Expr::Or(terms) => {
+                if terms.is_empty() {
+                    return Ok("1".into());
+                }
+                let join = if matches!(expr, Expr::And(_)) {
+                    " AND "
+                } else {
+                    " OR "
+                };
+                let terms = terms
+                    .iter()
+                    .map(|term| Ok(format!("({})", self.expression(term)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                format!("({})", terms.join(join))
+            }
+        })
+    }
+
+    fn numeric(&mut self, field: &str, test: values::NumericTest) -> String {
+        let terms = test
+            .ranges
+            .into_iter()
+            .map(|range| match range {
+                values::Interval::Unknown => format!("{field} IS NULL"),
+                values::Interval::Range {
+                    first,
+                    last,
+                    invert,
+                } => {
+                    let condition = match (first, last) {
+                        (i64::MIN, i64::MAX) => format!("{field}={field}"),
+                        (i64::MIN, last) => format!("{field}<={}", self.arg(last)),
+                        (first, i64::MAX) => format!("{field}>={}", self.arg(first)),
+                        (first, last) if first == last => format!("{field}={}", self.arg(first)),
+                        (first, last) => {
+                            format!("{field} BETWEEN {} AND {}", self.arg(first), self.arg(last))
+                        }
+                    };
+                    if invert {
+                        format!("NOT ({condition})")
+                    } else {
+                        condition
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        format!("({})", terms.join(" OR "))
+    }
+
     fn term(&mut self, term: &str) -> Result<String> {
-        let (key, v) = term.split_once(':').unwrap_or(("", term));
-        let key = key.to_ascii_lowercase();
+        let mut mode = Mode::from_options(self.opt);
+        let value = mode.modifiers(term);
+        let condition = self.function(value, mode)?;
+        Ok(match mode.directory {
+            Some(directory) => format!(
+                "((f.attr & 16){}0 AND ({condition}))",
+                if directory { "!=" } else { "=" }
+            ),
+            None => condition,
+        })
+    }
+
+    fn function(&mut self, term: &str, mut mode: Mode) -> Result<String> {
+        let (key, v) = query_key(term).unwrap_or(("", term));
+        let key = query_key_name(key);
         match key.as_str() {
-            "file" | "folder" => {
-                let test = if key == "file" {
-                    "(f.attr & 16)=0"
-                } else {
-                    "(f.attr & 16)!=0"
-                };
-                return if v.is_empty() {
-                    Ok(test.into())
-                } else {
-                    Ok(format!("({test} AND {})", self.text(v, false)?))
-                };
-            }
             "ext" => {
-                return Ok(self.file_extensions(query_extensions(v)));
+                if !mode.case
+                    && !v.contains(['?', '*'])
+                    && v.split(';').all(|extension| !extension.is_empty())
+                {
+                    return Ok(self.file_extensions(query_extensions(v)));
+                }
+                let ext = "coalesce(file_extension(f.name),'')";
+                let v = v
+                    .split(';')
+                    .map(|extension| extension.trim_start_matches("*.").trim_start_matches('.'));
+                return Ok(format!(
+                    "((f.attr & 16)=0 AND ({}))",
+                    self.matches_text(ext, v, mode.exact(), false)?
+                ));
             }
-            "path" => return self.text(v, true),
+            "name" => {
+                mode.path = Some(false);
+                return self.name(v, mode);
+            }
             "initial" => {
                 let initials = HangulInitials::new(v)?;
                 let function =
@@ -504,56 +475,62 @@ impl Compiler<'_> {
             "drive" => {
                 self.path = true;
                 let a = self.arg(drive_prefix(v));
-                return Ok(format!("lower(substr(t.path,1,2))={a}"));
+                return Ok(format!("lower(substr({FULL_PATH},1,2))={a}"));
             }
-            "size" => {
-                let (op, n) = comparison(v);
-                let a = self.arg(size(n)?);
-                return Ok(format!("f.size {op} {a}"));
-            }
+            "size" => return Ok(self.numeric("f.size", values::sizes(v)?)),
             "dm" | "dc" => {
-                let col = if key == "dm" { "f.mtime" } else { "f.ctime" };
-                return Ok(match date_bounds(v)? {
-                    (Some(lo), Some(hi)) => {
-                        format!("({col}>={} AND {col}<{})", self.arg(lo), self.arg(hi))
-                    }
-                    (Some(lo), None) => format!("{col}>={}", self.arg(lo)),
-                    (None, Some(hi)) => format!("{col}<{}", self.arg(hi)),
-                    (None, None) => unreachable!(),
-                });
+                let column = if key == "dm" { "f.mtime" } else { "f.ctime" };
+                return Ok(self.numeric(column, values::dates(v)?));
+            }
+            "attributes" => {
+                let mask = self.arg(i64::from(values::attributes(v)?));
+                return Ok(format!("(f.attr & {mask})={mask}"));
             }
             "hidden" | "system" => {
                 let bit = if key == "hidden" { 2 } else { 4 };
                 let op = if attribute_enabled(v)? { "!=" } else { "=" };
                 return Ok(format!("(f.attr & {bit}){op}0"));
             }
+            "" => return self.name(v, mode),
             _ => {}
         }
-        self.text(term, self.opt.path)
+        self.advanced_term(&key, v, mode)
     }
-    fn text(&mut self, v: &str, path: bool) -> Result<String> {
+
+    fn text(&mut self, value: &str, path: bool) -> Result<String> {
+        let mut mode = Mode::from_options(self.opt);
+        mode.path = Some(path);
+        self.name(value, mode)
+    }
+
+    fn name(&mut self, value: &str, mode: Mode) -> Result<String> {
+        let path = mode.path.unwrap_or(
+            !mode.regex
+                && (value.contains('\\')
+                    || value.as_bytes().get(1) == Some(&b':')
+                        && value.as_bytes()[0].is_ascii_alphabetic()),
+        );
         let field = if path {
             self.path = true;
-            "t.path"
+            FULL_PATH
         } else {
             "f.name"
         };
-        if let Some(re) = text_pattern(v, self.opt)? {
-            let fun = self.text_function(move |name| Ok(re.is_match(name.as_str()?)))?;
-            // A plain extension wildcard can use the extension B-tree before regex verification.
+        if !mode.simple() || value.contains(['*', '?']) {
+            let condition = self.matches_text(field, [value], mode, path)?;
             if !path
-                && !self.opt.regex
-                && let Some(ext) = wildcard_extension(v)
+                && mode.simple()
+                && let Some(ext) = wildcard_extension(value)
             {
                 let a = self.arg(ext.to_lowercase());
-                return Ok(format!("(f.ext={a} AND {fun}({field}))"));
+                return Ok(format!("(f.ext IS NOT NULL AND f.ext={a} AND {condition})"));
             }
-            return Ok(format!("{fun}({field})"));
+            return Ok(condition);
         }
-        let folded = v.to_lowercase();
+        let folded = value.to_lowercase();
         let indexed = !path
             && self.tri
-            && (!self.opt.case || v.is_ascii())
+            && (!mode.case || value.is_ascii())
             && folded.chars().count() >= 3
             && !folded.contains('\0');
         let mut terms = Vec::new();
@@ -572,23 +549,42 @@ impl Compiler<'_> {
                 "f.id IN (SELECT rowid FROM grams WHERE grams MATCH {a})"
             ));
         }
-        {
-            if !path && !self.opt.case {
-                let a = self.arg(folded);
-                terms.push(format!("instr(f.fold,{a})"));
-            } else if path && !self.opt.case {
-                let a = self.arg(folded);
-                terms.push(format!("has(fold(t.path),{a})"));
-            } else {
-                let a = self.arg(v.to_owned());
-                terms.push(if path {
-                    format!("has({field},{a})")
-                } else {
-                    format!("instr({field},{a})")
-                });
-            }
-        }
+        let (field, value) = match (path, mode.case) {
+            (false, false) => ("f.fold".into(), folded),
+            (true, false) => (format!("fold({field})"), folded),
+            (_, true) => (field.into(), value.to_owned()),
+        };
+        let arg = self.arg(value);
+        terms.push(format!("instr({field},{arg})"));
         Ok(format!("({})", terms.join(" AND ")))
+    }
+
+    fn matches_text<'v>(
+        &mut self,
+        field: &str,
+        values: impl IntoIterator<Item = &'v str>,
+        mode: Mode,
+        path: bool,
+    ) -> Result<String> {
+        let patterns = values
+            .into_iter()
+            .map(|value| mode.pattern(value, path))
+            .collect::<Result<Vec<_>>>()?;
+        let function = self.text_function(move |value| {
+            if matches!(value, ValueRef::Null) {
+                return Ok(false);
+            }
+            let input = value.as_str()?;
+            let normalized;
+            let input = if mode.normalizes() {
+                normalized = mode.normalize(input);
+                normalized.as_str()
+            } else {
+                input
+            };
+            Ok(patterns.iter().any(|pattern| pattern.is_match(input)))
+        })?;
+        Ok(format!("{function}({field})"))
     }
 
     fn text_function(
@@ -709,6 +705,16 @@ pub(crate) fn folder_candidates(
 }
 
 pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> Result<Plan> {
+    plan_cancellable(db, query, opt, limit, &Arc::default())
+}
+
+pub fn plan_cancellable(
+    db: &Connection,
+    query: &str,
+    opt: &Options,
+    limit: Option<u64>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Plan> {
     ensure!(query.len() <= 16384, "Query too long");
     let document_cache_mib = opt.document_cache_mib
         .unwrap_or(crate::config::Config::DEFAULT_DOCUMENT_CACHE_MIB);
@@ -717,12 +723,10 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
         [],
         |r| r.get(0),
     )?;
-    db.create_scalar_function("has", 2, FunctionFlags::SQLITE_DETERMINISTIC, |c| {
-        Ok(memchr::memmem::find(c.get_raw(0).as_bytes()?, c.get_raw(1).as_bytes()?).is_some())
-    })?;
     db.create_scalar_function("fold", 1, FunctionFlags::SQLITE_DETERMINISTIC, |c| {
         Ok(c.get_raw(0).as_str()?.to_lowercase())
     })?;
+    advanced::register(db)?;
     let mut c = Compiler {
         db,
         opt,
@@ -730,26 +734,22 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
         args: vec![],
         path: false,
         functions: 0,
+        count: None,
+        cancel: cancel.clone(),
+        ctes: Vec::new(),
     };
-    let mut groups = Vec::new();
-    let clauses = clauses(query, opt)?;
-    let relevance = (opt.sort == "relevance").then(|| NameRelevance::new(&clauses, opt));
-    for terms in clauses {
-        let mut group = Vec::new();
-        for (value, invert) in terms {
-            let term = if opt.regex {
-                c.text(&value, opt.path)?
-            } else {
-                c.term(&value)?
-            };
-            group.push(format!("{}({term})", if invert { "NOT " } else { "" }));
-        }
-        groups.push(group.join(" AND "));
-    }
-    let mut cond = if groups.is_empty() {
-        "1".into()
+    let expr = syntax::parse(query, opt)?;
+    let relevance = if opt.sort == "relevance" {
+        let mut terms = Vec::new();
+        expr.visit_terms(false, &mut |term, inverted| terms.push((term, inverted)));
+        Some(NameRelevance::new(terms, opt))
     } else {
-        groups.join(" OR ")
+        None
+    };
+    let mut cond = c.expression(&expr)?;
+    let limit = match (limit, c.count) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     };
     let FileTypes {
         files,
@@ -806,7 +806,7 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
     if opt.exclude_hidden {
         cond = format!("({cond}) AND (f.attr & 2)=0");
     }
-    let mut ctes = Vec::new();
+    let mut ctes = std::mem::take(&mut c.ctes);
     if let Some(folder) = &opt.folder {
         let mut ids = Vec::new();
         let mut nested = Vec::new();
@@ -869,8 +869,8 @@ pub fn plan(db: &Connection, query: &str, opt: &Options, limit: Option<u64>) -> 
     // Materialize one reconstructed path per directory. Scanning files in rowid
     // order avoids random reads and an extra full-path temporary table per file.
     let (source, cond, join) = if c.path {
-        ctes.push(DIRECTORY_PATHS.into());
-        ("files", cond.replace("t.path", FULL_PATH), PATH_JOIN)
+        ctes.insert(0, DIRECTORY_PATHS.into());
+        ("files", cond, PATH_JOIN)
     } else if opt.sort == "path" {
         // Reconstruct paths only after filtering when paths are used solely for sorting.
         ctes.push(format!(

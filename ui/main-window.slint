@@ -1009,17 +1009,25 @@ export component MainWindow inherits Window {
                             HelpRow { syntax: "ext:jpg;png;webp"; description: root.ko ? "나열한 확장자 중 하나" : "Any listed extension"; }
                             HelpRow { syntax: "file:  folder:"; description: root.ko ? "파일만 / 폴더만" : "Files only / folders only"; }
                             HelpRow { syntax: "path:\"My Documents\""; description: root.ko ? "경로에 해당 문자열 포함" : "Path contains the text"; }
+                            HelpRow { syntax: "parent:\"D:\\Projects\""; description: root.ko ? "직속 항목만 검색. ancestor:는 모든 하위 항목 검색" : "Direct children. Use ancestor: for all descendants"; }
                             HelpRow { syntax: "drive:D"; description: root.ko ? "D 드라이브로 제한" : "Limit to drive D"; }
-                            Text { text: root.ko ? "속성" : "Metadata"; color: Palette.foreground; font-size: 12px; font-weight: 600; }
-                            HelpRow { syntax: "size:>100MB"; description: root.ko ? "100 MiB 초과 (B·KB·MB·GB·TB)" : "Larger than 100 MiB (B/KB/MB/GB/TB)"; }
-                            HelpRow { syntax: "dm:today"; description: root.ko ? "오늘 수정, dm:>=2026-01-01 형식" : "Modified today; dm:>=2026-01-01 also works"; }
-                            HelpRow { syntax: "dc:yesterday"; description: root.ko ? "만든 날짜 기준" : "Created date filter"; }
+                            HelpRow { syntax: "whole:tip.txt"; description: root.ko ? "파일명 전체가 일치하는 항목" : "Match the full filename"; }
+                            HelpRow { syntax: "case:stem:Readme"; description: root.ko ? "확장자를 뺀 이름에서 대소문자 구분" : "Match the stem with case sensitivity"; }
+                            Text { text: root.ko ? "날짜와 속성" : "Dates and properties"; color: Palette.foreground; font-size: 12px; font-weight: 600; }
+                            HelpRow { syntax: "tip.txt dm:2026-01-01..2026-10-12"; description: root.ko ? "수정일 범위. 시작일과 종료일을 모두 포함" : "Modification range including both local dates"; }
+                            HelpRow { syntax: "dc:2026-01  da:7days"; description: root.ko ? "1월에 생성되고 최근 7일 동안 접근한 항목" : "Created in January 2026 and accessed in the past seven days"; }
+                            HelpRow { syntax: "dm:>=yesterday"; description: root.ko ? "어제부터 수정한 항목. today, thismonth, thisyear도 사용 가능" : "Modified since yesterday. Also accepts today, thismonth, or thisyear"; }
+                            HelpRow { syntax: "size:1MB..10MB"; description: root.ko ? "크기 범위 (B·KB·MB·GB·TB)" : "Size range (B/KB/MB/GB/TB)"; }
+                            HelpRow { syntax: "attr:hs"; description: root.ko ? "숨김과 시스템 속성이 모두 있는 항목" : "Requires both Hidden and System attributes"; }
                             HelpRow { syntax: "hidden:no  system:yes"; description: root.ko ? "숨김·시스템 속성" : "Hidden or system attribute"; }
+                            HelpRow { syntax: "width:1920..3840"; description: root.ko ? "Windows가 제공하는 이미지 너비" : "Image width reported by Windows"; }
                             Text { text: root.ko ? "논리 연산" : "Operators"; color: Palette.foreground; font-size: 12px; font-weight: 600; }
                             HelpRow { syntax: "report draft"; description: root.ko ? "공백으로 구분하면 모두 포함(AND)" : "Space-separated terms are AND"; }
-                            HelpRow { syntax: "invoice OR receipt"; description: root.ko ? "OR 또는 | 는 둘 중 하나" : "OR or | matches either term"; }
+                            HelpRow { syntax: "report <draft|final>"; description: root.ko ? "< >로 묶기. |는 공백보다 먼저 평가" : "Group with < >. | binds before spaces"; }
                             HelpRow { syntax: "!draft  NOT draft"; description: root.ko ? "해당 용어 제외" : "Excludes the term"; }
                             HelpRow { syntax: "\"exact phrase\""; description: root.ko ? "따옴표로 공백 포함 검색" : "Quotes keep words together"; }
+                            HelpRow { syntax: "regex:^tip[0-9]+[.]txt$"; description: root.ko ? "이 검색어에만 정규식 적용" : "Apply a regular expression to this term"; }
+                            HelpRow { syntax: "content:\"release notes\""; description: root.ko ? "지원 문서의 본문에 해당 문구 포함" : "Find the phrase inside supported files"; }
                             HelpRow { syntax: root.ko ? "정규식 모드" : "Regex mode"; description: root.ko ? "입력 전체를 하나의 정규식으로 처리" : "Whole query is one regular expression"; }
                             Text {
                                 text: root.ko

@@ -4050,6 +4050,7 @@ dependencies = [
  "slint",
  "slint-build",
  "tempfile",
+ "unicode-normalization",
  "windows",
  "windows-service",
  "windows-sys 0.61.2",

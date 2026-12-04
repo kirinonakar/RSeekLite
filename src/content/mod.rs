@@ -113,11 +113,20 @@ impl Filter {
         } else {
             pattern
         };
+        Self::from_pattern(&pattern, sensitive, text.len() * 4 + 12, cache_mib)
+    }
+    pub(crate) fn from_pattern(
+        pattern: &str,
+        sensitive: bool,
+        context: usize,
+        cache_mib: u32,
+    ) -> Result<Self> {
         Ok(Self {
-            matcher: RegexBuilder::new(&pattern)
+            matcher: RegexBuilder::new(pattern)
                 .case_insensitive(!sensitive)
+                .size_limit(4 << 20)
                 .build()?,
-            context: text.len() * 4 + 12,
+            context,
             cache_mib,
         })
     }

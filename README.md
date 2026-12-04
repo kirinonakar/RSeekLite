@@ -32,7 +32,10 @@ To search an indexed folder from File Explorer, enable **Add File Explorer conte
 | `invoice OR receipt` | Either term |
 | `path:"My Documents" drive:D` | Path and drive |
 | `size:>100MB dm:today` | Large files modified today |
+| `tip.txt dm:2026-01-01..2026-10-12` | `tip.txt` modified within the range, including both dates |
 | `file: ext:pdf dc:>=yesterday` | PDFs created yesterday or later |
+| `report <draft\|final> !old` | Reports containing draft or final and excluding old |
+| `ext:txt content:"release notes"` | TXT files containing the phrase |
 
 Enable **File contents** to search document text. RSeekLite reads file contents on demand and indexes filenames and metadata.
 

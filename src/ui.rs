@@ -933,7 +933,7 @@ fn search_ids(
         db.execute_batch("BEGIN")?;
     }
 
-    let plan = search::plan(db, query, options, None)?;
+    let plan = search::plan_cancellable(db, query, options, None, cancel)?;
     match search::stream_until_ready(
         db, &plan, cancel.clone(), ready, options.content.is_some(), &mut emit,
     ) {
@@ -957,7 +957,7 @@ fn search_ids(
                     date_anchor: parsed.date_anchor,
                 })));
             }
-            let plan = search::plan(db, query, options, None)?;
+            let plan = search::plan_cancellable(db, query, options, None, cancel)?;
             let (_, _, _, skipped) = search::stream(db, &plan, cancel.clone(), |id| emit(Some(id)))?;
             Ok((skipped, None))
         }

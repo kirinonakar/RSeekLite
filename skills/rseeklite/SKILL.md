@@ -9,6 +9,7 @@ Use the connected RSeekLite MCP tools when available. Call `index_status` to che
 
 - For a workspace or folder search, pass its absolute Windows directory in `folder` when starting `search_files` or `search_content`. The folder scopes every branch of the query. Escape each backslash once when writing raw JSON.
 - Call `search_files` with `{"folder":"D:\\Projects","query":"file: ext:pdf dm:today","limit":25}` to locate PDFs modified today.
+- Call `search_files` with `{"folder":"D:\\Projects","query":"tip.txt dm:2026-01-01..2026-10-12"}` to include both local dates in the modification range.
 - Call `search_content` with `{"folder":"D:\\Projects","text":"quarterly revenue","types":"office","query":"ext:xlsx;docx dc:>=yesterday","limit":25}` to search the contents of Office files created yesterday or later.
 - Use `"types":"pdf"` to search the text layer of PDFs.
 - Choose `types: "custom"` and `extensions: "toml;json"` for a custom extension list.
@@ -23,17 +24,25 @@ Use these options in the `query` argument of `search_files` or `search_content`.
 | --- | --- |
 | `dc:today` | Entries created today |
 | `dm:yesterday` | Entries last modified yesterday |
-| `dm:>=2026-01-01 dm:<2026-02-01` | Entries last modified in January 2026 |
+| `date-modified:2026-01` | Entries last modified in January 2026 |
+| `dc:2026-01-01..2026-10-12` | Created within the inclusive range |
+| `da:7days` | Last accessed in the past seven days |
 | `file:` or `folder:` | Files only or folders only |
 | `ext:pdf;docx` | Files with any listed extension |
 | `ㅎㄱ` or `initial:ㅎㄱ` | Consecutive Hangul initials in a filename, such as 한글 and 한국 |
 | `drive:D` | Entries on drive D |
-| `size:>=10MB` | Entries at least 10 MiB in size |
+| `size:1MB..10MB` | A size range with binary units |
+| `attr:hs` | Both Hidden and System attributes |
 | `hidden:no` or `system:yes` | Entries without the Windows Hidden attribute or with the System attribute, respectively |
+| `parent:"D:\Projects"` | Direct children. Use `ancestor:` for all descendants |
+| `whole:tip.txt` or `case:stem:Readme` | Exact filename or case-sensitive match on the stem |
+| `regex:^tip[0-9]+[.]txt$` | Filename regular expression |
+| `ext:txt content:"release notes"` | Text within TXT files |
+| `width:1920..3840` | Image width when Windows provides the property |
 
-Dates use the local calendar. Both `dc:` and `dm:` accept `YYYY-MM-DD`, `today`, or `yesterday`, optionally preceded by `=`, `>`, `>=`, `<`, or `<=`. A bare date or `=` matches the whole day. `>=` and `<=` include that day. The same comparison operators apply to `size:`. Sizes default to bytes, and `KB`, `MB`, `GB`, and `TB` use powers of 1024.
+Use the local calendar for dates. Supply `YYYY-MM-DD`, `YYYY-MM`, `YYYY`, `today`, `yesterday`, `thismonth`, or `thisyear`. Use `..` for an inclusive range, `;` for alternatives, or `=`, `!=`, `>`, `>=`, `<`, and `<=` for comparisons. Use `date-created:` and `date-modified:` as aliases for `dc:` and `dm:`. Sizes default to bytes, and `KB`, `MB`, `GB`, and `TB` use powers of 1024.
 
-Plain terms match filenames. Double quotes keep spaces together, and `*` and `?` are wildcards. Spaces or `AND` require all terms, `OR` or `|` matches either group, and `!` or `NOT` excludes a term. Use `path:` to match path text or wildcards.
+Match filenames with plain terms, use double quotes to keep spaces together, and use `*` or `?` as wildcards. Combine terms with spaces or `AND`. Use `|` for OR and `!` or `NOT` for exclusion. `|` binds before spaces. Use `< >` to group terms explicitly, as in `<report draft>|receipt`. Use `path:` to match the full path.
 
 For filename relevance, pass `"sort":"relevance"` in MCP or `--sort relevance` on the CLI. Exact names and stems rank ahead of prefixes, whole words, and other substrings.
 
@@ -43,6 +52,7 @@ For CLI use, locate `RSeekLite.exe` in the installation, portable directory, or 
 
 ```powershell
 & $exe --search 'file: ext:pdf size:>1MB' --json --limit 25
+& $exe --search 'tip.txt dm:2026-01-01..2026-10-12' --json
 & $exe --content 'quarterly revenue' --types office --json --limit 25
 & $exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
 & $exe --status

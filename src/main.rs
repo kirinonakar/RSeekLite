@@ -37,7 +37,7 @@ RSeekLite --licenses NEW.zip         Extract distribution notices
 RSeekLite --benchmark [COUNT] [--mmap]   Synthetic disk-backed index, JSON Lines
 RSeekLite --version
 
-Search syntax (--search, --content and the search field)
+Search syntax (--search and the GUI search field)
   report                     Filename contains report
   *.pdf  ext:pdf             PDF files
   ext:jpg;png;webp           Any listed extension
@@ -45,15 +45,24 @@ Search syntax (--search, --content and the search field)
   ㅎㄱ  initial:ㅎㄱ          Match consecutive Hangul initials, such as 한글
   path:\"My Documents\"        Path contains the quoted text
   drive:D                    Entries on drive D
-  size:>=100MB               Size filter with >, >=, <, <= or = (KB, MB, GB, TB use 1024)
-  dm:today                   Modified date; dc: uses the created date
-  dm:>=2026-01-01            Local date, today or yesterday
-  hidden:no  system:yes      Hidden or system attribute
+  size:1MB..10MB             Size range in bytes or binary units (KB, MB, GB, TB)
+  tip.txt dm:2026-01-01..2026-10-12   Modification range including both local dates
+  dc:2026-01 dm:thisyear     Created in January 2026 and modified this year
+  dm:>=2026-01-01            Date comparisons use <, <=, =, !=, >= and >
+  da:yesterday               Last access date, read from disk
+  parent:\"D:\\Projects\"       Direct children. Use ancestor: for all descendants
+  attr:hs                    Both Windows Hidden and System attributes
+  width:1920..3840           Image width reported by Windows file properties
+  file: ext:txt content:\"release notes\"   Search within indexed text files
+  whole:tip.txt              Match the full filename
+  case:stem:Readme           Match the filename stem with case sensitivity
+  regex:^tip[0-9]+[.]txt$    Apply a regular expression to a single term
   report draft               Space-separated terms use AND
-  invoice OR receipt         OR or | matches either group
+  report <draft|final>       Group terms with < >. | is evaluated before spaces
   !draft  NOT draft          Excludes the term
   \"exact phrase\"             Double quotes keep words with spaces together
-Regex mode (--regex) treats the whole query as one regular expression.";
+Regex mode (--regex) treats the whole query as one regular expression.
+Use --content TEXT for a literal search inside files.";
 fn run(mut args: Vec<OsString>) -> Result<()> {
     // Set the portable data root before starting any threads.
     if let Some(i) = args.iter().position(|v| v == "--data-dir") {
@@ -314,15 +323,15 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             let view = search_cache::Names::query(q, &opt).and_then(|query| {
                 Some((search_cache::Cache::new(path).saved_view(&db, &c)?, query))
             });
+            let cancel = Arc::default();
             let plan = if view.is_none() {
-                Some(search::plan(&db, q, &opt, limit)?)
+                Some(search::plan_cancellable(&db, q, &opt, limit, &cancel)?)
             } else {
                 None
             };
             if json {
                 w.write_all(b"[")?;
             }
-            let cancel = Arc::default();
             let mut parents = HashMap::new();
             let mut emit = |id| {
                 // Bound memory when streaming matches from many unrelated directories.
@@ -352,7 +361,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             } else {
                 let plan = match plan {
                     Some(plan) => plan,
-                    None => search::plan(&db, q, &opt, limit)?,
+                    None => search::plan_cancellable(&db, q, &opt, limit, &cancel)?,
                 };
                 search::stream(&db, &plan, cancel, emit)?.3
             };
