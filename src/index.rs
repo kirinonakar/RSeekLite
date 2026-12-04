@@ -50,9 +50,18 @@ pub fn reader(c: &Config) -> Result<Connection> {
     reader_at(c, &active(c)?)
 }
 
-pub fn needs_generation(c: &Config) -> Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum GenerationPlan {
+    Keep,
+    MigrateOrRebuild,
+    Rebuild,
+}
+
+pub fn generation_plan(c: &Config) -> Result<GenerationPlan> {
+    use GenerationPlan::*;
+
     let _lock = lock(c)?;
-    let check = || -> Result<bool> {
+    let check = || -> Result<GenerationPlan> {
         let path = active(c)?;
         fs::metadata(&path)?;
         // Let SQLite recover a journal left behind by a shutdown.
@@ -60,27 +69,71 @@ pub fn needs_generation(c: &Config) -> Result<bool> {
         tune(&db, c)?;
         let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version != VERSION {
-            return Ok(true);
+            return Ok(MigrateOrRebuild);
         }
         let signature: Option<String> = db
             .query_row("SELECT value FROM meta WHERE key='signature'", [], |r| r.get(0))
             .optional()?;
         if signature != Some(self::signature(c)?) {
-            return Ok(true);
+            return Ok(MigrateOrRebuild);
         }
         ensure_dev_index(&db)?;
-        Ok(false)
+        if needs_usn_rebuild(&db, c, version)? {
+            return Ok(Rebuild);
+        }
+        Ok(Keep)
     };
     match check() {
         Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| {
             matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData)
-        }) => Ok(true),
+        }) => Ok(MigrateOrRebuild),
         Err(e) if e.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code)
             .is_some_and(|code| matches!(
                 code, rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
-            )) => Ok(true),
+            )) => Ok(MigrateOrRebuild),
         result => result.context("Opening the existing index"),
     }
+}
+
+fn needs_usn_rebuild(db: &Connection, c: &Config, version: i32) -> Result<bool> {
+    if !crate::ntfs::service::available() {
+        return Ok(false);
+    }
+    missing_usable_checkpoint(db, c, version, |root| {
+        crate::ntfs::checkpoint(root).ok().flatten().is_some()
+    })
+}
+
+fn missing_usable_checkpoint(
+    db: &Connection,
+    c: &Config,
+    version: i32,
+    journal_available: impl Fn(&Path) -> bool,
+) -> Result<bool> {
+    let mut has_checkpoint = db.prepare_cached(
+        "SELECT 1 FROM files JOIN volume ON volume.root=files.id WHERE files.parent=0 AND files.raw=?",
+    )?;
+    for root in &c.targets {
+        crate::watcher::check_stop()?;
+        if crate::ntfs::drive_letter(root).is_none() || excluded(c, root) {
+            continue;
+        }
+        let name = if version == 2 {
+            std::borrow::Cow::Owned(raw(root.as_os_str()))
+        } else {
+            packed(root.as_os_str())
+        };
+        if has_checkpoint.exists([name.as_ref()])? {
+            continue;
+        }
+        // Probe before scanning, so unavailable journals do not trigger a rebuild at startup.
+        let usable = journal_available(root);
+        crate::watcher::check_stop()?;
+        if usable {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn reader_at(c: &Config, path: &Path) -> Result<Connection> {
@@ -133,18 +186,40 @@ fn startup_retries_sharing_violations_and_recovers_corrupt_indexes() {
         index_dir: Some(dir.path().to_owned()),
         ..Config::default()
     };
-    assert!(needs_generation(&c).unwrap());
+    assert_eq!(generation_plan(&c).unwrap(), GenerationPlan::MigrateOrRebuild);
     rebuild(&c, |_| {}).unwrap();
     let path = active(&c).unwrap();
-    assert!(!needs_generation(&c).unwrap());
+    assert_eq!(generation_plan(&c).unwrap(), GenerationPlan::Keep);
 
     let held = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-    assert!(needs_generation(&c).is_err());
+    assert!(generation_plan(&c).is_err());
     drop(held);
-    assert!(!needs_generation(&c).unwrap());
+    assert_eq!(generation_plan(&c).unwrap(), GenerationPlan::Keep);
 
     fs::write(path, b"not a SQLite database").unwrap();
-    assert!(needs_generation(&c).unwrap());
+    assert_eq!(generation_plan(&c).unwrap(), GenerationPlan::MigrateOrRebuild);
+}
+
+#[cfg(test)]
+#[test]
+fn startup_rebuilds_only_for_a_usable_missing_usn_checkpoint() {
+    let db = Connection::open_in_memory().unwrap();
+    schema(&db).unwrap();
+    let drive = PathBuf::from(r"X:\");
+    let excluded_drive = PathBuf::from(r"Y:\");
+    let c = Config {
+        targets: vec![drive.join("folder"), excluded_drive.clone(), drive.clone()],
+        excluded_drives: vec![excluded_drive],
+        ..Config::default()
+    };
+    let root = put(&db, 0, drive.as_os_str(), 16, None, None, None).unwrap();
+    assert!(!missing_usable_checkpoint(&db, &c, VERSION, |_| false).unwrap());
+    assert!(missing_usable_checkpoint(&db, &c, VERSION, |p| p == drive).unwrap());
+
+    db.execute("INSERT INTO volume VALUES(?,1,2,3,'volume')", [root]).unwrap();
+    assert!(!missing_usable_checkpoint(&db, &c, VERSION, |_| {
+        panic!("Only eligible drives without checkpoints should be probed")
+    }).unwrap());
 }
 
 pub fn writer(c: &Config) -> Result<Connection> {
@@ -391,7 +466,7 @@ pub fn entry(
 ) -> Result<i64> {
     metadata_entry(db, c, parent, name, m, false)
 }
-fn metadata_entry(
+pub(crate) fn metadata_entry(
     db: &Connection,
     c: &Config,
     parent: i64,
@@ -420,7 +495,7 @@ pub fn excluded(c: &Config, p: &Path) -> bool {
         || (!c.excluded_folder_names.is_empty()
             && p.parent().is_some_and(|p| c.excludes_folder_path(p)))
 }
-fn excluded_by_path(c: &Config, p: &Path) -> bool {
+pub(crate) fn excluded_by_path(c: &Config, p: &Path) -> bool {
     within(p, &c.app_home.join("scratch").join(WORK_DIR))
         || c.exclude
         .iter()
@@ -538,32 +613,40 @@ pub fn walk(
         if excluded_by_path(c, &p) || excluded_entry(c, &p, item.attr) {
             continue;
         }
-        let attr = if c.attributes {
-            item.attr
-        } else {
-            item.attr & (16 | 1024)
-        };
-        let child = put(
-            db,
-            *id,
-            &item.name,
-            attr,
-            (c.sizes && !is_dir).then_some(item.size),
-            c.modified.then_some(item.modified),
-            Some(item.created),
-        )?;
+        let child = put_scanned_entry(db, c, *id, &item)?;
         count += 1;
         if count % 8192 == 0 {
             progress(count);
         }
         if is_dir
-            && attr & 1024 == 0
+            && item.attr & 1024 == 0
             && let Ok(children) = Directory::open(&p)
         {
             stack.push((child, p, children));
         }
     }
     Ok(count)
+}
+pub(crate) fn put_scanned_entry(
+    db: &Connection,
+    c: &Config,
+    parent: i64,
+    item: &Entry,
+) -> Result<i64> {
+    let attr = if c.attributes {
+        item.attr
+    } else {
+        item.attr & (16 | 1024)
+    };
+    put(
+        db,
+        parent,
+        &item.name,
+        attr,
+        (c.sizes && item.attr & 16 == 0).then_some(item.size),
+        c.modified.then_some(item.modified),
+        Some(item.created),
+    )
 }
 pub fn path(db: &Connection, id: i64) -> Result<PathBuf> {
     let mut parts = Vec::new();
@@ -758,7 +841,10 @@ fn migrate(c: &Config, tx: &Connection, progress: &mut impl FnMut(u64)) -> Resul
     })?;
     let sig: Vec<serde_json::Value> = serde_json::from_str(&sig)?;
     let desired: Vec<serde_json::Value> = serde_json::from_str(&signature(c)?)?;
-    if sig.get(..5) != desired.get(..5) || sig.get(6..) != desired.get(6..) {
+    if sig.get(..5) != desired.get(..5)
+        || sig.get(6..) != desired.get(6..)
+        || needs_usn_rebuild(&old, c, version)?
+    {
         return Ok(None);
     }
     let mut st =
@@ -869,33 +955,45 @@ pub fn build_generation(
             None
         };
         let mut total = migrated.unwrap_or(0);
-        let mut done: Vec<&Path> = vec![];
+        let mut done: Vec<(&Path, Option<u64>)> = vec![];
         let mut roots = c.targets.clone();
         roots.sort_by_key(|r| r.components().count());
         for p in roots.iter().filter(|_| migrated.is_none()) {
             ensure!(p.is_absolute(), "Expected absolute root: {}", p.display());
-            if done.iter().any(|r| within(p, r)) || excluded(c, p) {
+            if done.iter().any(|(r, _)| within(p, r)) || excluded(c, p) {
                 continue;
             }
             if !p.is_dir() {
                 continue;
             }
             tx.execute_batch("SAVEPOINT mft")?;
-            let result = crate::ntfs::build(&tx, c, p);
-            let source = match &result {
-                Ok(Some(_)) => "Directory scan + USN".to_owned(),
-                Ok(None) => "Directory notifications".to_owned(),
-                Err(e) => format!("Directory fallback: {e:#}"),
-            };
-            let n = match result {
-                Ok(Some(n)) => {
+            let result = crate::ntfs::build(&tx, c, p, |n| progress(total + n));
+            use crate::ntfs::InitialScan;
+            let (n, source, mft) = match result {
+                Ok(Some(InitialScan::Mft(n))) => {
                     tx.execute_batch("RELEASE mft")?;
-                    n
+                    (n, "MFT + USN".to_owned(), true)
                 }
-                _ => {
+                Ok(Some(InitialScan::Directory { count, mft_error })) => {
+                    tx.execute_batch("RELEASE mft")?;
+                    let source = match mft_error {
+                        Some(e) => format!("Directory scan + USN (MFT fallback: {e:#})"),
+                        None => "Directory scan + USN".to_owned(),
+                    };
+                    (count, source, false)
+                }
+                fallback => {
                     tx.execute_batch("ROLLBACK TO mft; RELEASE mft")?;
                     crate::watcher::check_stop()?;
-                    walk(&tx, c, p, 0, &mut |n| progress(total + n))?
+                    let source = match fallback {
+                        Err(e) => format!("Directory fallback: {e:#}"),
+                        _ => "Directory notifications".to_owned(),
+                    };
+                    (
+                        walk(&tx, c, p, 0, &mut |n| progress(total + n))?,
+                        source,
+                        false,
+                    )
                 }
             };
             tx.execute(
@@ -903,7 +1001,7 @@ pub fn build_generation(
                 params![format!("source:{}", p.display()), source],
             )?;
             total += n;
-            done.push(p);
+            done.push((p, mft.then_some(n)));
         }
         if migrated.is_none() && done.is_empty() && !c.targets.is_empty() {
             bail!("No accessible indexing roots");
@@ -911,8 +1009,10 @@ pub fn build_generation(
         tx.execute("INSERT INTO meta VALUES('signature',?)", [signature(c)?])?;
         finish(&tx, c.trigram)?;
         if migrated.is_none() {
-            for root in &done {
-                crate::ntfs::finish_initial(&tx, c, root)?;
+            for (root, mft_count) in done {
+                if let Some(n) = crate::ntfs::finish_initial(&tx, c, root, mft_count.is_some())? {
+                    total = total - mft_count.unwrap_or(0) + n;
+                }
             }
         }
         enable_search_changes(&tx)?;

@@ -81,7 +81,7 @@ Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Suppl
 | Mode | Startup | Changes |
 |---|---|---|
 | Standard user | Enumerate accessible names and metadata in batches | Windows directory notifications, startup reconciliation and a timed fallback for unavailable watches |
-| Service | Capture the USN checkpoint, then use the same batched directory scan | Replay changes made during the scan and while the tray was closed |
+| Service | Discover directories through the NTFS MFT and read authorized entries in batches | Replay changes made during the scan and while the tray was closed |
 | One-shot elevated indexer | Obtain the USN checkpoint through a temporary broker after elevation | Replay changes made during construction before publishing the generation |
 
 ```powershell
@@ -94,7 +94,7 @@ Service installation is optional. It copies the binary to **Program Files\RSeekL
 
 The service uses a local-only named pipe. Clients verify the server PID against the SCM. The service opens fixed-format volume device paths and impersonates the requesting client before resolving directories or listing their entries. It accepts a drive letter and journal cursor. The tray owns the on-disk index. The service never starts Slint.
 
-Initial builds use FindFirstFileExW with large fetch and reuse the metadata returned with each name. The NTFS option captures a USN checkpoint before scanning a selected drive and replays subsequent changes. While the tray is running it follows directory notifications. Offline reconciliation uses the persisted checkpoint wherever the journal is available. Run **Install NTFS service** from the new version to update an older service binary. Volume identity and journal continuity are checked before replay. [Windows directory enumeration](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfileexw) · [Microsoft change journal documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-operations)
+New indexes and full rebuilds use the installed service to enumerate the MFT on selected NTFS drive roots. The service reads accessible directory entries in batches to include hard links and file metadata. Selected folders, non-NTFS drives, and volumes where MFT enumeration fails use the directory scan. When available, the USN checkpoint covers changes made during indexing and while the tray was closed. The running tray follows directory notifications. Choose **Install NTFS service (administrator)** to update an older service binary. [Windows MFT enumeration](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_enum_usn_data) · [Microsoft change journal documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-operations)
 
 ## Storage and memory
 

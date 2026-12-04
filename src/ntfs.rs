@@ -118,7 +118,7 @@ fn journal(f: &File) -> Result<Journal> {
         next: u64at(&buf, 16) as i64,
     })
 }
-fn directory(f: &File, frn: u64) -> io::Result<PathBuf> {
+fn directory_handle(f: &File, frn: u64) -> io::Result<File> {
     let descriptor = FILE_ID_DESCRIPTOR {
         dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
         Type: FileIdType,
@@ -138,7 +138,12 @@ fn directory(f: &File, frn: u64) -> io::Result<PathBuf> {
     if h == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    let h = unsafe { OwnedHandle::from_raw_handle(h) };
+    Ok(unsafe { File::from_raw_handle(h) })
+}
+fn directory(f: &File, frn: u64) -> io::Result<PathBuf> {
+    directory_path(&directory_handle(f, frn)?)
+}
+fn directory_path(h: &File) -> io::Result<PathBuf> {
     let mut buf = vec![0; 512];
     loop {
         let n = unsafe {
@@ -160,17 +165,43 @@ fn directory(f: &File, frn: u64) -> io::Result<PathBuf> {
         return Ok(OsString::from_wide(plain).into());
     }
 }
-pub fn build(db: &Connection, c: &Config, p: &Path) -> Result<Option<u64>> {
+pub enum InitialScan {
+    Mft(u64),
+    Directory {
+        count: u64,
+        mft_error: Option<anyhow::Error>,
+    },
+}
+
+pub fn build(
+    db: &Connection,
+    c: &Config,
+    p: &Path,
+    mut progress: impl FnMut(u64),
+) -> Result<Option<InitialScan>> {
+    let mut mft_error = None;
+    if drive_letter(p).is_some() && service::installed_available() {
+        db.execute_batch("SAVEPOINT service_mft")?;
+        match service::initial(db, c, p, &mut progress) {
+            Ok(count) => {
+                db.execute_batch("RELEASE service_mft")?;
+                return Ok(Some(InitialScan::Mft(count)));
+            }
+            Err(error) => {
+                db.execute_batch("ROLLBACK TO service_mft; RELEASE service_mft")?;
+                crate::watcher::check_stop()?;
+                mft_error = Some(error);
+            }
+        }
+    }
     let Some(checkpoint) = checkpoint(p)? else {
         return Ok(None);
     };
-    let count = index::walk(db, c, p, 0, &mut |n| {
-        crate::watcher::status(&format!("Indexing {} {n}", p.display()))
-    })?;
+    let count = index::walk(db, c, p, 0, &mut progress)?;
     if let Some(root) = index::find(db, c, p)? {
         checkpoint.save(db, root)?;
     }
-    Ok(Some(count))
+    Ok(Some(InitialScan::Directory { count, mft_error }))
 }
 
 pub struct Checkpoint {
@@ -191,13 +222,20 @@ impl Checkpoint {
     }
 }
 
-pub fn checkpoint(p: &Path) -> Result<Option<Checkpoint>> {
+pub fn drive_letter(p: &Path) -> Option<u8> {
     let name = p.as_os_str().to_string_lossy();
-    let bytes = name.as_bytes();
-    if bytes.len() != 3 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
-        return Ok(None);
+    match name.as_bytes() {
+        [letter, b':', b'\\' | b'/'] if letter.is_ascii_alphabetic() => {
+            Some(letter.to_ascii_uppercase())
+        }
+        _ => None,
     }
-    let letter = bytes[0].to_ascii_uppercase();
+}
+
+pub fn checkpoint(p: &Path) -> Result<Option<Checkpoint>> {
+    let Some(letter) = drive_letter(p) else {
+        return Ok(None);
+    };
     let local = VOLUMES
         .with(|v| v.borrow().get(&letter).and_then(|f| f.try_clone().ok()))
         .or_else(|| volume(letter).ok());
@@ -216,26 +254,39 @@ pub fn checkpoint(p: &Path) -> Result<Option<Checkpoint>> {
         guid: volume_guid(p),
     }))
 }
-pub fn finish_initial(db: &Connection, c: &Config, p: &Path) -> Result<()> {
+pub fn finish_initial(db: &Connection, c: &Config, p: &Path, mft: bool) -> Result<Option<u64>> {
     db.execute_batch("SAVEPOINT replay_initial")?;
-    match catch_up(db, c, p) {
-        Ok(_) => db.execute_batch("RELEASE replay_initial")?,
-        Err(e) => {
-            db.execute_batch("ROLLBACK TO replay_initial; RELEASE replay_initial")?;
-            crate::watcher::check_stop()?;
-            if let Some(root) = index::find(db, c, p)? {
-                db.execute("DELETE FROM volume WHERE root=?", [root])?;
-            }
-            db.execute(
-                "INSERT OR REPLACE INTO meta VALUES(?,?)",
-                params![
-                    format!("source:{}", p.display()),
-                    format!("Directory fallback: {e:#}")
-                ],
-            )?;
+    let error = match catch_up(db, c, p) {
+        Ok(false) if mft => {
+            anyhow::anyhow!("USN journal became unavailable after MFT enumeration")
+        }
+        Ok(_) => {
+            db.execute_batch("RELEASE replay_initial")?;
+            return Ok(None);
+        }
+        Err(e) => e,
+    };
+    db.execute_batch("ROLLBACK TO replay_initial; RELEASE replay_initial")?;
+    crate::watcher::check_stop()?;
+    let mut count = None;
+    if let Some(root) = index::find(db, c, p)? {
+        if mft {
+            index::remove(db, root)?;
+            count = Some(index::walk(db, c, p, 0, &mut |n| {
+                crate::watcher::status(&format!("Indexing {} {n}", p.display()));
+            })?);
+        } else {
+            db.execute("DELETE FROM volume WHERE root=?", [root])?;
         }
     }
-    Ok(())
+    db.execute(
+        "INSERT OR REPLACE INTO meta VALUES(?,?)",
+        params![
+            format!("source:{}", p.display()),
+            format!("Directory fallback: {error:#}")
+        ],
+    )?;
+    Ok(count)
 }
 fn volume_guid(p: &Path) -> String {
     let mut buf = [0u16; 128];

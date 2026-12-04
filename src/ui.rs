@@ -1,7 +1,7 @@
 use crate::{
     Column, DriveChoice, FileRow, FolderChoice, MainWindow,
     config::{self, Config, SavedFilter, SearchPreset, TRAY_RELEASE_SECONDS},
-    index, mcp,
+    index, mcp, ntfs,
     search::{self, ContentSearch, FileFilter, Hit, Options},
     search_cache::{Cache, Names, Query, View},
     shell, tray,
@@ -364,7 +364,10 @@ fn warm_index(s: &State) {
     }
 }
 
-fn report_indexed_count(cache: &Arc<Cache>, count: u64) {
+fn report_indexed_count(cache: &Arc<Cache>, count: u64, db: &Connection) {
+    let has_checkpoint = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM volume)", [], |row| row.get(0))
+        .unwrap_or(false);
     let cache = Arc::downgrade(cache);
     let _ = slint::invoke_from_event_loop(move || {
         state(|s, w| {
@@ -382,6 +385,7 @@ fn report_indexed_count(cache: &Arc<Cache>, count: u64) {
                     }
                     formatted.push(digit);
                 }
+                w.set_has_usn_checkpoint(has_checkpoint);
                 w.set_indexed_count(formatted.into());
             }
         })
@@ -2030,21 +2034,19 @@ fn act(s: &State, w: &MainWindow, id: &str) -> Result<()> {
         "rebuild" => {
             tray::signal("rebuild")?;
         }
-        "elevate" => {
-            tray::signal("fast")?;
-        }
         "install-service" | "uninstall-service" => {
-            let mode = if id == "elevate" {
-                "--indexer"
-            } else if id == "install-service" {
+            let mode = if id == "install-service" {
                 "--install-service"
             } else {
                 "--uninstall-service"
             };
             std::thread::spawn(move || {
-                if let Err(e) = shell::elevate(mode) {
-                    let _ = slint::invoke_from_event_loop(move || error(Err(e)));
-                }
+                let result = shell::elevate(mode);
+                let available = ntfs::service::available();
+                let _ = slint::invoke_from_event_loop(move || {
+                    state(|_, w| w.set_ntfs_service_available(available));
+                    error(result);
+                });
             });
         }
         v if v.starts_with("column-") => {
@@ -2182,6 +2184,7 @@ fn window(
     cache: Option<Arc<Cache>>,
 ) -> Result<()> {
     let w = MainWindow::new()?;
+    w.set_ntfs_service_available(ntfs::service::available());
     w.set_app_version(env!("CARGO_PKG_VERSION").into());
     w.set_repository_url(env!("CARGO_PKG_REPOSITORY").into());
     let office_extensions = crate::content::OFFICE.split_whitespace().collect::<Vec<_>>();
@@ -2586,6 +2589,7 @@ fn show_search(s: &State, w: &MainWindow) -> Result<()> {
         w.set_body_query("".into());
     }
     if was_hidden {
+        w.set_ntfs_service_available(ntfs::service::available());
         warm_index(s);
         w.show()?;
     }

@@ -3,6 +3,7 @@
 use super::*;
 use anyhow::Context;
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     io::{BufReader, BufWriter, Read, Write},
     sync::{
@@ -442,10 +443,14 @@ fn readable_parent(
     vol: &File,
     frn: u64,
     pipe: HANDLE,
-    verified: &mut std::collections::HashSet<PathBuf>,
+    verified: &mut HashSet<PathBuf>,
 ) -> Option<PathBuf> {
     let _client = AsClient::new(pipe).ok()?;
     let p = directory(vol, frn).ok()?;
+    verify_directory_path(&p, verified)?;
+    Some(p)
+}
+fn verify_directory_path(p: &Path, verified: &mut HashSet<PathBuf>) -> Option<()> {
     for parent in p.ancestors() {
         if verified.contains(parent) {
             break;
@@ -457,7 +462,7 @@ fn readable_parent(
         fs::read_dir(parent).ok()?;
     }
     verified.extend(p.ancestors().map(Path::to_owned));
-    Some(p)
+    Some(())
 }
 fn frame(w: &mut impl Write, kind: u8, frn: u64, reason: u32, p: &Path) -> Result<()> {
     let raw = index::raw(p.as_os_str());
@@ -472,21 +477,16 @@ fn frame(w: &mut impl Write, kind: u8, frn: u64, reason: u32, p: &Path) -> Resul
 // Enumerate each authorized directory once to capture all hard-link names,
 // 64-bit references, sizes and dates missing from USN_RECORD_V2.
 fn entries(
-    dir: &Path,
+    dir: &File,
+    aligned: &mut [u64],
     mut visit: impl FnMut(&OsStr, u64, u32, [i64; 3]) -> Result<()>,
 ) -> Result<()> {
     use std::mem::offset_of;
-    let f = OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY)
-        .share_mode(7)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(dir)?;
-    let mut aligned = vec![0u64; 8192];
     let mut class = FileIdBothDirectoryRestartInfo;
     loop {
         let ok = unsafe {
             GetFileInformationByHandleEx(
-                f.as_raw_handle(),
+                dir.as_raw_handle(),
                 class,
                 aligned.as_mut_ptr().cast(),
                 (aligned.len() * 8) as u32,
@@ -590,7 +590,7 @@ fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> 
         );
     }
     let h = pipe.as_raw_handle();
-    let mut w = BufWriter::new(pipe);
+    let mut w = BufWriter::with_capacity(64 * 1024, pipe);
     for v in [j.serial, j.id, j.first, j.next] {
         w.write_all(&v.to_le_bytes())?;
     }
@@ -598,6 +598,7 @@ fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> 
     let mut seen = HashMap::<u64, Option<PathBuf>>::new();
     if op == b'E' {
         let mut pos = 0u64;
+        let mut directory_buffer = vec![0u64; 8192];
         loop {
             let mut args = [0; 24];
             args[..8].copy_from_slice(&pos.to_le_bytes());
@@ -609,30 +610,43 @@ fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> 
             };
             ensure!(n >= 8 && u64at(&buf, 0) > pos, "MFT cursor stalled");
             pos = u64at(&buf, 0);
-            let mut verified = std::collections::HashSet::new();
+            let mut verified = HashSet::new();
             records(&buf[8..n], |r| {
-                if r.attr & 16 != 0
-                    && r.attr & 1024 == 0
-                    && let Some(p) = readable_parent(&vol, r.frn, h, &mut verified)
+                if r.attr & FILE_ATTRIBUTE_DIRECTORY == 0
+                    || r.attr & FILE_ATTRIBUTE_REPARSE_POINT != 0
                 {
-                    let _client = AsClient::new(h)?;
-                    frame(&mut w, 1, r.frn, 0, &p)?;
-                    if let Err(e) = entries(&p, |name, id, attr, times| {
-                        frame(&mut w, 3, id, attr, Path::new(name))?;
-                        for v in times {
-                            w.write_all(&v.to_le_bytes())?;
-                        }
-                        Ok(())
-                    }) {
-                        if !e.downcast_ref::<io::Error>().is_some_and(|e| {
-                            matches!(
-                                e.kind(),
-                                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                            )
-                        }) {
-                            return Err(e);
-                        }
+                    return Ok(());
+                }
+                let _client = AsClient::new(h)?;
+                let Ok(dir) = directory_handle(&vol, r.frn) else {
+                    return Ok(());
+                };
+                let (Ok(p), Ok(meta)) = (directory_path(&dir), dir.metadata()) else {
+                    return Ok(());
+                };
+                if !meta.is_dir()
+                    || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    || p.parent().is_some_and(|parent| {
+                        verify_directory_path(parent, &mut verified).is_none()
+                    })
+                {
+                    return Ok(());
+                }
+                verified.insert(p.clone());
+                frame(&mut w, 1, r.frn, 0, &p)?;
+                if let Err(e) = entries(&dir, &mut directory_buffer, |name, id, attr, times| {
+                    frame(&mut w, 3, id, attr, Path::new(name))?;
+                    for v in times {
+                        w.write_all(&v.to_le_bytes())?;
                     }
+                    Ok(())
+                }) && !e.downcast_ref::<io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    )
+                }) {
+                    return Err(e);
                 }
                 Ok(())
             })?;
@@ -650,7 +664,7 @@ fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> 
                 "USN cursor stalled"
             );
             cursor = u64at(&buf, 0) as i64;
-            let mut verified = std::collections::HashSet::new();
+            let mut verified = HashSet::new();
             records(&buf[8..n], |r| {
                 if seen.len() >= 256 {
                     seen.clear();
@@ -673,9 +687,11 @@ fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> 
     Ok(())
 }
 pub fn available() -> bool {
-    LOCAL.with(|v| v.borrow().is_some())
-        || manager(ServiceManagerAccess::CONNECT)
-            .is_ok_and(|scm| scm.open_service(NAME, ServiceAccess::START).is_ok())
+    LOCAL.with(|v| v.borrow().is_some()) || installed_available()
+}
+pub(super) fn installed_available() -> bool {
+    manager(ServiceManagerAccess::CONNECT)
+        .is_ok_and(|scm| scm.open_service(NAME, ServiceAccess::START).is_ok())
         || running_service_pid().is_ok()
 }
 fn running_service_pid() -> Result<u32> {
@@ -768,37 +784,42 @@ fn connect_service() -> Result<File> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Request {
+    Enumerate,
+    Checkpoint,
+    Changes((i64, i64, i64)),
+}
+
 fn receive(
     root: &Path,
-    state: Option<(i64, i64, i64)>,
+    request: Request,
     mut consume: impl FnMut(u8, u64, u32, &Path, Option<[i64; 3]>) -> Result<()>,
 ) -> Result<(i64, i64, i64)> {
-    let name = root.to_string_lossy();
-    let letter = name
-        .as_bytes()
-        .first()
-        .copied()
-        .context("Invalid drive")?
-        .to_ascii_uppercase();
-    ensure!(
-        name.len() == 3 && letter.is_ascii_uppercase(),
-        "Expected drive root"
-    );
-    let mut pipe = LOCAL.with(|local| match local.borrow().as_ref() {
-        Some((address, pid)) => connect(address, *pid),
-        None => connect_service(),
-    })?;
+    let letter = drive_letter(root).context("Expected drive root")?;
+    let mut pipe = if matches!(request, Request::Enumerate) {
+        connect_service()?
+    } else {
+        LOCAL.with(|local| match local.borrow().as_ref() {
+            Some((address, pid)) => connect(address, *pid),
+            None => connect_service(),
+        })?
+    };
     let mut req = [0; 30];
     req[..4].copy_from_slice(b"RSL1");
-    req[4] = if state.is_some() { b'J' } else { b'H' };
+    req[4] = match request {
+        Request::Enumerate => b'E',
+        Request::Checkpoint => b'H',
+        Request::Changes(_) => b'J',
+    };
     req[5] = letter;
-    if let Some((serial, id, cursor)) = state {
+    if let Request::Changes((serial, id, cursor)) = request {
         req[6..14].copy_from_slice(&cursor.to_le_bytes());
         req[14..22].copy_from_slice(&id.to_le_bytes());
         req[22..30].copy_from_slice(&serial.to_le_bytes());
     }
     pipe.write_all(&req)?;
-    let mut reader = BufReader::new(pipe);
+    let mut reader = BufReader::with_capacity(64 * 1024, pipe);
     let mut header = [0; 32];
     reader.read_exact(&mut header[..4])?;
     if &header[..4] == b"ERR!" {
@@ -812,16 +833,17 @@ fn receive(
     }
     reader.read_exact(&mut header[4..])?;
     let mut tag = [0];
+    let mut raw = Vec::new();
     loop {
         reader.read_exact(&mut tag)?;
         if tag[0] == 0 {
             break;
         }
         ensure!(
-            if state.is_some() {
-                tag[0] == 2
-            } else {
-                matches!(tag[0], 1 | 3)
+            match request {
+                Request::Enumerate => matches!(tag[0], 1 | 3),
+                Request::Checkpoint => false,
+                Request::Changes(_) => tag[0] == 2,
             },
             "Invalid service frame"
         );
@@ -829,14 +851,11 @@ fn receive(
         reader.read_exact(&mut head)?;
         let len = u32at(&head, 12) as usize;
         ensure!(len <= 65534 && len % 2 == 0, "Invalid service path");
-        let mut raw = vec![0; len];
+        raw.resize(len, 0);
         reader.read_exact(&mut raw)?;
         let path = PathBuf::from(index::os(&raw)?);
         let data = if tag[0] == 3 {
-            ensure!(
-                path.file_name() == Some(path.as_os_str()),
-                "Invalid filename frame"
-            );
+            index::validate_component(path.as_os_str())?;
             let mut metadata = [0; 24];
             reader.read_exact(&mut metadata)?;
             Some([
@@ -865,8 +884,172 @@ fn receive(
         i64::from_le_bytes(tail),
     ))
 }
+
+struct MftIndex<'a> {
+    db: &'a Connection,
+    c: &'a Config,
+    directories: HashMap<PathBuf, i64>,
+    listed: HashSet<i64>,
+    parent: Option<(PathBuf, i64)>,
+    count: u64,
+}
+
+impl MftIndex<'_> {
+    fn select_directory(&mut self, path: PathBuf) -> Result<()> {
+        self.parent = None;
+        if index::excluded(self.c, &path) {
+            return Ok(());
+        }
+
+        // MFT records arrive in file-reference order. Insert any missing ancestors
+        // now so each streamed file can be written directly under its parent.
+        let mut missing = Vec::new();
+        let mut parent = path
+            .ancestors()
+            .find_map(|dir| {
+                let id = self.directories.get(dir).copied();
+                if id.is_none() {
+                    missing.push(dir);
+                }
+                id
+            })
+            .context("MFT directory has no indexed root")?;
+        for dir in missing.into_iter().rev() {
+            let meta = match fs::symlink_metadata(dir) {
+                Ok(meta) => meta,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let attr = meta.file_attributes();
+            if !meta.is_dir()
+                || attr & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || index::excluded_entry(self.c, dir, attr)
+            {
+                return Ok(());
+            }
+            let name = dir.file_name().context("Invalid MFT directory name")?;
+            parent = index::metadata_entry(self.db, self.c, parent, name, &meta, true)?;
+            self.directories.insert(dir.to_owned(), parent);
+            self.count += 1;
+        }
+        if self.listed.insert(parent) {
+            self.parent = Some((path, parent));
+        }
+        Ok(())
+    }
+
+    fn add_entry(
+        &mut self,
+        name: &OsStr,
+        attr: u32,
+        [size, modified, created]: [i64; 3],
+    ) -> Result<()> {
+        let Some((dir, parent)) = &self.parent else {
+            return Ok(());
+        };
+        let path = dir.join(name);
+        if index::excluded_by_path(self.c, &path) || index::excluded_entry(self.c, &path, attr) {
+            return Ok(());
+        }
+        let directory = attr & FILE_ATTRIBUTE_DIRECTORY != 0;
+        if directory && self.directories.contains_key(&path) {
+            return Ok(());
+        }
+        let item = index::Entry {
+            name: name.to_owned(),
+            attr,
+            size,
+            modified,
+            created,
+        };
+        let id = index::put_scanned_entry(self.db, self.c, *parent, &item)?;
+        if directory && attr & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            self.directories.insert(path, id);
+        }
+        self.count += 1;
+        Ok(())
+    }
+}
+
+pub(super) fn initial(
+    db: &Connection,
+    c: &Config,
+    p: &Path,
+    mut progress: impl FnMut(u64),
+) -> Result<u64> {
+    let metadata = fs::symlink_metadata(p)?;
+    ensure!(
+        metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "Expected an NTFS volume root"
+    );
+    let guid = volume_guid(p);
+    let root = index::metadata_entry(db, c, 0, p.as_os_str(), &metadata, true)?;
+    let mut scan = MftIndex {
+        db,
+        c,
+        directories: HashMap::from([(p.to_owned(), root)]),
+        listed: HashSet::new(),
+        parent: None,
+        count: 1,
+    };
+    let mut reported = 0;
+    let (serial, journal_id, next) = receive(p, Request::Enumerate, |tag, _, attr, path, data| {
+        if tag == 1 {
+            // Keep the configured drive spelling when the service reports its canonical name.
+            let mut components = path.components();
+            components.next();
+            components.next();
+            scan.select_directory(p.join(components.as_path()))?;
+        } else {
+            scan.add_entry(
+                path.as_os_str(),
+                attr,
+                data.context("Missing entry metadata")?,
+            )?;
+        }
+        if scan.count - reported >= 8192 {
+            progress(scan.count);
+            reported = scan.count;
+        }
+        Ok(())
+    })?;
+    // The MFT enumeration may omit the volume's own directory record. Read that
+    // one directory after the enumeration so the saved journal cursor covers it.
+    if !scan.listed.contains(&root) {
+        scan.select_directory(p.to_owned())?;
+        let mut entries = index::Directory::open(p)?;
+        while let Some(entry) = entries.next_entry()? {
+            crate::watcher::check_stop()?;
+            scan.add_entry(
+                &entry.name,
+                entry.attr,
+                [entry.size, entry.modified, entry.created],
+            )?;
+        }
+    }
+    ensure!(
+        volume_guid(p) == guid,
+        "Volume changed during MFT enumeration"
+    );
+    Checkpoint {
+        serial,
+        journal_id,
+        next,
+        guid,
+    }
+    .save(db, root)?;
+    Ok(scan.count)
+}
+
 pub(super) fn checkpoint(p: &Path) -> Result<(i64, i64, i64)> {
-    receive(p, None, |_, _, _, _, _| {
+    receive(p, Request::Checkpoint, |_, _, _, _, _| {
         bail!("Unexpected checkpoint payload")
     })
 }
@@ -877,7 +1060,7 @@ pub(super) fn changes(
     root: i64,
     state: (i64, i64, i64),
 ) -> Result<()> {
-    let (_, _, cursor) = receive(p, Some(state), |_, _, reason, path, _| {
+    let (_, _, cursor) = receive(p, Request::Changes(state), |_, _, reason, path, _| {
         if !index::excluded(c, path) {
             crate::watcher::refresh(db, c, path)?;
             if reason & USN_REASON_HARD_LINK_CHANGE != 0 {
@@ -896,6 +1079,94 @@ pub(super) fn changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_mft_stream_links_out_of_order_directories_and_keeps_file_metadata() {
+        let fixture = tempfile::tempdir().unwrap();
+        let p = fixture.path();
+        let child = p.join("parent").join("child");
+        let ignored = p.join("ignored");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir(&ignored).unwrap();
+        let c = Config {
+            targets: vec![p.to_owned()],
+            exclude: vec![ignored.clone()],
+            sizes: true,
+            modified: true,
+            attributes: true,
+            ..Config::default()
+        };
+        let db = Connection::open_in_memory().unwrap();
+        index::schema(&db).unwrap();
+        let root = index::entry(&db, &c, p, 0, p.as_os_str(), &fs::metadata(p).unwrap()).unwrap();
+        let mut scan = MftIndex {
+            db: &db,
+            c: &c,
+            directories: HashMap::from([(p.to_owned(), root)]),
+            listed: HashSet::new(),
+            parent: None,
+            count: 1,
+        };
+
+        scan.select_directory(child.clone()).unwrap();
+        for name in ["file", "alias"] {
+            scan.add_entry(OsStr::new(name), FILE_ATTRIBUTE_HIDDEN, [25, 40, 30])
+                .unwrap();
+        }
+        scan.select_directory(ignored).unwrap();
+        scan.add_entry(OsStr::new("ignored-file"), 0, [0; 3])
+            .unwrap();
+        scan.select_directory(p.to_owned()).unwrap();
+        scan.add_entry(OsStr::new("parent"), FILE_ATTRIBUTE_DIRECTORY, [0; 3])
+            .unwrap();
+        scan.select_directory(child.clone()).unwrap();
+        scan.add_entry(OsStr::new("file"), 0, [0; 3]).unwrap();
+
+        assert_eq!(scan.count, 5);
+        let file = index::find(&db, &c, &child.join("file")).unwrap().unwrap();
+        let row: (u32, i64, i64, i64) = db
+            .query_row(
+                "SELECT attr,size,mtime,ctime FROM files WHERE id=?",
+                [file],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (FILE_ATTRIBUTE_HIDDEN, 25, 40, 30));
+        assert!(
+            index::find(&db, &c, &child.join("alias"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn invalid_initial_mft_checkpoint_rebuilds_the_drive_rows_from_disk() {
+        let fixture = tempfile::tempdir().unwrap();
+        let p = fixture.path();
+        let actual = p.join("actual.txt");
+        fs::write(&actual, b"data").unwrap();
+        let c = Config {
+            targets: vec![p.to_owned()],
+            ..Config::default()
+        };
+        let db = Connection::open_in_memory().unwrap();
+        index::schema(&db).unwrap();
+        let root = index::entry(&db, &c, p, 0, p.as_os_str(), &fs::metadata(p).unwrap()).unwrap();
+        let stale = p.join("stale.txt");
+        index::put(&db, root, stale.file_name().unwrap(), 0, None, None, None).unwrap();
+        db.execute("INSERT INTO volume VALUES(?,0,0,0,'old volume')", [root])
+            .unwrap();
+        index::finish(&db, false).unwrap();
+
+        assert_eq!(finish_initial(&db, &c, p, true).unwrap(), Some(2));
+        assert!(index::find(&db, &c, &actual).unwrap().is_some());
+        assert!(index::find(&db, &c, &stale).unwrap().is_none());
+        assert!(
+            index::sources(&db).unwrap()[&p.display().to_string()]
+                .starts_with("Directory fallback")
+        );
+    }
+
     #[test]
     fn directory_record_batches_include_aliases() {
         let dir = tempfile::tempdir().unwrap();
@@ -906,7 +1177,13 @@ mod tests {
             File::create(dir.path().join(format!("item-{n}"))).unwrap();
         }
         let mut items = std::collections::HashMap::new();
-        entries(dir.path(), |n, id, _, data| {
+        let handle = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY)
+            .share_mode(7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir.path())
+            .unwrap();
+        entries(&handle, &mut [0; 8192], |n, id, _, data| {
             items.insert(n.to_owned(), (id, data[0]));
             Ok(())
         })

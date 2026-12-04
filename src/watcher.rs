@@ -553,16 +553,24 @@ fn session(
     } else {
         None
     };
-    let catch_up = if force || index::needs_generation(&c)? {
+    let plan = if force {
+        index::GenerationPlan::Rebuild
+    } else {
+        index::generation_plan(&c)?
+    };
+    let catch_up = if plan == index::GenerationPlan::Keep {
+        true
+    } else {
         controls.building.store(true, Ordering::Release);
         status("Indexing");
-        let (_, migrated) =
-            index::build_generation(&c, !force, |n| status(&format!("Indexing {n}")))?;
+        let (_, migrated) = index::build_generation(
+            &c,
+            plan == index::GenerationPlan::MigrateOrRebuild,
+            |n| status(&format!("Indexing {n}")),
+        )?;
         controls.building.store(false, Ordering::Release);
         index_changed();
         migrated
-    } else {
-        true
     };
     status("Ready");
     if catch_up && automatic_offline(&c, &c.targets, &pending)? {

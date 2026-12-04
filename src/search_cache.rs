@@ -1044,7 +1044,7 @@ impl Cache {
         self.published.load(Acquire)
     }
 
-    pub fn warm(self: &Arc<Self>, config: Config, report: fn(&Arc<Self>, u64)) {
+    pub fn warm(self: &Arc<Self>, config: Config, report: fn(&Arc<Self>, u64, &Connection)) {
         self.requested.store(true, Release);
         if self.stopped.load(Relaxed) || self.loading.swap(true, AcqRel) {
             return;
@@ -1066,7 +1066,11 @@ impl Cache {
         });
     }
 
-    fn load(self: &Arc<Self>, config: &Config, report: impl FnOnce(&Arc<Self>, u64)) -> Result<()> {
+    fn load(
+        self: &Arc<Self>,
+        config: &Config,
+        report: impl FnOnce(&Arc<Self>, u64, &Connection),
+    ) -> Result<()> {
         let mut db = index::reader_at(config, &self.path)?;
         let mut revision = pin_snapshot(&db)?;
         let budget = memory_budget(config);
@@ -1076,12 +1080,12 @@ impl Cache {
             }
             if let Some(view) = self.existing_view(&db, stamp)? {
                 self.state.lock().unwrap().reported = revision;
-                report(self, view.count());
+                report(self, view.count(), &db);
                 return Ok(());
             }
             if let Some(view) = self.open_file(&db, stamp, budget)? {
                 self.state.lock().unwrap().reported = revision;
-                report(self, view.count());
+                report(self, view.count(), &db);
                 return Ok(());
             }
         }
@@ -1111,7 +1115,7 @@ impl Cache {
                 && let Some(view) = self.open_file(&db, stamp, budget)?
             {
                 self.state.lock().unwrap().reported = revision;
-                report(self, view.count());
+                report(self, view.count(), &db);
                 return Ok(());
             }
             Some(lock)
@@ -1127,7 +1131,7 @@ impl Cache {
         );
         let count: u64 = db.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
         self.state.lock().unwrap().reported = revision;
-        report(self, count);
+        report(self, count, &db);
         let Some(stamp) = revision else { return Ok(()) };
         if self.stopped.load(Relaxed) {
             return Ok(());
@@ -1232,13 +1236,13 @@ pub(crate) fn preheat(config: Config) -> Option<Preheat> {
         return None;
     }
     let cache = Cache::new(path);
-    cache.warm(config, |_, _| {});
+    cache.warm(config, |_, _, _| {});
     Some(Preheat(Arc::downgrade(&cache)))
 }
 
 pub(crate) fn prepare(config: &Config, path: PathBuf) -> Result<()> {
     let _cleanup = index::ReaderCleanup(config);
-    Cache::new(path).load(config, |_, _| {})
+    Cache::new(path).load(config, |_, _, _| {})
 }
 
 pub(crate) fn saved_view(db: &Connection, path: &std::path::Path, config: &Config) -> Option<View> {
@@ -2475,7 +2479,7 @@ mod tests {
         std::fs::write(&legacy, b"old search format").unwrap();
         let cache = Cache::new(path.clone());
         cache
-            .load(&config, |_, count| assert_eq!(count, 4))
+            .load(&config, |_, count, _| assert_eq!(count, 4))
             .unwrap();
         assert_eq!(cache.publication(), 1);
         assert!(!legacy.exists());
@@ -2497,12 +2501,12 @@ mod tests {
             br"c:\new-folder\"
         );
         cache
-            .load(&config, |_, count| assert_eq!(count, 4))
+            .load(&config, |_, count, _| assert_eq!(count, 4))
             .unwrap();
         assert_eq!(cache.publication(), 1);
         let reopened = Cache::new(path.clone());
         reopened
-            .load(&config, |_, count| assert_eq!(count, 4))
+            .load(&config, |_, count, _| assert_eq!(count, 4))
             .unwrap();
         let reader = index::reader_at(&config, &path).unwrap();
         let mapped = reopened.begin(&reader).unwrap().unwrap();

@@ -188,6 +188,8 @@ export component MainWindow inherits Window {
     in-out property <string> status;
     in-out property <string> engine-status;
     in property <string> indexed-count;
+    in property <bool> has-usn-checkpoint;
+    in property <bool> ntfs-service-available;
     in-out property <bool> settings;
     in-out property <string> excludes;
     in-out property <[FolderChoice]> folder-choices;
@@ -251,9 +253,8 @@ export component MainWindow inherits Window {
             MenuItem { title:root.ko?"설정…":"Settings…"; activated=>{root.settings=true;} }
             MenuItem { title:"MCP…"; activated=>{root.action("mcp-config");} }
             MenuItem { title:root.ko?"인덱스 재구축":"Rebuild index"; activated=>{root.action("rebuild");} }
-            MenuItem { title:root.ko?"NTFS 서비스 설치…":"Install NTFS service…"; activated=>{root.action("install-service");} }
-            MenuItem { title:root.ko?"NTFS 서비스 제거…":"Remove NTFS service…"; activated=>{root.action("uninstall-service");} }
-            MenuItem { title:root.ko?"NTFS 고속 인덱싱 (관리자)…":"Index NTFS volumes (administrator)…"; activated=>{root.action("elevate");} }
+            MenuItem { title:root.ko?"NTFS 서비스 설치 (관리자)…":"Install NTFS service (administrator)…"; activated=>{root.action("install-service");} }
+            MenuItem { title:root.ko?"NTFS 서비스 제거 (관리자)…":"Remove NTFS service (administrator)…"; activated=>{root.action("uninstall-service");} }
         }
         Menu { title:root.ko?"정보":"About";
             MenuItem { title:root.ko?"도움말":"Help"; activated=>{root.action("help");} }
@@ -825,7 +826,8 @@ export component MainWindow inherits Window {
                     cross-axis-self-alignment: center;
                     Glyph { glyph: SearchGlyph.index; width: 15px; height: 15px; ink: SearchPalette.muted; cross-axis-self-alignment: center; }
                     Text {
-                        text: root.ko ? "인덱스 " + root.indexed-count + "개" : root.indexed-count + " indexed";
+                        text: (root.ko ? "인덱스 " + root.indexed-count + "개" : root.indexed-count + " indexed")
+                            + (root.has-usn-checkpoint && root.ntfs-service-available ? " (USN)" : "");
                         color: SearchPalette.ink; font-size: 12px; vertical-alignment: center;
                     }
                 }
