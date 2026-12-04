@@ -22,6 +22,8 @@ use windows_service::{
     service_manager::*,
 };
 use windows_sys::Win32::{Security::Authorization::*, System::Pipes::*};
+mod pipe;
+use pipe::ServerPipe;
 const NAME: &str = "RSeekLiteNTFS";
 const PIPE: &str = r"\\.\pipe\RSeekLite.NTFS.v1";
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -317,7 +319,7 @@ fn dispatch() -> Result<()> {
     handle.set_service_status(status(ServiceState::Stopped))?;
     Ok(())
 }
-fn server_pipe_at(first: bool, name: &str) -> Result<File> {
+fn server_pipe_at(first: bool, name: &str) -> Result<ServerPipe> {
     unsafe {
         let mut sd = ptr::null_mut();
         let acl = crate::tray::wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;AU)");
@@ -338,6 +340,7 @@ fn server_pipe_at(first: bool, name: &str) -> Result<File> {
         let h = CreateNamedPipeW(
             crate::tray::wide(name).as_ptr(),
             PIPE_ACCESS_DUPLEX
+                | FILE_FLAG_OVERLAPPED
                 | if first {
                     FILE_FLAG_FIRST_PIPE_INSTANCE
                 } else {
@@ -355,7 +358,7 @@ fn server_pipe_at(first: bool, name: &str) -> Result<File> {
         if h == INVALID_HANDLE_VALUE {
             return Err(err.into());
         }
-        Ok(File::from_raw_handle(h))
+        Ok(ServerPipe::new(OwnedHandle::from_raw_handle(h))?)
     }
 }
 struct RequestActivity {
@@ -389,11 +392,9 @@ fn service_waits_for_active_requests_before_exiting() {
     assert!(activity.stop_if_idle(now + IDLE_TIMEOUT * 2));
 }
 
-fn serve(mut pipe: File, activity: &Arc<Mutex<RequestActivity>>) -> Result<()> {
+fn serve(mut pipe: ServerPipe, activity: &Arc<Mutex<RequestActivity>>) -> Result<()> {
     loop {
-        if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), ptr::null_mut()) } == 0
-            && io::Error::last_os_error().raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32)
-        {
+        if pipe.connect().is_err() {
             pipe = server_pipe_at(false, PIPE)?;
             continue;
         }
@@ -412,11 +413,12 @@ fn serve(mut pipe: File, activity: &Arc<Mutex<RequestActivity>>) -> Result<()> {
         if accept {
             let activity = activity.clone();
             std::thread::spawn(move || {
-                if let Ok(req) = read_request(&mut pipe) {
-                    let _ = reply_to(&mut pipe, req, false);
-                    unsafe { FlushFileBuffers(pipe.as_raw_handle()) };
+                if let Ok(req) = pipe.read_request(REQUEST_TIMEOUT)
+                    && reply_to(&mut pipe, req, false).is_ok()
+                {
+                    pipe.finish_response();
                 }
-                unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
+                pipe.disconnect();
                 let mut requests = activity.lock().unwrap();
                 requests.running -= 1;
                 requests.idle_since = Instant::now();
@@ -664,7 +666,7 @@ fn stream_mft_entries(
     Ok(())
 }
 
-fn initial_error(pipe: &mut File, message: &str) -> Result<()> {
+fn initial_error(pipe: &mut ServerPipe, message: &str) -> Result<()> {
     let msg = message.as_bytes();
     let len = msg.len().min(4096);
     pipe.write_all(b"ERR!")?;
@@ -672,38 +674,7 @@ fn initial_error(pipe: &mut File, message: &str) -> Result<()> {
     pipe.write_all(&msg[..len])?;
     Ok(())
 }
-fn read_request(pipe: &mut File) -> io::Result<[u8; 30]> {
-    let mut req = [0; 30];
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
-    // This byte-mode pipe has one reader. Read only once the entire header
-    // is buffered, so a partial request cannot block a synchronous read.
-    loop {
-        let mut available = 0;
-        if unsafe {
-            PeekNamedPipe(
-                pipe.as_raw_handle(),
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-                &mut available,
-                ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if available as usize >= req.len() {
-            pipe.read_exact(&mut req)?;
-            return Ok(req);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(20)));
-    }
-}
-fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> {
+fn reply_to(pipe: &mut ServerPipe, req: [u8; 30], create_missing: bool) -> Result<()> {
     ensure!(
         &req[..4] == b"RSL1" && req[5].is_ascii_uppercase() && matches!(req[4], b'E' | b'J' | b'H'),
         "Invalid request"
@@ -711,10 +682,7 @@ fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> 
     let op = req[4];
     let vol = match volume(req[5]) {
         Ok(f) => f,
-        Err(e) => {
-            initial_error(pipe, &e.to_string())?;
-            return Err(e.into());
-        }
+        Err(e) => return initial_error(pipe, &e.to_string()),
     };
     let j = match journal(&vol) {
         Ok(j) => j,
@@ -731,10 +699,7 @@ fn reply_to(pipe: &mut File, req: [u8; 30], create_missing: bool) -> Result<()> 
             ioctl(&write, FSCTL_CREATE_USN_JOURNAL, &[0; 16], &mut [])?;
             journal(&vol)?
         }
-        Err(e) => {
-            initial_error(pipe, &format!("{e:#}"))?;
-            return Err(e);
-        }
+        Err(e) => return initial_error(pipe, &format!("{e:#}")),
     };
     let mut cursor = u64at(&req, 6) as i64;
     if op == b'J' {
@@ -862,6 +827,20 @@ fn connect(address: &str, pid: u32) -> Result<File> {
     Ok(pipe)
 }
 
+fn connect_temporary(address: &str, pid: u32) -> Result<File> {
+    match connect(address, pid) {
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+                == Some(ERROR_PIPE_BUSY as i32)
+                && unsafe { WaitNamedPipeW(crate::tray::wide(address).as_ptr(), 200) } != 0 =>
+        {
+            connect(address, pid)
+        }
+        result => result,
+    }
+}
+
 fn connect_service() -> Result<File> {
     let deadline = Instant::now() + Duration::from_millis(200);
     loop {
@@ -905,7 +884,7 @@ fn receive(
         connect_service()?
     } else {
         LOCAL.with(|local| match local.borrow().as_ref() {
-            Some((address, pid)) => connect(address, *pid),
+            Some((address, pid)) => connect_temporary(address, *pid),
             None => connect_service(),
         })?
     };
@@ -1407,24 +1386,23 @@ pub fn temporary_server(parent: u32) -> Result<()> {
     std::thread::spawn(move || {
         let mut pipe = first;
         loop {
-            let ok = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), ptr::null_mut()) } != 0
-                || io::Error::last_os_error().raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32);
-            if !ok {
+            if pipe.connect().is_err() {
                 break;
             }
             let mut client = 0;
             if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client) } != 0
                 && client == parent
             {
-                if let Ok(req) = read_request(&mut pipe) {
+                if let Ok(req) = pipe.read_request(REQUEST_TIMEOUT) {
                     if &req[..5] == b"RSL1Q" {
                         break;
                     }
-                    let _ = reply_to(&mut pipe, req, true);
-                    unsafe { FlushFileBuffers(pipe.as_raw_handle()) };
+                    if reply_to(&mut pipe, req, true).is_ok() {
+                        pipe.finish_response();
+                    }
                 }
             }
-            unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
+            pipe.disconnect();
         }
         unsafe {
             SetEvent(signal.as_raw_handle());

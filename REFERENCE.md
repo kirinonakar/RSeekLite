@@ -31,7 +31,7 @@ In **Behavior**, enable **Add File Explorer context menu** and click **Save sett
 | `file: report !draft` | Files containing report and excluding draft |
 | `invoice OR receipt` | Either term |
 | `path:"My Documents" drive:D` | Paths on the selected drive |
-| `initial:ㅎㄱ` | Filenames with consecutive Hangul initials, such as 한글 and 한국 |
+| `ㅎㄱ` or `initial:ㅎㄱ` | Filenames with consecutive Hangul initials, such as 한글 and 한국 |
 | `size:>100MB dm:today` | Files over 100 MiB modified today |
 | `dc:>=2026-01-01 hidden:false` | Entries created on or after the local date without the Hidden attribute |
 | `dm:>=2026-01-01 dm:<2026-02-01` | Entries last modified in January 2026 |
@@ -113,6 +113,8 @@ Service installation is optional. It copies the binary to **Program Files\RSeekL
 
 The service uses a local-only named pipe. Clients verify the server PID against the SCM. The service opens fixed-format volume device paths and impersonates the requesting client before resolving directories or listing their entries. It accepts a drive letter and journal cursor. The tray owns the on-disk index. The service never starts Slint.
 
+The service and temporary broker allow two seconds for a request header and up to 30 seconds for a pending response write or for the client to close after consuming the reply. Large replies can continue as long as each write completes within that interval.
+
 First-run indexing and **Tools → Rebuild index** use the directory scan. A plain `--reindex` queues a rebuild when the tray is running. Pass `--scan directory` to run it synchronously. `--scan mft` requests Master File Table enumeration on indexed NTFS drive roots through the installed service. The service reads accessible directory entries in batches to include hard-link names and file metadata. RSeekLite uses directory scanning for folder roots and whenever MFT enumeration is unavailable or fails. Use `--status` to see the indexing source recorded for each root. Choose **Install NTFS service (administrator)…** to update an older service binary. [Windows MFT enumeration](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_enum_usn_data) · [Microsoft change journal documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-operations)
 
 With a usable USN checkpoint, RSeekLite replays changes made during indexing and while the tray was closed. If startup replay encounters a stale journal cursor, RSeekLite rolls back the partial replay and reconciles the existing index against the directory tree. The running tray follows Windows directory notifications and applies queued live updates during longer reconciliations.
@@ -156,7 +158,7 @@ Use `index_status` to check that the index is ready and covers the intended fold
 
 Pass an absolute Windows directory in `folder` to search its descendants. The scope applies to every branch of the query. A `search_files` call with just `folder` lists indexed descendants. Use `path:` in `query` to match path text or wildcards. In raw JSON, escape each backslash in a Windows path once.
 
-MCP filename searches reuse the saved memory-mapped search cache across nearby requests and fall back to SQLite when required. The server releases its cached mapping after two seconds without a request for that mapping. Each request reads its own consistent index snapshot.
+MCP filename searches reuse the saved memory-mapped search cache across nearby requests and fall back to SQLite when required. The server releases its cached mapping after ten seconds without a request for that mapping. Each request reads its own consistent index snapshot. Closing stdin cancels active requests and gives workers up to one second to finish cleanup before the MCP process exits.
 
 Search responses include `results`, `elapsed_ms`, `skipped_files`, and `next_offset`. The default page size is 50 and the maximum is 200. If `next_offset` is a number, send it as `offset` with the same search arguments. Each page uses the current index. Connect only clients intended to access the current user's local search results. The repository includes an English [agent skill](skills/rseeklite/SKILL.md).
 

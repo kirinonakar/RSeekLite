@@ -42,7 +42,7 @@ Search syntax (--search, --content and the search field)
   *.pdf  ext:pdf             PDF files
   ext:jpg;png;webp           Any listed extension
   file:  folder:             Files only, folders only
-  initial:ㅎㄱ               Match consecutive Hangul initials, such as 한글
+  ㅎㄱ  initial:ㅎㄱ          Match consecutive Hangul initials, such as 한글
   path:\"My Documents\"        Path contains the quoted text
   drive:D                    Entries on drive D
   size:>=100MB               Size filter with >, >=, <, <= or = (KB, MB, GB, TB use 1024)

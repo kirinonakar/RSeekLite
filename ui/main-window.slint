@@ -190,6 +190,9 @@ export component MainWindow inherits Window {
     in property <string> indexed-count;
     in property <bool> has-usn-checkpoint;
     in property <bool> ntfs-service-available;
+    in property <bool> sort-by-relevance;
+    in property <image> relevance-mark-light;
+    in property <image> relevance-mark-dark;
     in-out property <bool> settings;
     in-out property <string> excludes;
     in-out property <[FolderChoice]> folder-choices;
@@ -248,7 +251,12 @@ export component MainWindow inherits Window {
         }
         Menu { title:root.ko?"검색":"Search";
             MenuItem { title:root.ko?"새로 고침":"Refresh"; activated=>{root.search();} }
-            MenuItem { title:root.ko?"파일명 관련도순":"Sort by filename relevance"; activated=>{root.action("sort-relevance");} }
+            MenuItem {
+                title: root.ko ? "파일명 관련도순" : "Sort by filename relevance";
+                icon: !root.sort-by-relevance ? @image-url("")
+                    : SearchPalette.dark ? root.relevance-mark-light : root.relevance-mark-dark;
+                activated => { root.action("sort-relevance"); }
+            }
         }
         Menu { title:root.ko?"도구":"Tools";
             MenuItem { title:root.ko?"설정…":"Settings…"; activated=>{root.settings=true;} }
@@ -991,7 +999,7 @@ export component MainWindow inherits Window {
                             spacing: 4px;
                             Text { text: root.ko ? "파일명" : "Filenames"; color: Palette.foreground; font-size: 12px; font-weight: 600; }
                             HelpRow { syntax: "report"; description: root.ko ? "이름에 report 포함" : "Name contains report"; }
-                            HelpRow { syntax: "initial:ㅎㄱ"; description: root.ko ? "연속된 한글 초성으로 검색 (예: 한글)" : "Match consecutive Hangul initials, such as 한글"; }
+                            HelpRow { syntax: "ㅎㄱ  initial:ㅎㄱ"; description: root.ko ? "연속된 한글 초성으로 검색 (예: 한글)" : "Match consecutive Hangul initials, such as 한글"; }
                             HelpRow { syntax: "*.pdf  ext:pdf"; description: root.ko ? "PDF 파일" : "PDF files"; }
                             HelpRow { syntax: "ext:jpg;png;webp"; description: root.ko ? "나열한 확장자 중 하나" : "Any listed extension"; }
                             HelpRow { syntax: "file:  folder:"; description: root.ko ? "파일만 / 폴더만" : "Files only / folders only"; }

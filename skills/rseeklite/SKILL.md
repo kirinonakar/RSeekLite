@@ -25,7 +25,7 @@ Use these options in the `query` argument of `search_files` or `search_content`.
 | `dm:>=2026-01-01 dm:<2026-02-01` | Entries last modified in January 2026 |
 | `file:` or `folder:` | Files only or folders only |
 | `ext:pdf;docx` | Files with any listed extension |
-| `initial:ㅎㄱ` | Consecutive Hangul initials in a filename, such as 한글 and 한국 |
+| `ㅎㄱ` or `initial:ㅎㄱ` | Consecutive Hangul initials in a filename, such as 한글 and 한국 |
 | `drive:D` | Entries on drive D |
 | `size:>=10MB` | Entries at least 10 MiB in size |
 | `hidden:no` or `system:yes` | Entries without the Windows Hidden attribute or with the System attribute, respectively |

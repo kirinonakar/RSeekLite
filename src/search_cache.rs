@@ -203,6 +203,7 @@ impl View {
                 Vec::new()
             };
             if query.narrow.is_none()
+                && filter.initials.is_none()
                 && options.sort == "path"
                 && let Some(order) = self.base.path_order()
             {
@@ -407,6 +408,7 @@ struct Predicate<'a> {
     types: &'a FileTypes,
     groups: Vec<Vec<CompiledTerm<'a>>>,
     narrow: Option<Finder<'a>>,
+    initials: Option<&'a search::HangulInitials>,
 }
 
 struct CompiledTerm<'a> {
@@ -421,6 +423,14 @@ enum Matcher<'a> {
 
 impl<'a> Predicate<'a> {
     fn new(query: &'a Query, options: &'a Options) -> Self {
+        let initials = if let [group] = query.groups.as_slice() {
+            group.iter().find_map(|term| match &term.test {
+                Test::Initials(initials) if !term.invert => Some(initials),
+                _ => None,
+            })
+        } else {
+            None
+        };
         let groups = query
             .groups
             .iter()
@@ -456,6 +466,7 @@ impl<'a> Predicate<'a> {
                 .narrow
                 .as_ref()
                 .map(|text| Finder::new(text.as_bytes())),
+            initials,
         }
     }
 
@@ -501,9 +512,7 @@ impl<'a> Predicate<'a> {
             (Test::Text(_), Some(matcher)) => {
                 Some(self.text(matcher, term.path, names, i, scratch))
             }
-            (Test::Initials(pattern), _) => {
-                Some(std::str::from_utf8(names.name(i)).is_ok_and(|name| pattern.is_match(name)))
-            }
+            (Test::Initials(pattern), _) => Some(pattern.matches(names.name(i))),
             (Test::Size(op, size), _) => {
                 entry.flag(HAS_SIZE).then(|| op.matches(entry.size, *size))
             }
@@ -597,9 +606,17 @@ impl<'a> Predicate<'a> {
             return Ok(found);
         }
         let mut start = 0;
-        if names.entries.len() >= 4096
-            && let Some(finder) = self.name_finder(&names.names)
-        {
+        let finder = self.name_finder(&names.names);
+        if names.entries.len() >= 4096 && (finder.is_some() || self.initials.is_some()) {
+            let find = |bytes: &[u8]| {
+                if let Some(finder) = finder {
+                    finder
+                        .find(bytes)
+                        .map(|start| start..start + finder.needle().len())
+                } else {
+                    self.initials.and_then(|pattern| pattern.find(bytes))
+                }
+            };
             // Scan contiguous name bytes for selective terms. Verify the hit fits
             // inside one filename, then skip to the next filename.
             let mut offset = 0;
@@ -616,15 +633,16 @@ impl<'a> Predicate<'a> {
                 if attempt % 64 == 0 {
                     ensure!(!cancel.load(Relaxed), "Cancelled");
                 }
-                let Some(hit) = finder.find(&names.names[offset..]) else {
+                let Some(hit) = find(&names.names[offset..]) else {
                     return Ok(found);
                 };
-                let hit = hit + offset;
+                let end = hit.end + offset;
+                let hit = hit.start + offset;
                 let i = start
                     + names.entries[start..].partition_point(|entry| (entry.end as usize) <= hit);
                 offset = names.entries[i].end as usize;
                 start = i + 1;
-                if hit + finder.needle().len() <= offset
+                if end <= offset
                     && shadowed.binary_search(&i).is_err()
                     && types.matches(&names.entries[i])
                     && self.matches(names, i, &mut path)
@@ -748,7 +766,7 @@ struct Term {
 enum Test {
     Any,
     Text(Pattern),
-    Initials(regex::Regex),
+    Initials(search::HangulInitials),
     Size(Comparison, i64),
     Date {
         created: bool,
@@ -920,7 +938,7 @@ impl Term {
                     value = argument;
                 }
                 "initial" => {
-                    term.test = Test::Initials(search::initial_pattern(argument)?);
+                    term.test = Test::Initials(search::HangulInitials::new(argument)?);
                     return Ok(term);
                 }
                 "drive" => {
@@ -2657,10 +2675,16 @@ mod tests {
         add(&tx, parent, "ab", 0);
         add(&tx, parent, "aba", 0);
         add(&tx, parent, "ababa", 0);
+        // The contiguous name buffer must never join initials from two files.
+        add(&tx, parent, "endㅎ", 0);
+        add(&tx, parent, "ㄱstart", 0);
+        add(&tx, parent, "한글.txt", 0);
+        add(&tx, parent, "한글", 0);
+        add(&tx, parent, "ᆯstart", 0);
         index::finish(&tx, false).unwrap();
         index::enable_search_changes(&tx).unwrap();
         tx.commit().unwrap();
-        let names = Names::load(&db, 20_004, &Default::default(), 32 * 1024 * 1024).unwrap();
+        let names = Names::load(&db, 20_009, &Default::default(), 32 * 1024 * 1024).unwrap();
         names.prepare_path_order(&Default::default());
         let base = Base {
             names: Arc::new(names),
@@ -2670,6 +2694,8 @@ mod tests {
         let view = View::with_changes(&base, &db, 1, None).unwrap().unwrap();
         for (term, desc, limit) in [
             ("ababa", false, None),
+            ("ㅎㄱ", false, None),
+            ("initial:ㅎㄱ", true, Some(48)),
             ("report", false, Some(48)),
             ("report", true, Some(48)),
             ("report", false, Some(0)),

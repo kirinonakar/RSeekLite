@@ -1458,6 +1458,7 @@ fn column_labels(w: &MainWindow, c: &Config) -> [SharedString; 4] {
     })
 }
 fn columns(w: &MainWindow, c: &Config) {
+    w.set_sort_by_relevance(c.sort == "relevance");
     w.set_columns(
         Rc::new(VecModel::from(
             column_labels(w, c)
@@ -2204,6 +2205,39 @@ fn filter_tooltip(items: &[&str], prefix: &str) -> StyledText {
     StyledText::from_plain_text(&text)
 }
 
+fn menu_check([r, g, b]: [u8; 3]) -> Image {
+    const CHECK: [&[u8; 16]; 16] = [
+        b"                ",
+        b"                ",
+        b"             ## ",
+        b"            ### ",
+        b"           ###  ",
+        b"          ###   ",
+        b"         ###    ",
+        b"  ##    ###     ",
+        b"  ###  ###      ",
+        b"   ######       ",
+        b"    ####        ",
+        b"     ##         ",
+        b"                ",
+        b"                ",
+        b"                ",
+        b"                ",
+    ];
+    let ink = Rgba8Pixel { r, g, b, a: 255 };
+    let mut image = SharedPixelBuffer::<Rgba8Pixel>::new(16, 16);
+    for (pixel, &mask) in image
+        .make_mut_slice()
+        .iter_mut()
+        .zip(CHECK.into_iter().flatten())
+    {
+        if mask == b'#' {
+            *pixel = ink;
+        }
+    }
+    Image::from_rgba8(image)
+}
+
 fn window(
     c: &Config,
     bench: Option<&str>,
@@ -2212,6 +2246,8 @@ fn window(
     cache: Option<Arc<Cache>>,
 ) -> Result<()> {
     let w = MainWindow::new()?;
+    w.set_relevance_mark_light(menu_check([237, 243, 255]));
+    w.set_relevance_mark_dark(menu_check([23, 35, 58]));
     w.set_ntfs_service_available(ntfs::service::available());
     w.set_app_version(env!("CARGO_PKG_VERSION").into());
     w.set_repository_url(env!("CARGO_PKG_REPOSITORY").into());
@@ -2324,6 +2360,7 @@ fn window(
                 let mut c = s.config.borrow_mut();
                 c.descending = c.sort == col && !c.descending;
                 c.sort = col.into();
+                w.set_sort_by_relevance(false);
                 let model = w.get_columns();
                 for (i, label) in column_labels(w, &c).into_iter().enumerate() {
                     if let Some(mut column) = model.row_data(i)

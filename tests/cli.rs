@@ -48,20 +48,24 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
     )
     .unwrap();
     ok(&home, &["--reindex"]);
-    let compact = ok(&home, &["--compact-index"]);
-    let db = Path::new(compact["database"].as_str().unwrap());
-    let prefix = format!("{}.search-v5-", db.file_name().unwrap().to_str().unwrap());
-    let caches = fs::read_dir(db.parent().unwrap())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(&prefix)
-        })
-        .collect::<Vec<_>>();
-    assert!(!caches.is_empty());
+    let compact_with_cache = || {
+        let compact = ok(&home, &["--compact-index"]);
+        let db = Path::new(compact["database"].as_str().unwrap());
+        let prefix = format!("{}.search-v5-", db.file_name().unwrap().to_str().unwrap());
+        let caches = fs::read_dir(db.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            })
+            .collect::<Vec<_>>();
+        assert!(!caches.is_empty());
+        caches
+    };
+    compact_with_cache();
 
     let query = "ext:txt OR ext:pdf";
     let expected = ok(
@@ -138,8 +142,9 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
     );
     assert_eq!(content["structuredContent"]["results"], body);
 
-    thread::sleep(Duration::from_millis(2200));
-    for cache in caches {
+    // Publish a fresh generation with no saved mapping while the previous
+    // generation is still cached by MCP.
+    for cache in compact_with_cache() {
         fs::remove_file(cache).unwrap();
     }
     let fallback = request(
@@ -437,9 +442,16 @@ fn hangul_initials_and_relevance_match_with_or_without_the_saved_cache() {
     };
     for action in ["--reindex", "--compact-index"] {
         ok(&home, &[action]);
+        for query in ["initial:ㅎㄱ ext:txt", "ㅎㄱ ext:txt", "ᄒᄀ ext:txt"] {
+            assert_eq!(
+                names(ok(&home, &["--search", query, "--json"])),
+                ["한글.txt", "한글.txt"],
+                "{query}",
+            );
+        }
         assert_eq!(
-            names(ok(&home, &["--search", "initial:ㅎㄱ ext:txt", "--json"])),
-            ["한글.txt", "한글.txt"],
+            names(ok(&home, &["--search", "ㅎㄱ", "--regex", "--json"])),
+            Vec::<String>::new(),
         );
         assert_eq!(
             names(ok(

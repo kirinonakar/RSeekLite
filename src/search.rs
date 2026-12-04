@@ -2,11 +2,17 @@ use crate::{config::DEVELOPMENT_FOLDERS, content, index};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Duration, Local, NaiveDate, TimeZone};
 use regex::RegexBuilder;
-use rusqlite::{Connection, functions::FunctionFlags, params_from_iter, types::Value};
+use rusqlite::{
+    Connection,
+    functions::FunctionFlags,
+    params_from_iter,
+    types::{Value, ValueRef},
+};
 use serde::Serialize;
 use std::{
     collections::{HashMap, hash_map::Entry},
     ffi::{OsStr, OsString},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -157,11 +163,15 @@ pub(crate) fn clauses(query: &str, options: &Options) -> Result<Vec<Vec<(String,
         } else if token.eq_ignore_ascii_case("not") {
             negated = !negated;
         } else if !token.eq_ignore_ascii_case("and") {
-            if let Some(value) = token.strip_prefix('!') {
-                group.push((value.to_owned(), !negated));
+            let (mut term, invert) = if let Some(value) = token.strip_prefix('!') {
+                (value.to_owned(), !negated)
             } else {
-                group.push((token, negated));
+                (token, negated)
+            };
+            if !term.is_empty() && term.chars().all(|c| initial_index(c).is_some()) {
+                term.insert_str(0, "initial:");
             }
+            group.push((term, invert));
             negated = false;
         }
     }
@@ -300,35 +310,70 @@ pub(crate) fn drive_prefix(value: &str) -> String {
     format!("{}:", value.trim_end_matches(['\\', ':']).to_lowercase())
 }
 
-pub(crate) fn initial_pattern(query: &str) -> Result<regex::Regex> {
-    const INITIALS: [char; 19] = [
-        'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ',
-        'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ',
-    ];
-    ensure!(
-        !query.is_empty(),
-        "Enter one or more Hangul initials after initial:"
-    );
-    let mut pattern = String::new();
-    for initial in query.chars() {
-        let index = INITIALS
-            .iter()
-            .position(|&consonant| consonant == initial)
-            .or_else(|| {
-                ('ᄀ'..='ᄒ')
-                    .contains(&initial)
-                    .then(|| (initial as u32 - 'ᄀ' as u32) as usize)
-            })
-            .context("initial: accepts only Hangul initial consonants")?;
-        let offset = index as u32;
-        let first = char::from_u32(0xac00 + offset * 588).unwrap();
-        let last = char::from_u32(first as u32 + 587).unwrap();
-        let leading = char::from_u32(0x1100 + offset).unwrap();
-        let compatibility = INITIALS[index];
-        // Match composed syllables and decomposed UTF-16 names.
-        pattern.push_str(&format!("[{first}-{last}{compatibility}{leading}][ᅡ-ᅵᆨ-ᇂ]*"));
+const INITIALS: [char; 19] = [
+    'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ',
+    'ㅌ', 'ㅍ', 'ㅎ',
+];
+
+fn initial_index(c: char) -> Option<usize> {
+    match c {
+        'ᄀ'..='ᄒ' => Some((c as u32 - 0x1100) as usize),
+        'ㄱ'..='ㅎ' => INITIALS.iter().position(|&initial| initial == c),
+        _ => None,
     }
-    Ok(regex::Regex::new(&pattern)?)
+}
+
+pub(crate) struct HangulInitials {
+    pattern: regex::bytes::Regex,
+    syllable_lead: Option<u8>,
+}
+
+impl HangulInitials {
+    pub(crate) fn new(query: &str) -> Result<Self> {
+        ensure!(
+            !query.is_empty(),
+            "Enter one or more Hangul initials after initial:"
+        );
+        let mut pattern = String::new();
+        let mut syllable_lead = None;
+        for (i, initial) in query.chars().enumerate() {
+            let index = initial_index(initial)
+                .context("initial: accepts only Hangul initial consonants")?;
+            let offset = index as u32;
+            let first = char::from_u32(0xac00 + offset * 588).unwrap();
+            let last = char::from_u32(first as u32 + 587).unwrap();
+            let leading = char::from_u32(0x1100 + offset).unwrap();
+            let compatibility = INITIALS[index];
+            if i == 0 {
+                let first = first.encode_utf8(&mut [0; 4]).as_bytes()[0];
+                let last = last.encode_utf8(&mut [0; 4]).as_bytes()[0];
+                syllable_lead = (first == last).then_some(first);
+            } else {
+                // Decomposed syllables contain medial and trailing jamo.
+                pattern.push_str("[ᅡ-ᅵᆨ-ᇂ]*");
+            }
+            pattern.push_str(&format!("[{first}-{last}{compatibility}{leading}]"));
+        }
+        Ok(Self {
+            pattern: regex::bytes::Regex::new(&pattern)?,
+            syllable_lead,
+        })
+    }
+
+    pub(crate) fn find(&self, text: &[u8]) -> Option<Range<usize>> {
+        let start = match self.syllable_lead {
+            // U+1100 (leading jamo) and U+3131 (compatibility jamo).
+            Some(lead) => memchr::memchr3(0xe1, 0xe3, lead, text)?,
+            None => 0,
+        };
+        self.pattern
+            .find(&text[start..])
+            .map(|m| start + m.start()..start + m.end())
+    }
+
+    pub(crate) fn matches(&self, name: &[u8]) -> bool {
+        self.find(name).is_some() && std::str::from_utf8(name).is_ok()
+    }
 }
 
 pub(crate) struct NameRelevance(Vec<String>);
@@ -450,7 +495,9 @@ impl Compiler<'_> {
             }
             "path" => return self.text(v, true),
             "initial" => {
-                let function = self.regex_function(initial_pattern(v)?)?;
+                let initials = HangulInitials::new(v)?;
+                let function =
+                    self.text_function(move |name| Ok(initials.matches(name.as_bytes()?)))?;
                 return Ok(format!("{function}(f.name)"));
             }
             "drive" => {
@@ -491,7 +538,7 @@ impl Compiler<'_> {
             "f.name"
         };
         if let Some(re) = text_pattern(v, self.opt)? {
-            let fun = self.regex_function(re)?;
+            let fun = self.text_function(move |name| Ok(re.is_match(name.as_str()?)))?;
             // A plain extension wildcard can use the extension B-tree before regex verification.
             if !path
                 && !self.opt.regex
@@ -543,14 +590,17 @@ impl Compiler<'_> {
         Ok(format!("({})", terms.join(" AND ")))
     }
 
-    fn regex_function(&mut self, regex: regex::Regex) -> Result<String> {
+    fn text_function(
+        &mut self,
+        test: impl Fn(ValueRef<'_>) -> rusqlite::Result<bool> + Send + std::panic::UnwindSafe + 'static,
+    ) -> Result<String> {
         self.functions += 1;
         let name = format!("test_{}", self.functions);
         self.db.create_scalar_function(
             name.as_str(),
             1,
             FunctionFlags::SQLITE_DETERMINISTIC,
-            move |ctx| Ok(regex.is_match(ctx.get_raw(0).as_str()?)),
+            move |ctx| test(ctx.get_raw(0)),
         )?;
         Ok(name)
     }

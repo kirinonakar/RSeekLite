@@ -1,4 +1,8 @@
-use crate::{config::Config, content::Request, index, search, search_cache};
+use crate::{
+    config::{Config, TRAY_RELEASE_SECONDS},
+    content::Request,
+    index, search, search_cache,
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -12,6 +16,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -32,7 +37,7 @@ const SEARCH_INSTRUCTIONS: &str = concat!(
     "Plain terms match filenames. Double quotes keep spaces together, and * and ? are wildcards. ",
     "Spaces or AND require all terms, OR or | matches either group, and ! or NOT excludes a term. ",
     "Use path: in query to match path text or a wildcard pattern. ",
-    "Use initial:ㅎㄱ to match consecutive Hangul initials, such as 한글."
+    "Use ㅎㄱ or initial:ㅎㄱ to match consecutive Hangul initials, such as 한글."
 );
 
 pub fn client_config(executable: &Path, data_dir: Option<&Path>) -> Result<String> {
@@ -122,7 +127,8 @@ struct Args {
     whole_word: bool,
 }
 
-const CACHE_IDLE: Duration = Duration::from_secs(2);
+const CACHE_IDLE: Duration = Duration::from_secs(TRAY_RELEASE_SECONDS as u64);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 struct CachedIndex {
     cache: Arc<search_cache::Cache>,
@@ -189,6 +195,7 @@ impl SearchCache {
 }
 
 fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &SearchCache) -> Result<Value> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
     let name = params["name"].as_str().context("Expected tool name")?;
     let value = params.get("arguments").cloned().unwrap_or(json!({}));
     let c = Config::load()?;
@@ -313,12 +320,67 @@ impl Drop for ActiveRequest {
 }
 
 pub fn run() -> Result<()> {
+    let active = Arc::new(Mutex::new(HashMap::new()));
+    let cache = Arc::new(SearchCache::new()?);
+    let closing = Arc::new(AtomicBool::new(false));
+    let mut jobs = Vec::new();
+    let result = run_session(&active, &cache, &closing, &mut jobs);
+    closing.store(true, Ordering::Relaxed);
+    finish_requests(&active, jobs);
+    result
+}
+
+fn finish_requests(active: &ActiveRequests, jobs: Vec<JoinHandle<()>>) {
+    {
+        let requests = active.lock().unwrap_or_else(|err| err.into_inner());
+        for flag in requests.values() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    for job in jobs {
+        while !job.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if job.is_finished() {
+            let _ = job.join();
+        }
+    }
+    // A parser or a pending stdout write can outlast cooperative cancellation.
+    // The stdio process exits after this grace period.
+}
+
+#[cfg(test)]
+#[test]
+fn shutdown_cancels_all_registered_requests_before_waiting() {
+    let worker = Arc::new(AtomicBool::new(false));
+    let queued = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(Mutex::new(HashMap::from([
+        ("1".into(), worker.clone()),
+        ("2".into(), queued.clone()),
+    ])));
+    let (done, finished) = mpsc::channel();
+    let job = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !worker.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = done.send(worker.load(Ordering::Relaxed));
+    });
+    finish_requests(&active, vec![job]);
+    assert!(queued.load(Ordering::Relaxed));
+    assert_eq!(finished.try_recv(), Ok(true));
+}
+
+fn run_session(
+    active: &ActiveRequests,
+    cache: &Arc<SearchCache>,
+    closing: &Arc<AtomicBool>,
+    jobs: &mut Vec<JoinHandle<()>>,
+) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut frame = Vec::new();
     let mut initialized = false;
-    let active = Arc::new(Mutex::new(HashMap::<String, Arc<AtomicBool>>::new()));
-    let cache = Arc::new(SearchCache::new()?);
-    let mut jobs = Vec::<std::thread::JoinHandle<()>>::new();
     loop {
         frame.clear();
         if (&mut input).take(1_048_577).read_until(b'\n', &mut frame)? == 0 {
@@ -406,8 +468,12 @@ pub fn run() -> Result<()> {
                 let response_id = id.clone();
                 let p = p.clone();
                 let cache = cache.clone();
+                let closing = closing.clone();
                 match std::thread::Builder::new().spawn(move || {
                     let outcome = catch_unwind(AssertUnwindSafe(|| call(&p, flag, &cache)));
+                    if closing.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let result = match outcome {
                         Ok(Ok(v)) => json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false}),
                         Ok(Err(e)) => json!({"content":[{"type":"text","text":format!("{e:#}")}],"isError":true}),
@@ -426,9 +492,6 @@ pub fn run() -> Result<()> {
             }
         };
         send(json!({"jsonrpc":"2.0","id":id,"result":result}))?;
-    }
-    for h in jobs {
-        let _ = h.join();
     }
     Ok(())
 }
