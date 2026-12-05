@@ -10,7 +10,8 @@ Use the connected RSeekLite MCP tools when available. Call `index_status` to che
 - For a workspace or folder search, pass its absolute Windows directory in `folder` when starting `search_files` or `search_content`. The folder scopes every branch of the query. Escape each backslash once when writing raw JSON.
 - Call `search_files` with `{"folder":"D:\\Projects","query":"file: ext:pdf dm:today","limit":25}` to locate PDFs modified today.
 - Call `search_files` with `{"folder":"D:\\Projects","query":"tip.txt dm:2026-01-01..2026-10-12"}` to include both local dates in the modification range.
-- Call `search_content` with `{"folder":"D:\\Projects","text":"quarterly revenue","types":"office","query":"ext:xlsx;docx dc:>=yesterday","limit":25}` to search the contents of Office files created yesterday or later.
+- Omit `types` in `search_content` to search all supported formats, including plain text, Office documents, and PDF text layers.
+- Call `search_content` with `{"folder":"D:\\Projects","text":"quarterly revenue","query":"ext:xlsx;docx dc:>=yesterday","limit":25}` to search the contents of XLSX and DOCX files created yesterday or later.
 - Pass `"rg":true` to `search_content` to treat `text` as a line-by-line regular expression and return 1-based `line_number` and `text` in each file's `matches`. Use `"case_sensitive":false` to ignore case. `matches_truncated` marks omitted lines and a line's `truncated` field marks shortened text.
 - Use `"types":"pdf"` to search the text layer of PDFs.
 - Choose `types: "custom"` and `extensions: "toml;json"` for a custom extension list.

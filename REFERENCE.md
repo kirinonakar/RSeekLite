@@ -165,10 +165,10 @@ Open **Tools → MCP…** to view and copy the JSON configuration with the runni
 | Tool | Example arguments |
 |---|---|
 | `search_files` | `{"folder":"D:\\Projects","query":"file: ext:pdf dm:today","limit":25}` |
-| `search_content` | `{"folder":"D:\\Projects","text":"quarterly revenue","types":"office","query":"ext:xlsx;docx dc:>=yesterday","limit":25}` |
+| `search_content` | `{"folder":"D:\\Projects","text":"quarterly revenue","query":"ext:xlsx;docx dc:>=yesterday","limit":25}` |
 | `index_status` | `{}` |
 
-Use `index_status` to check that the index is ready and covers the intended folder. Both search tools accept filename, path, extension, date, size, and attribute filters in `query`. The server includes query syntax and escaping examples in its initialization instructions and tool schemas. For `search_content`, put the literal phrase in `text` and use `types` to choose `text` (the default), `office`, `pdf`, `all`, or `custom`. With `custom`, pass a semicolon-separated list in `extensions`. See [Searching](#searching) for more query examples.
+Use `index_status` to check that the index is ready and covers the intended folder. Both search tools accept filename, path, extension, date, size, and attribute filters in `query`. The server includes query syntax and escaping examples in its initialization instructions and tool schemas. For `search_content`, put the literal phrase in `text`. The `types` argument defaults to `all`, which covers all supported formats, including plain text, Office documents, and PDF text layers. Set `types` to `text`, `office`, `pdf`, or `custom` to restrict the search. With `custom`, pass a semicolon-separated list in `extensions`. See [Searching](#searching) for more query examples.
 
 Set `"rg":true` on `search_content` to match `text` as a regular expression one line at a time. Use `"case_sensitive":false` for case-insensitive matching. Results include up to 100 matches per file, numbered from one, with at most 4 KiB of text per line and 48 KiB per file. A `matches_truncated` flag marks omitted lines, and a line's `truncated` flag marks shortened text. Both offset and cursor pagination count files.
 

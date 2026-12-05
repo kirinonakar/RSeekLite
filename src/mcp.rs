@@ -29,6 +29,7 @@ const SEARCH_INSTRUCTIONS: &str = concat!(
     r#"For example, pass {"folder":"D:\\Projects\\My Workspace","query":"ext:pdf"} in raw JSON."#,
     "\nBoth search tools accept the same filters in query. ",
     "For search_content, use text for a literal search, or set rg to true to search each line with a regular expression and include matching lines.\n",
+    "Omit types to search all supported file formats, including plain text, Office documents, and PDF text layers.\n",
     "Use dm: or date-modified: for modification dates, dc: or date-created: for creation dates, and da: for access dates. ",
     "For example, tip.txt dm:2026-01-01..2026-10-12 includes both local calendar dates. ",
     "Use YYYY-MM-DD, YYYY-MM, YYYY, today, yesterday, thismonth, thisyear, or a rolling interval like 7days. ",
@@ -112,7 +113,11 @@ fn definitions() -> Value {
     );
     props["text"] = json!({"type":"string","description":"Literal text to find, or a regular expression with rg enabled"});
     props["rg"] = json!({"type":"boolean","description":"Return matching lines with 1-based line numbers. Treat text as a case-sensitive regular expression unless case_sensitive is false."});
-    props["types"] = json!({"enum":["text","office","pdf","all","custom"]});
+    props["types"] = json!({
+        "enum": ["text", "office", "pdf", "all", "custom"],
+        "default": default_content_types(),
+        "description": "File type preset. Defaults to all supported file formats."
+    });
     props["extensions"] =
         json!({"type":"string","description":"Semicolon-separated list for the custom preset"});
     let mut content = tool(
@@ -131,6 +136,7 @@ struct Args {
     folder: Option<PathBuf>,
     text: Option<String>,
     rg: bool,
+    #[serde(default = "default_content_types")]
     types: String,
     extensions: String,
     limit: Option<u64>,
@@ -141,6 +147,10 @@ struct Args {
     descending: bool,
     case_sensitive: Option<bool>,
     whole_word: bool,
+}
+
+fn default_content_types() -> String {
+    "all".into()
 }
 
 const CACHE_IDLE: Duration = Duration::from_secs(TRAY_RELEASE_SECONDS as u64);

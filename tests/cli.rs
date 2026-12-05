@@ -52,6 +52,11 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         b"unique body",
     )
     .unwrap();
+    let documents = root.join("Documents");
+    fs::create_dir(&documents).unwrap();
+    fs::write(documents.join("notes.txt"), "Quarterly revenue").unwrap();
+    write_docx(&documents.join("report.docx"), "Quarterly revenue");
+    text_pdf().save(documents.join("summary.pdf")).unwrap();
     ok(&home, &["--reindex"]);
     let compact_with_cache = || {
         let compact = ok(&home, &["--compact-index"]);
@@ -123,6 +128,48 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         response["result"].clone()
     };
     request("initialize", json!({"protocolVersion":"2025-11-25"}));
+    let tool_list = request("tools/list", json!({}));
+    let content_tool = tool_list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "search_content")
+        .unwrap();
+    assert_eq!(
+        content_tool["inputSchema"]["properties"]["types"]["default"],
+        "all"
+    );
+    let all_names = ["notes.txt", "report.docx", "summary.pdf"];
+    for (preset, rg, expected) in [
+        (None, false, all_names.as_slice()),
+        (None, true, all_names.as_slice()),
+        (Some("all"), false, all_names.as_slice()),
+        (Some("text"), false, &["notes.txt"]),
+        (Some("office"), false, &["report.docx"]),
+        (Some("pdf"), false, &["summary.pdf"]),
+    ] {
+        let mut arguments = json!({
+            "folder": documents,
+            "text": if rg { "^Quarterly revenue$" } else { "Quarterly revenue" },
+            "rg": rg,
+            "sort": "name"
+        });
+        if let Some(preset) = preset {
+            arguments["types"] = json!(preset);
+        }
+        let response = request(
+            "tools/call",
+            json!({"name":"search_content","arguments":arguments}),
+        );
+        assert_eq!(response["isError"], false, "{response}");
+        let names = response["structuredContent"]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, expected, "types={preset:?}, rg={rg}");
+    }
     for offset in 0..3 {
         let page = request(
             "tools/call",
@@ -753,11 +800,9 @@ fn hangul_initials_and_relevance_match_with_or_without_the_saved_cache() {
     }
 }
 
-#[test]
-fn searches_pdf_text_by_type_and_custom_extension() {
+fn text_pdf() -> lopdf::Document {
     use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 
-    let (_temp, root, home) = fixture();
     let mut pdf = Document::with_version("1.5");
     let pages = pdf.new_object_id();
     let latin = pdf.add_object(dictionary! {
@@ -796,6 +841,15 @@ endcmap CMapName currentdict /CMap defineresource pop end end
     let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
     pdf.trailer.set("Root", catalog);
     pdf.compress();
+    pdf
+}
+
+#[test]
+fn searches_pdf_text_by_type_and_custom_extension() {
+    use lopdf::{Stream, dictionary};
+
+    let (_temp, root, home) = fixture();
+    let mut pdf = text_pdf();
     pdf.save(root.join("document.PDF")).unwrap();
     ok(&home, &["--reindex"]);
 
@@ -850,26 +904,25 @@ endcmap CMapName currentdict /CMap defineresource pop end end
     );
 }
 
+fn write_docx(path: &Path, term: &str) {
+    use std::io::Write;
+
+    let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    zip.start_file(
+        "word/document.xml",
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+    )
+    .unwrap();
+    write!(
+        zip,
+        "<document><p><t>{term}</t></p><p><t>Later paragraph</t></p></document>"
+    )
+    .unwrap();
+    zip.finish().unwrap();
+}
+
 #[test]
 fn content_search_reuses_document_cache_and_preserves_order() {
-    use std::{fs::File, io::Write};
-
-    fn write_docx(path: &Path, term: &str) {
-        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
-        zip.start_file(
-            "word/document.xml",
-            zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored),
-        )
-        .unwrap();
-        write!(
-            zip,
-            "<document><p><t>{term}</t></p><p><t>Later paragraph</t></p></document>"
-        )
-        .unwrap();
-        zip.finish().unwrap();
-    }
-
     let (_temp, root, home) = fixture();
     let doc = root.join("000.docx");
     write_docx(&doc, "Shared term");
@@ -912,7 +965,7 @@ fn content_search_reuses_document_cache_and_preserves_order() {
 
     let before = fs::metadata(&doc).unwrap();
     write_docx(&doc, "Edited term");
-    let file = File::options().write(true).open(&doc).unwrap();
+    let file = fs::File::options().write(true).open(&doc).unwrap();
     assert_eq!(file.metadata().unwrap().len(), before.len());
     file.set_modified(before.modified().unwrap()).unwrap();
     drop(file);

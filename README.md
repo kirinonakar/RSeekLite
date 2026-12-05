@@ -55,6 +55,8 @@ Start the local stdio server with `RSeekLite.exe --mcp` or copy the client confi
 
 Use `search_files` for names and metadata, `search_content` for text inside files, and `index_status` to check indexed roots. Both search tools accept an absolute Windows directory in `folder` to search its descendants and filename or metadata filters in `query`. Use `dc:` for creation dates and `dm:` for modification dates.
 
+Omit `types` in `search_content` to search all supported formats, including plain text, Office documents, and PDF text layers.
+
 Pass `{"text":"^(ERROR|WARN)\\b","rg":true,"types":"custom","extensions":"log"}` to `search_content` for case-sensitive regex matching by line. Use `"case_sensitive":false` to ignore case. Each file includes `matches` with 1-based `line_number` and `text`. MCP returns up to 100 matches per file, with at most 4 KiB per line and 48 KiB of line text per file. `matches_truncated` marks omitted lines, and a line's `truncated` field marks shortened text. Cursor pagination counts files.
 
 [MCP configuration](REFERENCE.md#mcp-and-agent-skill) · [Agent skill](skills/rseeklite/SKILL.md)
