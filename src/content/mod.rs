@@ -14,6 +14,7 @@ use std::{
 };
 pub const TEXT: &str = "txt md markdown log json jsonl toml yaml yml csv tsv xml html htm css ini cfg conf env rs py js jsx ts tsx c cpp h hpp cs java kt kts go rb php sh bat ps1 sql tex srt";
 pub const OFFICE: &str = "doc docx docm ppt pptx pptm xls xlsx xlsm hwp hwpx odt ods odp rtf";
+pub const DEFAULT_PRESET: &str = "all";
 pub const BINARY: &str = concat!(
     "exe dll com sys ocx cpl scr msi msp bin obj lib pdb a o so dylib class pyc wasm dmp lnk ",
     "zip zipx 7z rar gz tgz bz2 tbz2 xz txz zst tzst lz4 lzma cab arj apk aab jar war deb rpm ",

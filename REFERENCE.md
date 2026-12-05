@@ -97,7 +97,7 @@ Matching files start collapsed. Select the arrow next to a filename to load and 
 .\RSeekLite-cli.exe --quit
 ```
 
-CLI search reads a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types text`. Use `--types all` to include supported documents or `--ext 'toml;json'` to choose extensions. See [CMD and PowerShell pipeline examples](README.md#cli) for filtering or saving CLI output.
+CLI search reads a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types all`. Use `--types text`, `office`, or `pdf` to select a preset, or `--ext 'toml;json'` to choose extensions. See [CMD and PowerShell pipeline examples](README.md#cli) for filtering or saving CLI output.
 
 Pass `--folder DIRECTORY` with `--search` or `--content` to search only the directory's indexed descendants. The scope applies to every branch of an `OR` expression.
 

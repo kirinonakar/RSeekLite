@@ -15,7 +15,7 @@ const MCP_INITIALIZE: &str = concat!(
 );
 
 fn cli(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_RSeekLite"))
+    Command::new(CLI_EXE)
         .args(args)
         .arg("--data-dir")
         .arg(home)
@@ -36,6 +36,24 @@ fn fixture() -> (TempDir, PathBuf, PathBuf) {
     fs::write(root.join("notes.txt"), b"abc").unwrap();
     ok(&home, &["--reindex", "--root", root.to_str().unwrap()]);
     (t, root, home)
+}
+
+#[test]
+fn cli_displays_help_without_arguments() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(CLI_EXE)
+            .env("RSEEKLITE_HOME", home.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let default = run(&[]);
+    let help = run(&["--help"]);
+    assert!(default.status.success() && help.status.success());
+    assert!(String::from_utf8_lossy(&default.stdout).contains("Search syntax"));
+    assert_eq!(default.stdout, help.stdout);
+    assert!(default.stderr.is_empty());
 }
 
 #[test]
@@ -187,6 +205,46 @@ fn powershell_redirects_standard_output_and_errors() {
             .collect();
         assert_eq!(names, ["보고서 Report.PDF", "보고서 Report.PDF"], "{shell}");
     }
+}
+
+#[test]
+fn stopping_cli_terminates_its_stdio_worker() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        process::Stdio,
+        sync::mpsc,
+    };
+
+    let (_temp, _root, home) = fixture();
+    let mut child = Command::new(CLI_EXE)
+        .args(["--mcp", "--data-dir"])
+        .arg(&home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(MCP_INITIALIZE.as_bytes()).unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let (send, receive) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        send.send(line).unwrap();
+        let mut remaining = String::new();
+        output.read_to_string(&mut remaining).unwrap();
+        send.send(remaining).unwrap();
+    });
+    let initialized = receive.recv_timeout(Duration::from_secs(5));
+    let _ = child.kill();
+    child.wait().unwrap();
+    // Keep stdin open until the read completes so EOF requires the worker to exit.
+    let remaining = receive.recv_timeout(Duration::from_secs(5));
+    drop(input);
+    reader.join().unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&initialized.unwrap()).unwrap();
+    assert_eq!(reply["id"], 1);
+    assert_eq!(remaining.unwrap(), "");
 }
 
 #[test]
@@ -1014,13 +1072,26 @@ fn searches_pdf_text_by_type_and_custom_extension() {
 
     for (term, filter, value) in [
         ("quarterly revenue", "--types", "pdf"),
-        ("한글", "--types", "all"),
         ("한글", "--ext", "PDF;txt"),
     ] {
         let hits = ok(&home, &["--content", term, filter, value, "--json"]);
         assert_eq!(hits.as_array().unwrap().len(), 1, "{term}");
         assert_eq!(hits[0]["name"], "document.PDF");
     }
+    let all = ok(&home, &["--content", "한글", "--types", "all", "--json"]);
+    assert_eq!(all[0]["name"], "document.PDF");
+    assert_eq!(ok(&home, &["--content", "한글", "--json"]), all);
+    assert_eq!(
+        ok(
+            &home,
+            &["--search", "ext:pdf", "--content", "한글", "--json"],
+        ),
+        all,
+    );
+    assert_eq!(
+        ok(&home, &["--content", "한글", "--ext", "txt", "--json"]),
+        serde_json::json!([]),
+    );
     let cache = rusqlite::Connection::open(home.join("document-text-v1.db")).unwrap();
     assert_eq!(
         cache
@@ -1089,7 +1160,7 @@ fn content_search_reuses_document_cache_and_preserves_order() {
         fs::write(root.join(format!("{i:03}.txt")), "Shared term").unwrap();
     }
     ok(&home, &["--reindex"]);
-    let search = |term| ok(&home, &["--content", term, "--types", "all", "--json"]);
+    let search = |term| ok(&home, &["--content", term, "--json"]);
     let hits = search("Shared term");
     assert_eq!(hits.as_array().unwrap().len(), 21);
     assert_eq!(hits[0]["name"], "000.docx");

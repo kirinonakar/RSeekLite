@@ -50,7 +50,14 @@ For filename relevance, pass `"sort":"relevance"` in MCP or `--sort relevance` o
 
 ## CLI
 
-For CLI use, locate `RSeekLite-cli.exe` in the installation, portable directory, or repository’s `dist` directory. Pass arguments individually and read UTF-8 JSON from stdout. This executable supports CMD and PowerShell pipes and redirection.
+Use the first `RSeekLite-cli.exe` found on `PATH`. If it is absent from `PATH`, look for it alongside `RSeekLite.exe` in the installation, portable directory, or repository’s `dist` directory. Pass arguments individually and read UTF-8 JSON from stdout.
+
+```powershell
+$exe = Get-Command RSeekLite-cli.exe -CommandType Application -ErrorAction SilentlyContinue |
+    Select-Object -First 1 -ExpandProperty Source
+```
+
+After resolving `$exe`, run the needed command.
 
 ```powershell
 & $exe --search 'file: ext:pdf size:>1MB' --json --limit 25
@@ -63,7 +70,7 @@ For CLI use, locate `RSeekLite-cli.exe` in the installation, portable directory,
 
 Use `--data-dir` with the same absolute profile directory as the tray host when searching a portable profile. Connect a stdio MCP client by setting its command to the absolute executable path and its argument list to `["--mcp"]`. Opening the GUI is unnecessary.
 
-With `--rg`, plain output is `path:line:text`. Add `--json` for one record per file with `matches`, or `--ignore-case` to ignore case. In Office and PDF files, line numbers refer to extracted text.
+Omit `--types` to search all supported file formats. With `--rg`, plain output is `path:line:text`. Add `--json` for one record per file with `matches`, or `--ignore-case` to ignore case. In Office and PDF files, line numbers refer to extracted text.
 
 File sizes are bytes. Modification times are Unix seconds. For a path containing an unpaired UTF-16 surrogate, use the returned `path_utf16` array for lossless reconstruction.
 

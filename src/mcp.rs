@@ -2,7 +2,7 @@ mod pages;
 
 use crate::{
     config::{Config, TRAY_RELEASE_SECONDS},
-    content::{LineLimits, LineMatches, Request},
+    content::{DEFAULT_PRESET, LineLimits, LineMatches, Request},
     index, search, search_cache,
 };
 use anyhow::{Context, Result, ensure};
@@ -150,7 +150,7 @@ struct Args {
 }
 
 fn default_content_types() -> String {
-    "all".into()
+    DEFAULT_PRESET.into()
 }
 
 const CACHE_IDLE: Duration = Duration::from_secs(TRAY_RELEASE_SECONDS as u64);

@@ -41,7 +41,9 @@ Enable **File contents** to search document text. Matching files start collapsed
 
 ## CLI
 
-Use `RSeekLite-cli.exe` in CMD and PowerShell. It is included in the portable distribution and installer, and uses the same index and settings as the desktop app.
+Use `RSeekLite-cli.exe` in CMD and PowerShell. It runs the copy of `RSeekLite.exe` in the same directory and uses the same index and settings as the desktop app. Keep both executables together when using the portable distribution.
+
+Run `RSeekLite-cli.exe` without arguments to display help.
 
 ```powershell
 .\RSeekLite-cli.exe --search 'ext:pdf' --json | ConvertFrom-Json | Select-Object -ExpandProperty path
@@ -62,6 +64,8 @@ chcp 65001 >nul
 RSeekLite writes UTF-8 to a pipe. In PowerShell sessions that use another console encoding, run `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` before piping filenames or JSON with non-ASCII text.
 
 `--rg` searches each line with a regular expression and prints `path:line:text`. Add `--ignore-case` (`-i`) to ignore case, or `--json` to include `matches` with `line_number` and `text` on each matching file. `--limit` counts files. For Office and PDF, line numbers refer to the extracted text.
+
+Content searches default to `--types all`, including plain text, Office documents, and PDFs with a text layer. Use `--types text`, `office`, or `pdf`, or pass an extension list with `--ext` to narrow the search.
 
 ## MCP
 

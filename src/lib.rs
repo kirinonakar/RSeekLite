@@ -64,6 +64,7 @@ Search syntax (--search and the GUI search field)
   \"exact phrase\"             Double quotes keep words with spaces together
 Regex mode (--regex) treats the whole query as one regular expression.
 Use --content TEXT for a literal search inside files.
+Content searches use --types all by default.
 Add --rg to search each line with a regular expression and print path:line:text.
 rg mode is case-sensitive by default. Use -i or --ignore-case to ignore case.";
 fn run(mut args: Vec<OsString>) -> Result<()> {
@@ -253,7 +254,10 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 .context("Expected a search expression")?
                 .to_string_lossy();
             let q = if cmd == "--content" { "" } else { &first_arg };
-            let mut body = crate::content::Request::default();
+            let mut body = content::Request {
+                types: content::DEFAULT_PRESET.into(),
+                ..Default::default()
+            };
             let mut has_content = cmd == "--content";
             let mut rg = false;
             let mut body_case = None;
