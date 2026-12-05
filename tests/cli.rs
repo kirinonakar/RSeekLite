@@ -1,11 +1,19 @@
 use std::{
     fs,
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Output},
     thread,
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+
+const CLI_EXE: &str = env!("CARGO_BIN_EXE_RSeekLite-cli");
+const MCP_INITIALIZE: &str = concat!(
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+    "\n"
+);
+
 fn cli(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_RSeekLite"))
         .args(args)
@@ -28,6 +36,157 @@ fn fixture() -> (TempDir, PathBuf, PathBuf) {
     fs::write(root.join("notes.txt"), b"abc").unwrap();
     ok(&home, &["--reindex", "--root", root.to_str().unwrap()]);
     (t, root, home)
+}
+
+#[test]
+fn cmd_and_powershell_can_pipe_search_results() {
+    let (_temp, root, home) = fixture();
+    let bin_dir = Path::new(CLI_EXE).parent().unwrap();
+    let shell = |name| {
+        let mut cmd = Command::new(name);
+        cmd.current_dir(bin_dir).env("RSEEKLITE_HOME", &home);
+        cmd
+    };
+    let cmd = shell("cmd.exe")
+        .args([
+            "/d",
+            "/c",
+            r".\RSeekLite-cli.exe --search ext:pdf | findstr /l Report.PDF",
+        ])
+        .output()
+        .unwrap();
+    assert!(cmd.status.success(), "{:?}", cmd);
+    assert!(String::from_utf8_lossy(&cmd.stdout).contains("Report.PDF"));
+
+    let powershell = shell("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); .\RSeekLite-cli.exe --search ext:pdf --json | ConvertFrom-Json | ForEach-Object { $_.path }",
+        ])
+        .output()
+        .unwrap();
+    assert!(powershell.status.success(), "{:?}", powershell);
+    let expected = root.join("Projects").join("보고서 Report.PDF");
+    assert_eq!(
+        std::str::from_utf8(&powershell.stdout).unwrap().trim_end(),
+        expected.to_str().unwrap(),
+    );
+}
+
+#[test]
+fn cmd_redirects_all_standard_streams() {
+    let (temp, _root, home) = fixture();
+    let bin_dir = Path::new(CLI_EXE).parent().unwrap();
+    let dir = temp.path();
+    let cmd = |line| {
+        Command::new("cmd.exe")
+            .current_dir(bin_dir)
+            .env("RSEEKLITE_HOME", &home)
+            .env("RSEEKLITE_PIPE_DIR", dir)
+            .args(["/d", "/c"])
+            .raw_arg(line)
+            .output()
+            .unwrap()
+    };
+    for line in [
+        r#".\RSeekLite-cli.exe --search ext:pdf --json > "%RSEEKLITE_PIPE_DIR%\results.jsonl""#,
+        r#".\RSeekLite-cli.exe --search ext:pdf --json >> "%RSEEKLITE_PIPE_DIR%\results.jsonl""#,
+    ] {
+        let output = cmd(line);
+        assert!(
+            output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+    }
+    let results = fs::read_to_string(dir.join("results.jsonl")).unwrap();
+    assert_eq!(results.lines().count(), 2);
+    for line in results.lines() {
+        let hits: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(hits[0]["name"], "보고서 Report.PDF");
+    }
+
+    let output = cmd(
+        r#".\RSeekLite-cli.exe --search ext:pdf --tray > "%RSEEKLITE_PIPE_DIR%\empty.txt" 2> "%RSEEKLITE_PIPE_DIR%\stderr.txt""#,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(fs::metadata(dir.join("empty.txt")).unwrap().len(), 0);
+    assert!(
+        fs::read_to_string(dir.join("stderr.txt"))
+            .unwrap()
+            .contains("Unknown search option")
+    );
+    let output = cmd(r#".\RSeekLite-cli.exe --search > "%RSEEKLITE_PIPE_DIR%\merged.txt" 2>&1"#);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    assert!(
+        fs::read_to_string(dir.join("merged.txt"))
+            .unwrap()
+            .contains("Expected a search expression")
+    );
+
+    fs::write(dir.join("request.jsonl"), MCP_INITIALIZE).unwrap();
+    let output = cmd(
+        r#".\RSeekLite-cli.exe --mcp < "%RSEEKLITE_PIPE_DIR%\request.jsonl" > "%RSEEKLITE_PIPE_DIR%\response.jsonl""#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let response: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("response.jsonl")).unwrap()).unwrap();
+    assert_eq!(response["id"], 1);
+    assert_eq!(response["result"]["protocolVersion"], "2025-11-25");
+}
+
+#[test]
+fn powershell_redirects_standard_output_and_errors() {
+    let (temp, _root, home) = fixture();
+    let bin_dir = Path::new(CLI_EXE).parent().unwrap();
+    fs::write(temp.path().join("request.jsonl"), MCP_INITIALIZE).unwrap();
+    let script = r#"
+        $ErrorActionPreference = 'Stop'
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $results = Join-Path $env:RSEEKLITE_PIPE_DIR 'ps-results.jsonl'
+        $stderr = Join-Path $env:RSEEKLITE_PIPE_DIR 'ps-stderr.txt'
+        $merged = Join-Path $env:RSEEKLITE_PIPE_DIR 'ps-merged.txt'
+        .\RSeekLite-cli.exe --search ext:pdf --json > $results
+        if ($LASTEXITCODE -ne 0) { throw 'Writing results failed' }
+        .\RSeekLite-cli.exe --search ext:pdf --json >> $results
+        if ($LASTEXITCODE -ne 0) { throw 'Appending results failed' }
+        $ErrorActionPreference = 'Continue'
+        $stdout = .\RSeekLite-cli.exe --search ext:pdf --tray 2> $stderr
+        if ($LASTEXITCODE -ne 1 -or $stdout -or !(Select-String -Quiet -LiteralPath $stderr -Pattern 'Unknown search option')) {
+            throw 'Redirecting stderr failed'
+        }
+        .\RSeekLite-cli.exe --search 2>&1 > $merged
+        if ($LASTEXITCODE -ne 1 -or !(Select-String -Quiet -LiteralPath $merged -Pattern 'Expected a search expression')) {
+            throw 'Merging stderr failed'
+        }
+        $reply = Get-Content -LiteralPath (Join-Path $env:RSEEKLITE_PIPE_DIR 'request.jsonl') | .\RSeekLite-cli.exe --mcp | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $reply.id -ne 1 -or $reply.result.protocolVersion -ne '2025-11-25') {
+            throw 'Piping stdin failed'
+        }
+        Get-Content -LiteralPath $results | ForEach-Object { ($_ | ConvertFrom-Json).name }
+    "#;
+    for shell in ["powershell.exe", "pwsh.exe"] {
+        let output = Command::new(shell)
+            .current_dir(bin_dir)
+            .env("RSEEKLITE_HOME", &home)
+            .env("RSEEKLITE_PIPE_DIR", temp.path())
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output();
+        let output = match output {
+            Err(err) if shell == "pwsh.exe" && err.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            result => result.unwrap(),
+        };
+        assert!(output.status.success(), "{shell}: {output:?}");
+        let names: Vec<_> = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .collect();
+        assert_eq!(names, ["보고서 Report.PDF", "보고서 Report.PDF"], "{shell}");
+    }
 }
 
 #[test]

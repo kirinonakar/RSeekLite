@@ -7,9 +7,9 @@ fn main() {
             "combase", "comctl32", "comdlg32", "dwmapi", "dwrite", "gdi32", "imm32", "ole32",
             "oleaut32", "opengl32", "shell32", "shlwapi", "uiautomationcore", "user32", "uxtheme",
         ] {
-            println!("cargo:rustc-link-arg-bin=RSeekLite=/DELAYLOAD:{dll}.dll");
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
         }
-        println!("cargo:rustc-link-arg-bin=RSeekLite=delayimp.lib");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     slint_build::compile("ui/main-window.slint").expect("compile Slint UI");
     winres::WindowsResource::new()

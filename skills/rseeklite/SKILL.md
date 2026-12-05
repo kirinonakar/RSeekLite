@@ -50,7 +50,7 @@ For filename relevance, pass `"sort":"relevance"` in MCP or `--sort relevance` o
 
 ## CLI
 
-For CLI use, locate `RSeekLite.exe` in the installation, portable directory, or repository’s `dist` directory. Pass arguments individually and read UTF-8 JSON from stdout.
+For CLI use, locate `RSeekLite-cli.exe` in the installation, portable directory, or repository’s `dist` directory. Pass arguments individually and read UTF-8 JSON from stdout. This executable supports CMD and PowerShell pipes and redirection.
 
 ```powershell
 & $exe --search 'file: ext:pdf size:>1MB' --json --limit 25

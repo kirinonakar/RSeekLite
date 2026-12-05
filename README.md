@@ -41,17 +41,33 @@ Enable **File contents** to search document text. Matching files start collapsed
 
 ## CLI
 
+Use `RSeekLite-cli.exe` in CMD and PowerShell. It is included in the portable distribution and installer, and uses the same index and settings as the desktop app.
+
 ```powershell
-.\RSeekLite.exe --search 'ext:pdf' --folder 'D:\Projects' --limit 100 --json
-.\RSeekLite.exe --content 'quarterly revenue' --types office --json
-.\RSeekLite.exe --content '^(ERROR|WARN)\b' --rg --folder 'D:\Projects' --ext log
+.\RSeekLite-cli.exe --search 'ext:pdf' --json | ConvertFrom-Json | Select-Object -ExpandProperty path
+.\RSeekLite-cli.exe --search 'ext:pdf' --json > results.json
+.\RSeekLite-cli.exe --search 'ext:pdf' >> paths.txt 2> errors.txt
+.\RSeekLite-cli.exe --status > status.log 2>&1
+.\RSeekLite-cli.exe --content '^(ERROR|WARN)\b' --rg --folder 'D:\Projects' --ext log
 ```
+
+```bat
+chcp 65001 >nul
+.\RSeekLite-cli.exe --search "ext:pdf" | findstr /i "report"
+.\RSeekLite-cli.exe --search "ext:pdf" --json > results.json
+.\RSeekLite-cli.exe --search "ext:pdf" >> paths.txt 2> errors.txt
+.\RSeekLite-cli.exe --status > status.log 2>&1
+```
+
+RSeekLite writes UTF-8 to a pipe. In PowerShell sessions that use another console encoding, run `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` before piping filenames or JSON with non-ASCII text.
 
 `--rg` searches each line with a regular expression and prints `path:line:text`. Add `--ignore-case` (`-i`) to ignore case, or `--json` to include `matches` with `line_number` and `text` on each matching file. `--limit` counts files. For Office and PDF, line numbers refer to the extracted text.
 
 ## MCP
 
 Start the local stdio server with `RSeekLite.exe --mcp` or copy the client configuration from **Tools → MCP…**.
+
+To replay newline-delimited MCP requests from a file, use `RSeekLite-cli.exe --mcp < requests.jsonl > responses.jsonl` in CMD or `Get-Content requests.jsonl | .\RSeekLite-cli.exe --mcp > responses.jsonl` in PowerShell.
 
 Use `search_files` for names and metadata, `search_content` for text inside files, and `index_status` to check indexed roots. Both search tools accept an absolute Windows directory in `folder` to search its descendants and filename or metadata filters in `query`. Use `dc:` for creation dates and `dm:` for modification dates.
 

@@ -5,10 +5,16 @@ edition = "2024"
 license = "GPL-3.0-only"
 description = "A lightweight, high-speed Windows file search utility written in Rust and Slint, designed to minimize idle memory usage."
 repository = "https://github.com/kirinonakar/RSeekLite"
+default-run = "RSeekLite"
 
 [[bin]]
 name = "RSeekLite"
 path = "src/main.rs"
+
+[[bin]]
+name = "RSeekLite-cli"
+path = "src/cli.rs"
+test = false
 
 [dependencies]
 windows-service = "0.8"

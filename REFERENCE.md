@@ -79,25 +79,25 @@ Matching files start collapsed. Select the arrow next to a filename to load and 
 ## Command line
 
 ```powershell
-.\RSeekLite.exe --search 'report.pdf' --json
-.\RSeekLite.exe --search '*.hwp' --limit 100 --json
-.\RSeekLite.exe --search 'ext:rs' --sort date --desc --json
-.\RSeekLite.exe --search 'ext:pdf dm:today' --folder 'D:\Projects' --json
-.\RSeekLite.exe --content 'quarterly revenue' --types office --limit 30 --json
-.\RSeekLite.exe --content 'quarterly revenue' --types pdf --limit 30 --json
-.\RSeekLite.exe --content '^(ERROR|WARN)\b' --rg --folder 'D:\Projects' --ext log
-.\RSeekLite.exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
-.\RSeekLite.exe --status
-.\RSeekLite.exe --reindex
-.\RSeekLite.exe --compact-index
+.\RSeekLite-cli.exe --search 'report.pdf' --json
+.\RSeekLite-cli.exe --search '*.hwp' --limit 100 --json
+.\RSeekLite-cli.exe --search 'ext:rs' --sort date --desc --json
+.\RSeekLite-cli.exe --search 'ext:pdf dm:today' --folder 'D:\Projects' --json
+.\RSeekLite-cli.exe --content 'quarterly revenue' --types office --limit 30 --json
+.\RSeekLite-cli.exe --content 'quarterly revenue' --types pdf --limit 30 --json
+.\RSeekLite-cli.exe --content '^(ERROR|WARN)\b' --rg --folder 'D:\Projects' --ext log
+.\RSeekLite-cli.exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
+.\RSeekLite-cli.exe --status
+.\RSeekLite-cli.exe --reindex
+.\RSeekLite-cli.exe --compact-index
 .\RSeekLite.exe --search-folder 'D:\My Projects'
 .\RSeekLite.exe --tray
 .\RSeekLite.exe --ui
-.\RSeekLite.exe --hide
-.\RSeekLite.exe --quit
+.\RSeekLite-cli.exe --hide
+.\RSeekLite-cli.exe --quit
 ```
 
-CLI search reads a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types text`. Use `--types all` to include supported documents or `--ext 'toml;json'` to choose extensions. When calling the GUI-subsystem executable from an interactive PowerShell session, piping to `Out-Host` makes the shell wait for textual output.
+CLI search reads a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types text`. Use `--types all` to include supported documents or `--ext 'toml;json'` to choose extensions. See [CMD and PowerShell pipeline examples](README.md#cli) for filtering or saving CLI output.
 
 Pass `--folder DIRECTORY` with `--search` or `--content` to search only the directory's indexed descendants. The scope applies to every branch of an `OR` expression.
 
