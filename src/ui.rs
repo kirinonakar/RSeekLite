@@ -1,5 +1,5 @@
 use crate::{
-    Column, DriveChoice, FileRow, FolderChoice, MainWindow,
+    Column, DriveChoice, FileRow, FolderChoice, MainWindow, StickyPreview,
     config::{self, Config, SavedFilter, SearchPreset, TRAY_RELEASE_SECONDS},
     content::{self, LineLimits, LineMatches},
     index, mcp, ntfs,
@@ -141,6 +141,7 @@ struct Expanded {
     file: Option<usize>,
     visual: usize,
     lines: Vec<SharedString>,
+    directory: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -153,44 +154,103 @@ impl Drop for Expanded {
 #[derive(Default)]
 struct Previews {
     entries: Vec<Expanded>,
-    extra_rows: usize,
+    all: bool,
+}
+
+enum PreviewRow {
+    File,
+    Waiting,
+    Line(SharedString),
 }
 
 impl Previews {
+    fn stride(&self) -> usize {
+        1 + usize::from(self.all)
+    }
+
     fn layout(&mut self) {
         self.entries
             .sort_by_key(|item| item.file.unwrap_or(usize::MAX));
-        self.extra_rows = 0;
+        let stride = self.stride();
+        let (mut file_base, mut visual_base) = (0, 0);
         for item in &mut self.entries {
             if let Some(file) = item.file {
-                item.visual = file + self.extra_rows;
-                self.extra_rows += item.lines.len();
+                item.visual = visual_base + (file - file_base) * stride;
+                file_base = file + 1;
+                visual_base = item.visual + 1 + item.lines.len();
             } else {
                 item.visual = usize::MAX;
             }
         }
     }
 
-    fn visual_row(&self, file: usize) -> usize {
-        let previous = self
-            .entries
-            .partition_point(|item| item.file.is_some_and(|i| i < file));
-        let extra = self.entries[..previous].last().map_or(0, |item| {
-            item.visual + item.lines.len() - item.file.unwrap()
-        });
-        file + extra
+    fn entry(&self, file: usize) -> std::result::Result<usize, usize> {
+        self.entries
+            .binary_search_by_key(&file, |item| item.file.unwrap_or(usize::MAX))
     }
 
-    fn file_row(&self, visual: usize) -> (usize, Option<SharedString>) {
+    fn expanded(&self, file: usize) -> bool {
+        self.entry(file)
+            .map_or(self.all, |at| !self.entries[at].lines.is_empty())
+    }
+
+    fn visual_row(&self, file: usize) -> usize {
+        let at = self.entry(file).unwrap_or_else(|at| at);
+        let (file_base, visual_base) = self.entries[..at].last().map_or((0, 0), |item| {
+            (item.file.unwrap() + 1, item.visual + 1 + item.lines.len())
+        });
+        visual_base + (file - file_base) * self.stride()
+    }
+
+    fn file_row(&self, visual: usize) -> (usize, PreviewRow) {
         let previous = self.entries.partition_point(|item| item.visual < visual);
+        let (mut file_base, mut visual_base) = (0, 0);
         if let Some(item) = self.entries[..previous].last() {
             let offset = visual - item.visual - 1;
             if let Some(line) = item.lines.get(offset) {
-                return (item.file.unwrap(), Some(line.clone()));
+                return (item.file.unwrap(), PreviewRow::Line(line.clone()));
             }
-            return (item.file.unwrap() + offset + 1 - item.lines.len(), None);
+            file_base = item.file.unwrap() + 1;
+            visual_base = item.visual + 1 + item.lines.len();
         }
-        (visual, None)
+        let offset = visual - visual_base;
+        let stride = self.stride();
+        let kind = if offset % stride == 0 {
+            PreviewRow::File
+        } else {
+            PreviewRow::Waiting
+        };
+        (file_base + offset / stride, kind)
+    }
+
+    fn attach_page(&mut self, start: usize, values: &[(Hit, FileRow)]) -> bool {
+        let mut changed = false;
+        for item in self.entries.iter_mut().filter(|item| item.file.is_none()) {
+            if let Some(offset) = values.iter().position(|(hit, _)| hit.id == item.id) {
+                item.file = Some(start + offset);
+                changed = true;
+            }
+        }
+        if self.all {
+            for (offset, (hit, _)) in values
+                .iter()
+                .enumerate()
+                .filter(|(_, (hit, _))| hit.directory)
+            {
+                if self.entries.iter().all(|item| item.id != hit.id) {
+                    self.entries.push(Expanded {
+                        id: hit.id,
+                        file: Some(start + offset),
+                        visual: 0,
+                        lines: Vec::new(),
+                        directory: true,
+                        cancel: Arc::default(),
+                    });
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -250,8 +310,8 @@ impl Rows {
     fn size(&self, n: usize) {
         let old = self.count.replace(n);
         if n > old {
-            self.notify
-                .row_added(old + self.previews.borrow().extra_rows, n - old);
+            let start = self.visual_row(old);
+            self.notify.row_added(start, self.visual_row(n) - start);
         }
     }
     fn page(&self, start: usize, items: Vec<Data>) {
@@ -317,17 +377,7 @@ impl Rows {
             .collect::<Vec<_>>();
         let n = values.len();
         let mut previews = self.previews.borrow_mut();
-        let mut attached = false;
-        for item in previews
-            .entries
-            .iter_mut()
-            .filter(|item| item.file.is_none())
-        {
-            if let Some(offset) = values.iter().position(|(hit, _)| hit.id == item.id) {
-                item.file = Some(start + offset);
-                attached = true;
-            }
-        }
+        let attached = previews.attach_page(start, &values);
         if attached {
             previews.layout();
         }
@@ -384,40 +434,106 @@ impl Rows {
         self.previews.borrow().visual_row(file)
     }
 
+    fn sticky_preview(&self, visual: usize) -> StickyPreview {
+        let previews = self.previews.borrow();
+        let (file, _) = previews.file_row(visual);
+        if file >= self.count.get() || !previews.expanded(file) {
+            return StickyPreview::default();
+        }
+        let first = previews.visual_row(file);
+        let next = previews.visual_row(file + 1);
+        drop(previews);
+        StickyPreview {
+            row: self.row_data(first).unwrap_or_default(),
+            first: first as i32,
+            next: next as i32,
+        }
+    }
+
+    fn request_page(&self, file: usize) {
+        let start = file / PAGE * PAGE;
+        if self.waiting.borrow_mut().insert(start) {
+            self.msg(Req::Page(start));
+        }
+    }
+
+    fn set_all_previews(&self, expand: bool) {
+        let mut previews = self.previews.borrow_mut();
+        previews.all = expand;
+        if expand {
+            previews
+                .entries
+                .retain(|item| item.directory || !item.lines.is_empty());
+            for (&start, page) in self.pages.borrow().iter() {
+                previews.attach_page(start, page);
+            }
+            previews.layout();
+        } else {
+            previews.entries.clear();
+        }
+        drop(previews);
+        self.notify.reset();
+    }
+
+    fn open_preview(&self, file: usize, id: i64, loading: SharedString) -> Arc<AtomicBool> {
+        let mut previews = self.previews.borrow_mut();
+        let visual = previews.visual_row(file);
+        let previous = previews.entry(file);
+        let had_placeholder = previews.all && previous.is_err();
+        let cancel = Arc::default();
+        let item = Expanded {
+            id,
+            file: Some(file),
+            visual,
+            lines: vec![loading],
+            directory: false,
+            cancel: Arc::clone(&cancel),
+        };
+        match previous {
+            Ok(at) => previews.entries[at] = item,
+            Err(at) => previews.entries.insert(at, item),
+        }
+        previews.layout();
+        drop(previews);
+        self.notify.row_changed(visual);
+        if had_placeholder {
+            self.notify.row_changed(visual + 1);
+        } else {
+            self.notify.row_added(visual + 1, 1);
+        }
+        cancel
+    }
+
     fn toggle_preview(
         &self,
         file: usize,
         id: i64,
         loading: SharedString,
     ) -> Option<Arc<AtomicBool>> {
+        if !self.previews.borrow().expanded(file) {
+            return Some(self.open_preview(file, id, loading));
+        }
         let mut previews = self.previews.borrow_mut();
         let visual = previews.visual_row(file);
-        let update = if let Some(at) = previews.entries.iter().position(|item| item.id == id) {
-            Err(previews.entries.remove(at).lines.len())
-        } else {
-            let cancel = Arc::default();
+        let count = previews
+            .entry(file)
+            .ok()
+            .map_or(1, |at| previews.entries.remove(at).lines.len());
+        if previews.all {
             previews.entries.push(Expanded {
                 id,
                 file: Some(file),
                 visual,
-                lines: vec![loading],
-                cancel: Arc::clone(&cancel),
+                lines: Vec::new(),
+                directory: false,
+                cancel: Arc::default(),
             });
-            Ok(cancel)
-        };
+        }
         previews.layout();
         drop(previews);
         self.notify.row_changed(visual);
-        match update {
-            Ok(cancel) => {
-                self.notify.row_added(visual + 1, 1);
-                Some(cancel)
-            }
-            Err(count) => {
-                self.notify.row_removed(visual + 1, count);
-                None
-            }
-        }
+        self.notify.row_removed(visual + 1, count);
+        None
     }
 
     fn finish_preview(&self, id: i64, cancel: &Arc<AtomicBool>, lines: Vec<SharedString>) {
@@ -445,17 +561,23 @@ impl Rows {
 impl Model for Rows {
     type Data = FileRow;
     fn row_count(&self) -> usize {
-        self.count.get() + self.previews.borrow().extra_rows
+        self.visual_row(self.count.get())
     }
     fn row_data(&self, i: usize) -> Option<FileRow> {
         let (i, preview) = self.previews.borrow().file_row(i);
         if i >= self.count.get() {
             return None;
         }
-        if let Some(text) = preview {
+        if let PreviewRow::Line(text) = preview {
             return Some(FileRow {
                 preview: true,
                 preview_text: text,
+                ..Default::default()
+            });
+        }
+        if matches!(preview, PreviewRow::Waiting) {
+            return Some(FileRow {
+                preview: true,
                 ..Default::default()
             });
         }
@@ -471,20 +593,11 @@ impl Model for Rows {
             r.file_index = i as i32;
             r.expandable = self.preview_enabled.get() && !hit.directory;
             if r.expandable {
-                let previews = self.previews.borrow();
-                let at = previews
-                    .entries
-                    .partition_point(|item| item.file.is_some_and(|file| file < i));
-                r.expanded = previews
-                    .entries
-                    .get(at)
-                    .is_some_and(|item| item.file == Some(i));
+                r.expanded = self.previews.borrow().expanded(i);
             }
             return Some(r);
         }
-        if self.waiting.borrow_mut().insert(start) {
-            self.msg(Req::Page(start));
-        }
+        self.request_page(i);
         Some(FileRow {
             file_index: i as i32,
             ..Default::default()
@@ -504,6 +617,8 @@ struct State {
     generation: Cell<u64>,
     cancel: RefCell<Arc<AtomicBool>>,
     preview_filters: RefCell<Arc<[content::Filter]>>,
+    preview_timer: slint::Timer,
+    preview_workers: Cell<usize>,
     debounce: slint::Timer,
     history_timer: slint::Timer,
     pending_history: RefCell<Option<SharedString>>,
@@ -769,6 +884,68 @@ fn matching_lines_expand_without_changing_file_selection_and_follow_reordered_fi
     rows.reset();
     assert!(first.load(Ordering::Relaxed));
 }
+
+#[cfg(test)]
+#[test]
+fn bulk_preview_uses_placeholders_and_sticks_to_the_current_file_group() {
+    let data = |id, name: &str, directory| Data {
+        hit: Hit {
+            id,
+            name: name.into(),
+            path: name.into(),
+            directory,
+            size: None,
+            modified: None,
+            native: name.into(),
+        },
+        pixels: None,
+    };
+    let rows = Rows::new();
+    rows.preview_enabled.set(true);
+    rows.size(100_000);
+    rows.page(
+        0,
+        vec![
+            data(1, "alpha.txt", false),
+            data(2, "folder", true),
+            data(3, "beta.txt", false),
+        ],
+    );
+    rows.set_all_previews(true);
+    assert_eq!(rows.row_count(), 199_999);
+    assert_eq!(rows.previews.borrow().entries.len(), 1);
+    assert!(matches!(
+        rows.previews.borrow().file_row(1),
+        (0, PreviewRow::Waiting)
+    ));
+    assert!(matches!(
+        rows.previews.borrow().file_row(199_998),
+        (99_999, PreviewRow::Waiting)
+    ));
+    assert!(!rows.row_data(2).unwrap().expandable);
+
+    let first = rows.open_preview(0, 1, "Loading".into());
+    assert_eq!(rows.row_count(), 199_999);
+    rows.finish_preview(1, &first, vec!["2: first".into(), "5: last".into()]);
+    for visual in 0..=2 {
+        let sticky = rows.sticky_preview(visual);
+        assert_eq!(sticky.row.name, "alpha.txt");
+        assert_eq!((sticky.first, sticky.next), (0, 3));
+    }
+    assert!(!rows.sticky_preview(3).row.expanded);
+    assert_eq!(rows.sticky_preview(5).row.name, "beta.txt");
+    assert_eq!(rows.selected(2).unwrap().name, "beta.txt");
+
+    assert!(rows.toggle_preview(2, 3, "Loading".into()).is_none());
+    assert!(!rows.row_data(4).unwrap().expanded);
+    rows.set_all_previews(true);
+    assert_eq!(rows.sticky_preview(5).row.name, "beta.txt");
+    let second = rows.open_preview(2, 3, "Loading".into());
+    rows.set_all_previews(false);
+    assert!(second.load(Ordering::Relaxed));
+    assert_eq!(rows.row_count(), 100_000);
+    assert!(!rows.sticky_preview(0).row.expanded);
+}
 struct Icons {
     map: HashMap<(String, bool), Option<Arc<Vec<u8>>>>,
     limit: usize,
@@ -817,7 +994,10 @@ fn page(
     generation: u64,
 ) -> Result<()> {
     let data = load_page(db, file, start, n, icons)?;
-    post(generation, move |s, _| s.rows.page(start, data));
+    post(generation, move |s, w| {
+        keep_preview_scroll(s, w, || s.rows.page(start, data));
+        schedule_visible_previews(s);
+    });
     Ok(())
 }
 fn task(
@@ -917,15 +1097,14 @@ fn show_filtered_results(
     first: Vec<Data>,
 ) {
     s.rows.send.replace(Some(sender));
-    s.rows
-        .preview_enabled
-        .set(!s.preview_filters.borrow().is_empty());
+    set_preview_controls(s, w, !s.preview_filters.borrow().is_empty());
     w.set_current(-1);
     s.rows.replace_results(n, None, vec![(0, first)]);
     if let Some(order) = s.pending_sort.take() {
         request_sort(s, w, order);
     }
     w.invoke_scroll_results_to_top();
+    schedule_visible_previews(s);
 }
 
 struct SortedResults {
@@ -1349,9 +1528,7 @@ fn worker(
             let same = s.rows.count.get() == n && s.rows.fingerprint.get() == Some(fingerprint);
             if !same {
                 s.rows.reset();
-                s.rows
-                    .preview_enabled
-                    .set(!s.preview_filters.borrow().is_empty());
+                set_preview_controls(s, w, !s.preview_filters.borrow().is_empty());
                 w.set_current(-1);
             } else {
                 for (start, data) in updated_pages {
@@ -1369,6 +1546,7 @@ fn worker(
             let next = generation + 1;
             s.generation.set(next);
             let _ = chosen.send(next);
+            schedule_visible_previews(s);
             if s.refresh_again.replace(false) {
                 schedule_refresh(s);
             }
@@ -1391,6 +1569,7 @@ fn worker(
         } else {
             s.rows.size(n);
         }
+        schedule_visible_previews(s);
         s.rows.fingerprint.set(Some(fingerprint));
         s.result_view.replace(view);
         s.searching.set(false);
@@ -1467,6 +1646,7 @@ fn worker(
                             s.rows
                                 .replace_results(n, Some(sorted.fingerprint), sorted.pages);
                             w.invoke_scroll_results_to_top();
+                            schedule_visible_previews(s);
                         }
                         Err(e) => w.set_status(localized_error(w, &e).into()),
                     }
@@ -1512,6 +1692,7 @@ fn start_search(s: &State, w: &MainWindow, mode: SearchMode) {
         s.rows.reset();
         w.set_current(-1);
     }
+    set_preview_controls(s, w, false);
     s.generation.set(s.generation.get() + 1);
     s.searching.set(false);
     cancel_work(&s.refreshing);
@@ -1619,7 +1800,7 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
     if !matches!(mode, SearchMode::Refresh) {
         let filters = search::preview_filters(&q, &opt).unwrap_or_default();
         if matches!(mode, SearchMode::Query) {
-            s.rows.preview_enabled.set(!filters.is_empty());
+            set_preview_controls(s, w, !filters.is_empty());
         }
         s.preview_filters.replace(filters.into());
     }
@@ -1759,6 +1940,82 @@ fn preview_text(result: Result<LineMatches>, ko: bool) -> Vec<SharedString> {
     }
 }
 
+fn preview_loading(w: &MainWindow) -> SharedString {
+    if w.get_ko() {
+        "일치 줄 검색 중…"
+    } else {
+        "Searching for matching lines…"
+    }
+    .into()
+}
+
+fn set_preview_controls(s: &State, w: &MainWindow, enabled: bool) {
+    s.rows.preview_enabled.set(enabled);
+    w.set_content_previews(enabled);
+    w.set_sticky_preview(StickyPreview::default());
+}
+
+fn schedule_visible_previews(s: &State) {
+    if s.rows.preview_enabled.get() && !s.preview_timer.running() {
+        s.preview_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(16),
+            || {
+                state(update_visible_previews);
+            },
+        );
+    }
+}
+
+fn keep_preview_scroll(s: &State, w: &MainWindow, update: impl FnOnce()) {
+    if !s.rows.preview_enabled.get() {
+        update();
+        return;
+    }
+    let y = w.get_result_scroll_y();
+    let first = w.get_first_visible_result_row().max(0) as usize;
+    let (file, _) = s.rows.previews.borrow().file_row(first);
+    let offset = first - s.rows.visual_row(file);
+    update();
+    if file < s.rows.count.get() {
+        let start = s.rows.visual_row(file);
+        let end = s.rows.visual_row(file + 1);
+        let new_first = start + offset.min(end - start - 1);
+        if new_first != first {
+            w.invoke_restore_results_scroll(y, new_first as i32 - first as i32);
+        }
+    }
+}
+
+fn update_visible_previews(s: &State, w: &MainWindow) {
+    if !s.rows.preview_enabled.get() || s.hidden.get() || w.get_settings() {
+        return;
+    }
+    let first = w.get_first_visible_result_row().max(0) as usize;
+    w.set_sticky_preview(s.rows.sticky_preview(first));
+    if !s.rows.previews.borrow().all {
+        return;
+    }
+    let end = (first + w.get_visible_result_rows().max(1) as usize).min(s.rows.row_count());
+    for visual in first..end {
+        if s.preview_workers.get() >= 4 {
+            break;
+        }
+        let (file, kind) = s.rows.previews.borrow().file_row(visual);
+        if !matches!(kind, PreviewRow::Waiting) {
+            continue;
+        }
+        if let Some(hit) = s.rows.selected(file) {
+            if !hit.directory {
+                let cancel = s.rows.open_preview(file, hit.id, preview_loading(w));
+                spawn_preview(s, w, hit, cancel);
+            }
+        } else {
+            s.rows.request_page(file);
+        }
+    }
+}
+
 fn toggle_content_preview(s: &State, w: &MainWindow, file: i32) {
     if file < 0 || !s.rows.preview_enabled.get() {
         return;
@@ -1766,16 +2023,32 @@ fn toggle_content_preview(s: &State, w: &MainWindow, file: i32) {
     let Some(hit) = s.rows.selected(file as usize).filter(|hit| !hit.directory) else {
         return;
     };
-    let loading = if w.get_ko() {
-        "일치 줄 검색 중…"
-    } else {
-        "Searching for matching lines…"
-    };
-    let Some(cancel) = s.rows.toggle_preview(file as usize, hit.id, loading.into()) else {
+    keep_preview_scroll(s, w, || {
+        if let Some(cancel) = s
+            .rows
+            .toggle_preview(file as usize, hit.id, preview_loading(w))
+        {
+            spawn_preview(s, w, hit, cancel);
+        }
+    });
+    update_visible_previews(s, w);
+}
+
+fn set_all_content_previews(s: &State, w: &MainWindow, expand: bool) {
+    if !s.rows.preview_enabled.get() {
         return;
-    };
+    }
+    let first = w.get_first_visible_result_row().max(0) as usize;
+    let (file, _) = s.rows.previews.borrow().file_row(first);
+    s.rows.set_all_previews(expand);
+    w.invoke_scroll_results_to_row(s.rows.visual_row(file) as i32);
+    update_visible_previews(s, w);
+}
+
+fn spawn_preview(s: &State, w: &MainWindow, hit: Hit, cancel: Arc<AtomicBool>) {
     let filters = s.preview_filters.borrow().clone();
     let task_cancel = cancel.clone();
+    s.preview_workers.set(s.preview_workers.get() + 1);
     let spawn = std::thread::Builder::new().spawn(move || {
         let limits = LineLimits {
             count: 50,
@@ -1786,16 +2059,24 @@ fn toggle_content_preview(s: &State, w: &MainWindow, file: i32) {
             search::preview_lines(&hit.path, &filters, limits, &task_cancel)
         })
         .unwrap_or_else(|_| Err(anyhow::anyhow!("File parser failed unexpectedly")));
-        if !task_cancel.load(Ordering::Relaxed) {
-            let _ = slint::invoke_from_event_loop(move || {
-                state(|s, w| {
-                    s.rows
-                        .finish_preview(hit.id, &task_cancel, preview_text(result, w.get_ko()));
-                });
+        let _ = slint::invoke_from_event_loop(move || {
+            state(|s, w| {
+                s.preview_workers.set(s.preview_workers.get() - 1);
+                if !task_cancel.load(Ordering::Relaxed) {
+                    keep_preview_scroll(s, w, || {
+                        s.rows.finish_preview(
+                            hit.id,
+                            &task_cancel,
+                            preview_text(result, w.get_ko()),
+                        );
+                    });
+                }
+                schedule_visible_previews(s);
             });
-        }
+        });
     });
     if let Err(error) = spawn {
+        s.preview_workers.set(s.preview_workers.get() - 1);
         s.rows
             .finish_preview(hit.id, &cancel, preview_text(Err(error.into()), w.get_ko()));
     }
@@ -2638,6 +2919,8 @@ fn window(
         generation: Cell::new(0),
         cancel: Default::default(),
         preview_filters: Default::default(),
+        preview_timer: Default::default(),
+        preview_workers: Default::default(),
         debounce: Default::default(),
         history_timer: Default::default(),
         pending_history: Default::default(),
@@ -2707,6 +2990,8 @@ fn window(
         })
     });
     w.on_toggle_preview(|file| state(|s, w| toggle_content_preview(s, w, file)));
+    w.on_set_all_previews(|expand| state(|s, w| set_all_content_previews(s, w, expand)));
+    w.on_visible_previews_changed(|| state(|s, _| schedule_visible_previews(s)));
     w.on_context(|i| {
         state(|s, w| {
             // Explorer-like: right-clicking outside the current selection selects that row,
@@ -2987,6 +3272,7 @@ fn release_search(s: &State, w: &MainWindow) {
     s.searching.set(false);
     s.refresh_again.set(false);
     s.rows.reset();
+    set_preview_controls(s, w, false);
     w.set_current(-1);
 }
 

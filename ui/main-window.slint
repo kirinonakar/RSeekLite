@@ -4,31 +4,10 @@ export struct FileRow {
     name:string, path:string, size:string, date:string, icon:image, selected:bool,
     file-index:int, expandable:bool, expanded:bool, preview:bool, preview-text:string,
 }
+export struct StickyPreview { row: FileRow, first: int, next: int }
 export struct DriveChoice {path:string,excluded:bool}
 export struct FolderChoice {name:string,excluded:bool}
 export struct Column { label:string, width:length, shown:bool }
-component Heading inherits Rectangle {
-    in property <string> label;
-    in property <bool> numeric;
-    callback sort();
-    callback resize(length);
-    background: hit.has-hover ? SearchPalette.blue-tint : transparent;
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => { root.sort(); }
-    Text {
-        x: 12px; width: max(0px, parent.width - 24px);
-        text: root.label; color: SearchPalette.ink; font-weight: 600;
-        horizontal-alignment: root.numeric ? right : left;
-        vertical-alignment: center; overflow: elide;
-    }
-    hit := TouchArea { width: parent.width - 6px; clicked => { root.sort(); } }
-    Rectangle { x: parent.width - 1px; width: 1px; height: 17px; background: SearchPalette.line; }
-    TouchArea {
-        x: parent.width - 6px; width: 6px; mouse-cursor: ew-resize;
-        moved => { if self.pressed { root.resize(self.mouse-x - self.pressed-x); } }
-    }
-}
 component SettingLabel inherits Text {
     width:170px;
     vertical-alignment:center;
@@ -117,6 +96,153 @@ component ElidedText inherits Text {
                 Text { text: root.text; wrap: char-wrap; color: Palette.foreground; }
             }
         }
+    }
+}
+
+component PreviewTooltip inherits Rectangle {
+    in property <string> text;
+    in property <length> text-width;
+    in property <length> window-width;
+    in property <length> window-height;
+    in property <length> pointer-x;
+    in property <length> row-top;
+    in property <length> row-bottom;
+    out property <bool> has-hover: hover.has-hover;
+    private property <length> room-above: max(0px, root.row-top - 8px);
+    private property <length> room-below: max(0px, root.window-height - root.row-bottom - 8px);
+    private property <length> natural-height: line.preferred-height + 12px;
+    private property <bool> below: root.natural-height <= root.room-below || root.room-below >= root.room-above;
+    private property <bool> scrollable: root.natural-height > root.height;
+
+    width: max(0px, min(360px, root.window-width - 16px, root.text-width + 18px));
+    height: min(root.natural-height, 260px, max(root.room-above, root.room-below));
+    x: max(8px, min(root.pointer-x - 8px, root.window-width - root.width - 8px));
+    y: root.below ? root.row-bottom : root.row-top - root.height;
+    background: Palette.alternate-background;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Palette.border;
+
+    line := Text {
+        x: 9px; y: 6px;
+        width: max(0px, parent.width - 18px);
+        height: self.preferred-height;
+        visible: !root.scrollable;
+        text: root.text;
+        color: Palette.foreground;
+        wrap: char-wrap;
+    }
+    hover := TouchArea {
+        if root.scrollable: scroll := ScrollView {
+            x: 9px; y: 6px;
+            width: max(0px, parent.width - 12px);
+            height: max(0px, parent.height - 12px);
+            vertical-scrollbar-policy: always-on;
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            content-height: wrapped.height;
+            wrapped := Text {
+                x: 0px; y: 0px;
+                width: max(0px, min(scroll.visible-width, scroll.width - 16px));
+                height: self.preferred-height;
+                text: root.text;
+                color: Palette.foreground;
+                wrap: char-wrap;
+            }
+        }
+    }
+}
+
+component PreviewToggle inherits Rectangle {
+    in property <bool> expanded;
+    in property <bool> ko;
+    in property <bool> enabled: true;
+    in property <bool> keyboard-focus;
+    in property <bool> show-tooltip;
+    in property <string> label: root.expanded ? (root.ko ? "일치 줄 접기" : "Collapse matching lines")
+        : (root.ko ? "일치 줄 펼치기" : "Expand matching lines");
+    callback toggle();
+    forward-focus: keyboard;
+    width: 22px;
+    border-radius: 4px;
+    border-width: keyboard.has-focus ? 1px : 0px;
+    border-color: SearchPalette.blue;
+    background: hit.has-hover ? SearchPalette.blue-tint : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.toggle(); } }
+    Path {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: 10px; height: 10px;
+        viewbox-width: 10; viewbox-height: 10;
+        commands: root.expanded ? "M 2 4 L 5 7 L 8 4" : "M 4 2 L 7 5 L 4 8";
+        fill: transparent; stroke: root.enabled ? SearchPalette.ink : SearchPalette.muted; stroke-width: 1.4px;
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.toggle(); }
+    }
+    keyboard := FocusScope {
+        enabled: root.keyboard-focus && root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return { root.toggle(); return accept; }
+            return reject;
+        }
+    }
+    if root.show-tooltip: Tooltip { text: @markdown("\{root.label}"); }
+}
+
+component Heading inherits Rectangle {
+    in property <string> label;
+    in property <bool> numeric;
+    in property <bool> preview-actions;
+    in property <bool> preview-actions-enabled;
+    in property <bool> ko;
+    callback sort();
+    callback resize(length);
+    callback set-previews(bool);
+    private property <length> preview-button-width: min(22px, max(0px, (root.width - 13px) / 2));
+    private property <length> sort-start: root.preview-actions ? 7px + 2 * root.preview-button-width : 0px;
+    Rectangle {
+        x: root.sort-start;
+        width: max(0px, parent.width - self.x - 6px);
+        height: parent.height;
+        background: hit.has-hover ? SearchPalette.blue-tint : transparent;
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-action-default => { root.sort(); }
+        Text {
+            x: root.preview-actions ? 4px : 12px;
+            width: max(0px, parent.width - self.x - 6px);
+            text: root.label; color: SearchPalette.ink; font-weight: 600;
+            horizontal-alignment: root.numeric ? right : left;
+            vertical-alignment: center; overflow: elide;
+        }
+        hit := TouchArea { clicked => { root.sort(); } }
+    }
+    if root.preview-actions: Rectangle {
+        x: 7px; y: 4px;
+        width: 2 * root.preview-button-width;
+        height: parent.height - 8px;
+        for expand[i] in [false, true]: PreviewToggle {
+            x: i * root.preview-button-width;
+            width: root.preview-button-width;
+            height: parent.height;
+            expanded: expand;
+            enabled: root.preview-actions-enabled;
+            keyboard-focus: true;
+            show-tooltip: true;
+            label: expand ? (root.ko ? "모두 펼치기" : "Expand all")
+                : (root.ko ? "모두 접기" : "Collapse all");
+            toggle => { root.set-previews(expand); }
+        }
+    }
+    Rectangle { x: parent.width - 1px; width: 1px; height: 17px; background: SearchPalette.line; }
+    TouchArea {
+        x: parent.width - 6px; width: 6px; mouse-cursor: ew-resize;
+        moved => { if self.pressed { root.resize(self.mouse-x - self.pressed-x); } }
     }
 }
 
@@ -214,6 +340,9 @@ export component MainWindow inherits Window {
     in-out property <string> document-cache-mib;
     callback search(); callback filter-search(bool); callback action(string); callback select-row(int,bool,bool);
     callback move-file(int); callback toggle-preview(int);
+    callback set-all-previews(bool); callback visible-previews-changed();
+    in property <bool> content-previews;
+    in property <StickyPreview> sticky-preview;
     callback sorting(int); callback resizing(int,length); callback context(int); callback drag(int);
     callback save-config(); callback query-edited(); callback record-query();
     public function focus-query() { input.focus(); }
@@ -231,7 +360,61 @@ export component MainWindow inherits Window {
     }
     public function close-mcp-config() { mcp-popup.close(); }
     out property <int> visible-result-rows: Math.ceil(view.visible-height / root.row-height) + 1;
+    out property <int> first-visible-result-row: max(0, Math.floor(-view.content-y / root.row-height));
+    out property <length> result-scroll-y: view.content-y;
+    private property <length> result-scroll-x: view.content-x;
+    private property <int> result-row-count: root.rows.length;
+    private property <int> tooltip-row: -1;
+    private property <bool> tooltip-row-hovered;
+    private property <bool> tooltip-open;
+    private property <string> tooltip-text;
+    private property <length> tooltip-text-width;
+    private property <length> tooltip-pointer-x;
+    private property <length> tooltip-row-top;
+    private property <length> tooltip-row-bottom;
+
+    function hover-preview(row: int, text: string, text-width: length, pointer-x: length, row-top: length, row-bottom: length) {
+        if root.tooltip-row != row || root.tooltip-text != text {
+            root.tooltip-open = false;
+            root.tooltip-row = row;
+            root.tooltip-text = text;
+            root.tooltip-text-width = text-width;
+            root.tooltip-pointer-x = pointer-x;
+            root.tooltip-row-top = row-top;
+            root.tooltip-row-bottom = row-bottom;
+        }
+        root.tooltip-row-hovered = true;
+    }
+    function leave-preview(row: int) {
+        if root.tooltip-row == row { root.tooltip-row-hovered = false; }
+    }
+    function hide-preview-tooltip() {
+        root.tooltip-open = false;
+        root.tooltip-row-hovered = false;
+        root.tooltip-row = -1;
+    }
+    Timer {
+        interval: 450ms;
+        running: root.tooltip-row-hovered && !root.tooltip-open;
+        triggered => { root.tooltip-open = true; }
+    }
+    Timer {
+        interval: 160ms;
+        running: root.tooltip-row >= 0 && !root.tooltip-row-hovered && !(root.tooltip-open && preview-tooltip.has-hover);
+        triggered => { root.hide-preview-tooltip(); }
+    }
+    changed result-scroll-y => { root.hide-preview-tooltip(); }
+    changed result-scroll-x => { root.hide-preview-tooltip(); }
+    changed content-previews => { root.hide-preview-tooltip(); }
+    changed settings => { root.hide-preview-tooltip(); }
+    changed visible-result-rows => { root.visible-previews-changed(); }
+    changed first-visible-result-row => { root.visible-previews-changed(); }
+    changed result-row-count => { root.hide-preview-tooltip(); root.visible-previews-changed(); }
     public function scroll-results-to-top() { view.content-y = 0px; }
+    public function scroll-results-to-row(index: int) { view.content-y = -index * root.row-height; }
+    public function restore-results-scroll(previous-y: length, row-delta: int) {
+        view.content-y = previous-y - row-delta * root.row-height;
+    }
     public function reveal-row(index:int) {
         view.content-y=min(-index * root.row-height + view.visible-height - root.row-height,
             max(-index * root.row-height, view.content-y));
@@ -522,6 +705,10 @@ export component MainWindow inherits Window {
                                 width: col.shown ? col.width : 0px;
                                 label: col.label;
                                 numeric: i == 2;
+                                preview-actions: i == 0 && root.content-previews;
+                                preview-actions-enabled: root.result-row-count > 0;
+                                ko: root.ko;
+                                set-previews(expand) => { root.set-all-previews(expand); }
                                 sort => { root.sorting(i); }
                                 resize(delta) => { root.resizing(i, delta); }
                             }
@@ -532,7 +719,7 @@ export component MainWindow inherits Window {
                         vertical-stretch: 1;
                         clip: true;
                         view := ListView {
-                            for row in root.rows: Rectangle {
+                            for row[visual-index] in root.rows: Rectangle {
                                 width: max(view.visible-width, root.columns-width);
                                 height: root.row-height;
                                 private property <bool> selected: !row.preview && (root.plain-selection ? root.current == row.file-index : row.selected);
@@ -621,36 +808,68 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                if row.expandable: Rectangle {
-                                    x: 7px; y: 4px; width: 22px; height: parent.height - 8px;
-                                    border-radius: 4px;
-                                    background: expand-touch.has-hover ? SearchPalette.blue-tint : transparent;
-                                    accessible-role: button;
-                                    accessible-label: row.expanded ? (root.ko ? "일치 줄 접기" : "Collapse matching lines")
-                                        : (root.ko ? "일치 줄 펼치기" : "Expand matching lines");
-                                    accessible-action-default => { root.toggle-preview(row.file-index); }
-                                    Path {
-                                        x: 6px; y: 6px; width: 10px; height: 10px;
-                                        viewbox-width: 10; viewbox-height: 10;
-                                        commands: row.expanded ? "M 2 4 L 5 7 L 8 4" : "M 4 2 L 7 5 L 4 8";
-                                        fill: transparent; stroke: SearchPalette.ink; stroke-width: 1.4px;
-                                    }
-                                    expand-touch := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { keys.focus(); root.toggle-preview(row.file-index); }
-                                    }
+                                if row.expandable: PreviewToggle {
+                                    x: 7px; y: 4px; height: parent.height - 8px;
+                                    ko: root.ko;
+                                    expanded: row.expanded;
+                                    toggle => { keys.focus(); root.toggle-preview(row.file-index); }
                                 }
-                                if row.preview: ElidedText {
+                                if row.preview: preview-line := Text {
                                     x: 55px; y: 0px;
                                     width: max(0px, min(parent.width, view.visible-width) - self.x - 12px);
                                     height: parent.height;
                                     vertical-alignment: center;
-                                    visible-width: max(0px, min(self.absolute-position.x + self.width, view.absolute-position.x + view.visible-width)
+                                    private property <length> visible-width: max(0px, min(self.absolute-position.x + self.width, view.absolute-position.x + view.visible-width)
                                         - max(self.absolute-position.x, view.absolute-position.x));
-                                    show-tooltip: true;
+                                    overflow: elide;
                                     color: SearchPalette.ink;
-                                    text: row.preview-text;
+                                    text: row.preview-text != "" ? row.preview-text
+                                        : (root.ko ? "일치 줄 검색 중…" : "Searching for matching lines…");
+                                    changed text => {
+                                        if root.tooltip-row == visual-index && root.tooltip-text != row.preview-text {
+                                            root.hide-preview-tooltip();
+                                        }
+                                    }
+                                    TouchArea {
+                                        enabled: row.preview-text != "" && preview-line.preferred-width > preview-line.visible-width;
+                                        changed has-hover => {
+                                            if !self.has-hover { root.leave-preview(visual-index); }
+                                        }
+                                        pointer-event(event) => {
+                                            if event.kind == PointerEventKind.move {
+                                                root.hover-preview(visual-index, row.preview-text, preview-line.preferred-width,
+                                                    self.absolute-position.x + self.mouse-x, preview-line.absolute-position.y,
+                                                    preview-line.absolute-position.y + preview-line.height);
+                                            }
+                                            if event.kind == PointerEventKind.down && root.tooltip-row == visual-index {
+                                                root.hide-preview-tooltip();
+                                            }
+                                        }
+                                    }
                                 }
+                            }
+                        }
+                        if root.sticky-preview.row.expanded: Rectangle {
+                            x: 0px;
+                            y: min(0px, view.content-y + (root.sticky-preview.next - 1) * root.row-height);
+                            width: view.visible-width;
+                            height: root.row-height;
+                            visible: view.content-y + root.sticky-preview.first * root.row-height < 0px;
+                            background: SearchPalette.surface;
+                            Rectangle { y: parent.height - 1px; height: 1px; background: SearchPalette.line; }
+                            Image { x: 31px; width: 16px; height: 16px; source: root.sticky-preview.row.icon; image-fit: contain; }
+                            ElidedText {
+                                x: 55px; width: max(0px, parent.width - self.x - 12px); height: parent.height;
+                                text: root.sticky-preview.row.name;
+                                color: SearchPalette.ink;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            PreviewToggle {
+                                x: 7px; y: 4px; height: parent.height - 8px;
+                                ko: root.ko;
+                                expanded: true;
+                                toggle => { keys.focus(); root.toggle-preview(root.sticky-preview.row.file-index); }
                             }
                         }
                         keys := FocusScope {
@@ -898,6 +1117,18 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
+
+    preview-tooltip := PreviewTooltip {
+        z: 100;
+        visible: root.tooltip-open && !root.settings;
+        text: root.tooltip-text;
+        text-width: root.tooltip-text-width;
+        pointer-x: root.tooltip-pointer-x;
+        row-top: root.tooltip-row-top;
+        row-bottom: root.tooltip-row-bottom;
+        window-width: root.width;
+        window-height: root.height;
     }
 
     mcp-popup := PopupWindow {
