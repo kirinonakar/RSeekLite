@@ -283,8 +283,7 @@ impl Query {
                 emit(id, Some(lines))
             });
         }
-        if self.options.allow_root.is_none()
-            && let Some(query) = search_cache::Names::query(&self.text, &self.options)
+        if let Some(query) = search_cache::Names::query(&self.text, &self.options)
             && let Some(view) = cache.view(&self.db, self.path.clone(), c)
             && view.stream(&self.db, &query, &self.options, &cancel, 48, end, |id| {
                 emit(id, None)
@@ -326,7 +325,7 @@ fn index_status(c: &Config, root: Option<&SearchRoot>) -> Result<Value> {
                     status["detail"] = json!("No index coverage for --allow-root");
                     return Ok(status);
                 }
-                search::folder_candidates(&db, &root.path, |_| {
+                search::folder_candidates(&db, &root.path, false, |_| {
                     records += 1;
                     Ok(())
                 })?;

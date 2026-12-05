@@ -63,7 +63,7 @@ chcp 65001 >nul
 
 RSeekLite writes UTF-8 to a pipe. In PowerShell sessions that use another console encoding, run `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` before piping filenames or JSON with non-ASCII text.
 
-`--rg` searches each line with a regular expression and prints `path:line:text`. Add `--ignore-case` (`-i`) to ignore case, or `--json` to include `matches` with `line_number` and `text` on each matching file. `--limit` counts files. For Office and PDF, line numbers refer to the extracted text.
+`--rg` searches each line with a regular expression and prints `path:line:text`. Add `--ignore-case` (`-i`) to ignore case, or `--json` to include `matches` with `line_number` and `text` on each matching file. It searches the entire line and returns up to 256 KiB of its text, marking shortened lines with `…` in plain output and `truncated: true` in JSON. `--limit` counts files. For Office and PDF, line numbers refer to the extracted text.
 
 Content searches default to `--types all`, including plain text, Office documents, and PDFs with a text layer. Use `--types text`, `office`, or `pdf`, or pass an extension list with `--ext` to narrow the search.
 

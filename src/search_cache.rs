@@ -183,15 +183,60 @@ impl View {
         if !self.base.prepare_query_paths(query, options) {
             return Ok(false);
         }
+        let filter = Predicate::new(query, options);
+        let root_folder = options.allow_root.as_ref().filter(|_| {
+            options.folder.is_none() && query.narrow.is_none() && filter.initials.is_none()
+        });
+        let mut root_membership = if let Some(root) = &options.allow_root
+            && root_folder.is_none()
+        {
+            let anchors = index::scope_roots(db, &root.path)?
+                .into_iter()
+                .map(|(id, _)| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            if anchors.is_empty() {
+                return Ok(true);
+            }
+            // Check indexed ancestry only for result candidates. This uses the
+            // same directory anchors as the SQL plan, even on case-sensitive volumes.
+            Some(db.prepare_cached(&format!(
+                "WITH RECURSIVE ancestors(id) AS (
+                    VALUES(?1)
+                    UNION SELECT f.parent FROM ancestors a JOIN files f ON f.id=a.id WHERE f.parent!=0
+                )
+                SELECT EXISTS(SELECT 1 FROM ancestors WHERE id IN ({anchors}))"
+            ))?)
+        } else {
+            None
+        };
         let mut remaining = limit.unwrap_or(u64::MAX);
+        let mut parents = HashMap::new();
         let mut send = |id| {
+            if let Some(root) = &options.allow_root {
+                if let Some(membership) = &mut root_membership
+                    && !membership.query_row([id], |row| row.get::<_, bool>(0))?
+                {
+                    return Ok(true);
+                }
+                if parents.len() >= 1024 {
+                    parents.clear();
+                }
+                let path = search::page_path(db, id, &mut parents)?;
+                if root.resolve(&path).is_err() {
+                    return Ok(true);
+                }
+            }
             emit(id)?;
             remaining -= 1;
             Ok::<_, anyhow::Error>(remaining > 0)
         };
-        let filter = Predicate::new(query, options);
         let (base, delta) = if let Some(folder) = &options.folder {
-            self.collect_folder(db, folder, &filter, cancel)?
+            self.collect_folder(db, folder, false, &filter, cancel)?
+        } else if let Some(root) = root_folder {
+            // Broad searches can visit just the indexed subtree. Selective terms
+            // can use the mapped filename scan below without a per-row SQL lookup.
+            self.collect_folder(db, &root.path, true, &filter, cancel)?
         } else {
             let shadowed = self
                 .overlay
@@ -241,7 +286,8 @@ impl View {
             return Ok(true);
         }
         if options.sort == "path"
-            && (base.len() > 16_384 || (delta.is_empty() && self.base.prefixes.get().is_none()))
+            && (base.len() > 16_384
+                || (base.len() > 1 && delta.is_empty() && self.base.prefixes.get().is_none()))
             && let Some(order) = self.base.path_order()
         {
             if !delta.is_empty() && !self.base.prepare_prefixes() {
@@ -321,6 +367,7 @@ impl View {
         &self,
         db: &Connection,
         folder: &std::path::Path,
+        include_folder: bool,
         filter: &Predicate<'_>,
         cancel: &AtomicBool,
     ) -> Result<(Vec<u32>, Vec<u32>)> {
@@ -335,7 +382,7 @@ impl View {
             return Ok((base, delta));
         }
         let mut scratch = MatchScratch::default();
-        search::folder_candidates(db, folder, |id| {
+        search::folder_candidates(db, folder, include_folder, |id| {
             ensure!(!cancel.load(Relaxed), "Cancelled");
             if let Some((names, i)) = self.find(id) {
                 let (types, output) = if std::ptr::eq(names, self.base.as_ref()) {

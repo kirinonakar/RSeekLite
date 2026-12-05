@@ -3,13 +3,17 @@ mod cache;
 mod encoding;
 mod office;
 mod pdf;
+mod stream_regex;
 mod worker;
 pub(crate) use access::{ReadPolicy, SearchRoot, absolute_path};
 use anyhow::{Result, ensure};
 use regex::bytes::{Regex, RegexBuilder};
 use std::{
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 pub const TEXT: &str = "txt md markdown log json jsonl toml yaml yml csv tsv xml html htm css ini cfg conf env rs py js jsx ts tsx c cpp h hpp cs java kt kts go rb php sh bat ps1 sql tex srt";
@@ -94,6 +98,8 @@ impl Cancellation<'_> {
 #[derive(Clone)]
 pub struct Filter {
     matcher: Regex,
+    sensitive: bool,
+    line_pattern: Arc<OnceLock<Result<stream_regex::Pattern, String>>>,
     context: usize,
     cache_mib: u32,
     access: ReadPolicy,
@@ -106,6 +112,8 @@ pub(crate) struct Scanner {
 }
 
 impl Filter {
+    const REGEX_SIZE_LIMIT: usize = 4 << 20;
+
     pub fn new(text: &str, sensitive: bool, word: bool, cache_mib: u32) -> Result<Self> {
         ensure!(
             !text.trim().is_empty() && text.len() <= 16384,
@@ -137,12 +145,28 @@ impl Filter {
         Ok(Self {
             matcher: RegexBuilder::new(pattern)
                 .case_insensitive(!sensitive)
-                .size_limit(4 << 20)
+                .size_limit(Self::REGEX_SIZE_LIMIT)
                 .build()?,
+            sensitive,
+            line_pattern: Arc::default(),
             context,
             cache_mib,
             access: ReadPolicy::default(),
         })
+    }
+
+    fn line_pattern(&self) -> Result<&stream_regex::Pattern> {
+        self.line_pattern
+            .get_or_init(|| {
+                stream_regex::Pattern::new(
+                    self.matcher.as_str(),
+                    self.sensitive,
+                    Self::REGEX_SIZE_LIMIT,
+                )
+                .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))
     }
 
     pub(crate) fn with_access(mut self, access: ReadPolicy) -> Self {
@@ -196,7 +220,21 @@ struct Lines<'a> {
     matcher: Regex,
     alternatives: &'a [Filter],
     pending: Vec<u8>,
+    long_line: Option<LongLine>,
+    streams: Vec<stream_regex::StreamMatch<'a>>,
+    lookahead: usize,
+    window_start: usize,
 }
+
+struct LongLine {
+    preview: String,
+    matched: bool,
+}
+
+const MAX_LINE_TEXT: usize = 256 << 10;
+// One extra byte lets a preview trim an incomplete UTF-8 character or a CR.
+const MAX_PENDING_LINE: usize = MAX_LINE_TEXT + 1;
+const LOOKBEHIND: usize = 4;
 
 impl Lines<'_> {
     fn reset(&mut self) {
@@ -204,38 +242,78 @@ impl Lines<'_> {
         self.number = 0;
         self.bytes = 0;
         self.pending.clear();
+        self.long_line = None;
+        self.window_start = 0;
     }
 
     fn chunk(&mut self, mut bytes: &[u8], eof: bool) -> bool {
         while let Some(end) = memchr::memchr(b'\n', bytes) {
-            let line = &bytes[..end];
-            let stop = if self.pending.is_empty() {
-                self.visit(line)
-            } else {
-                self.flush(line)
-            };
-            if stop {
+            if self.line_part(&bytes[..end], true) {
                 return true;
             }
             bytes = &bytes[end + 1..];
         }
-        if eof {
-            if self.pending.is_empty() {
-                return !bytes.is_empty() && self.visit(bytes);
-            }
-            return self.flush(bytes);
+        if bytes.is_empty() && self.pending.is_empty() && self.long_line.is_none() {
+            return false;
         }
-        self.pending.extend_from_slice(bytes);
-        false
+        self.line_part(bytes, eof)
     }
 
-    fn flush(&mut self, bytes: &[u8]) -> bool {
-        let mut line = std::mem::take(&mut self.pending);
-        line.extend_from_slice(bytes);
-        let stop = self.visit(&line);
-        line.clear();
-        self.pending = line;
+    fn line_part(&mut self, mut bytes: &[u8], end_of_line: bool) -> bool {
+        if end_of_line && self.pending.is_empty() && bytes.len() <= MAX_PENDING_LINE {
+            return self.visit(bytes);
+        }
+        let mut pending = std::mem::take(&mut self.pending);
+        while bytes.len() > MAX_PENDING_LINE - pending.len() {
+            let room = MAX_PENDING_LINE - pending.len();
+            pending.extend_from_slice(&bytes[..room]);
+            bytes = &bytes[room..];
+            if self.long_line.is_none() {
+                self.long_line = Some(LongLine {
+                    preview: self.preview(&pending).0,
+                    matched: false,
+                });
+                for stream in &mut self.streams {
+                    stream.reset();
+                }
+            }
+            let end = pending.len() - self.lookahead;
+            self.scan_window(&pending, end);
+            if self.cancel.check().is_err() {
+                return true;
+            }
+            pending.copy_within(end - LOOKBEHIND.., 0);
+            pending.truncate(self.lookahead + LOOKBEHIND);
+            self.window_start = LOOKBEHIND;
+        }
+        pending.extend_from_slice(bytes);
+        let stop = if !end_of_line {
+            false
+        } else if self.long_line.is_some() {
+            let line = pending.strip_suffix(b"\r").unwrap_or(&pending);
+            // Test the last byte boundary as well so end anchors see the true line ending.
+            self.scan_window(line, line.len() + 1);
+            let line = self.long_line.take().unwrap();
+            self.window_start = 0;
+            self.number += 1;
+            line.matched && self.record(line.preview, true)
+        } else {
+            self.visit(&pending)
+        };
+        if end_of_line {
+            pending.clear();
+        }
+        self.pending = pending;
         stop
+    }
+
+    fn scan_window(&mut self, bytes: &[u8], end: usize) {
+        let line = self.long_line.as_mut().unwrap();
+        line.matched = line.matched
+            || self
+                .streams
+                .iter_mut()
+                .any(|stream| stream.matches(bytes, self.window_start..end, self.cancel));
     }
 
     fn visit(&mut self, line: &[u8]) -> bool {
@@ -252,12 +330,14 @@ impl Lines<'_> {
         {
             return false;
         }
-        if self.matches.lines.len() == self.limits.count || self.bytes == self.limits.total_bytes {
-            self.matches.truncated = true;
-            return true;
-        }
+        let (text, truncated) = self.preview(line);
+        self.record(text, truncated)
+    }
+
+    fn preview(&self, line: &[u8]) -> (String, bool) {
         let end = line
             .len()
+            .min(MAX_LINE_TEXT)
             .min(self.limits.line_bytes)
             .min(self.limits.total_bytes - self.bytes);
         // A byte limit can land inside a UTF-8 scalar.
@@ -265,7 +345,17 @@ impl Lines<'_> {
         while boundary > 0 && line.get(boundary).is_some_and(|b| *b & 0xc0 == 0x80) {
             boundary -= 1;
         }
-        let text = String::from_utf8_lossy(&line[..boundary]).into_owned();
+        (
+            String::from_utf8_lossy(&line[..boundary]).into_owned(),
+            end < line.len(),
+        )
+    }
+
+    fn record(&mut self, text: String, truncated: bool) -> bool {
+        if self.matches.lines.len() == self.limits.count || self.bytes == self.limits.total_bytes {
+            self.matches.truncated = true;
+            return true;
+        }
         self.bytes = self
             .bytes
             .saturating_add(text.len())
@@ -273,7 +363,7 @@ impl Lines<'_> {
         self.matches.lines.push(MatchLine {
             line_number: self.number,
             text,
-            truncated: end < line.len(),
+            truncated,
         });
         false
     }
@@ -307,15 +397,30 @@ impl Scanner {
         limits: LineLimits,
         alternatives: &[Filter],
     ) -> Result<LineMatches> {
+        cancel.check()?;
+        let filter = self.filter.clone();
+        let streams = std::iter::once(&filter)
+            .chain(alternatives)
+            .map(|filter| Ok(stream_regex::StreamMatch::new(filter.line_pattern()?)))
+            .collect::<Result<Vec<_>>>()?;
+        let lookahead = streams
+            .iter()
+            .map(|stream| stream.pattern.lookahead())
+            .max()
+            .unwrap_or(5);
         let mut lines = Lines {
             matches: LineMatches::default(),
             limits,
             number: 0,
             bytes: 0,
             cancel,
-            matcher: self.filter.matcher.clone(),
+            matcher: filter.matcher.clone(),
             alternatives,
             pending: Vec::new(),
+            long_line: None,
+            streams,
+            lookahead,
+            window_start: 0,
         };
         let result = self.scan(p, exclude_hidden, cancel, Some(&mut lines), false);
         cancel.check()?;

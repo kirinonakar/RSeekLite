@@ -4027,7 +4027,7 @@ dependencies = [
 
 [[package]]
 name = "rseeklite"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4042,6 +4042,7 @@ dependencies = [
  "memmap2",
  "notify",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "roxmltree",
  "rusqlite",

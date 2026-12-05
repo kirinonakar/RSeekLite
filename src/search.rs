@@ -768,6 +768,7 @@ fn scope_directories_from(name: &str, roots: &str, source: &str) -> String {
 pub(crate) fn folder_candidates(
     db: &Connection,
     folder: &Path,
+    include_folder: bool,
     mut visit: impl FnMut(i64) -> Result<()>,
 ) -> Result<()> {
     let roots = index::scope_roots(db, folder)?;
@@ -786,7 +787,7 @@ pub(crate) fn folder_candidates(
     );
     let nested = roots
         .iter()
-        .filter(|(_, include)| *include)
+        .filter(|(_, nested)| include_folder || *nested)
         .map(|(id, _)| id.to_string())
         .collect::<Vec<_>>()
         .join(",");
@@ -846,13 +847,6 @@ pub fn plan_cancellable(
         None
     };
     let mut cond = c.expression(&expr)?;
-    if let Some(root) = &opt.allow_root {
-        let allowed = root.clone();
-        let function =
-            c.text_function(move |value| Ok(allowed.resolve(Path::new(value.as_str()?)).is_ok()))?;
-        c.path = true;
-        cond = format!("CASE WHEN {function}({FULL_PATH}) THEN ({cond}) ELSE 0 END");
-    }
     let limit = match (limit, c.count) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -1010,6 +1004,14 @@ pub fn plan_cancellable(
         cond = format!(
             "({cond}) AND CASE WHEN (f.attr&16)!=0 THEN f.id ELSE f.parent END NOT IN (SELECT id FROM excluded_dirs)"
         );
+    }
+    if let Some(root) = &opt.allow_root {
+        let allowed = root.clone();
+        let function =
+            c.text_function(move |value| Ok(allowed.resolve(Path::new(value.as_str()?)).is_ok()))?;
+        c.path = true;
+        // Path resolution opens the file. SQLite only evaluates this arm for a match.
+        cond = format!("CASE WHEN ({cond}) THEN {function}({FULL_PATH}) ELSE 0 END");
     }
     // Materialize one reconstructed path per directory. Scanning files in rowid
     // order avoids random reads and an extra full-path temporary table per file.

@@ -379,7 +379,14 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     let path = search::page_path(&db, id, &mut parents)?;
                     if let Some(lines) = lines {
                         for line in lines.lines {
-                            writeln!(w, "{}:{}:{}", path.display(), line.line_number, line.text)?;
+                            let suffix = if line.truncated { "…" } else { "" };
+                            writeln!(
+                                w,
+                                "{}:{}:{}{suffix}",
+                                path.display(),
+                                line.line_number,
+                                line.text
+                            )?;
                         }
                     } else {
                         writeln!(w, "{}", path.display())?;

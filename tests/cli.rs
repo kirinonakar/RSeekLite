@@ -592,10 +592,26 @@ fn mcp_allow_root_bounds_search_and_status_even_with_an_indexed_junction() {
     fs::create_dir(&stale).unwrap();
     fs::write(allowed.join("inside.txt"), "boundary phrase").unwrap();
     fs::write(outside.join("inside.txt"), "boundary phrase").unwrap();
+    fs::write(outside.join("a-inside.txt"), "boundary phrase").unwrap();
     fs::write(outside.join("list.txt"), "inside.txt").unwrap();
     fs::write(stale.join("list.txt"), "inside.txt").unwrap();
+    fs::write(stale.join("a-inside.txt"), "boundary phrase").unwrap();
     ok(&home, &["--reindex"]);
+    let compact = ok(&home, &["--compact-index"]);
+    let database = Path::new(compact["database"].as_str().unwrap());
+    assert!(
+        fs::read_dir(database.parent().unwrap())
+            .unwrap()
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".db.search-v")
+            })
+    );
     fs::remove_file(stale.join("list.txt")).unwrap();
+    fs::remove_file(stale.join("a-inside.txt")).unwrap();
     fs::remove_dir(&stale).unwrap();
     let junction = Command::new("cmd.exe")
         .env("RSEEK_TEST_JUNCTION", &stale)
@@ -655,6 +671,17 @@ fn mcp_allow_root_bounds_search_and_status_even_with_an_indexed_junction() {
         assert_eq!(results[0]["path"], json!(allowed.join("inside.txt")));
     };
     has_only_inside(call("search_files", json!({"query":"ext:txt OR list"})));
+    for paginate in [false, true] {
+        let result = call(
+            "search_files",
+            json!({"query":"inside","sort":"name","limit":1,"paginate":paginate}),
+        );
+        has_only_inside(result);
+    }
+    has_only_inside(call(
+        "search_files",
+        json!({"query":"inside","folder":allowed,"sort":"path","limit":1}),
+    ));
     has_only_inside(call(
         "search_content",
         json!({"text":"boundary phrase","paginate":true}),
@@ -769,6 +796,42 @@ fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
         );
     }
     assert!(!cli(&home, &["--content", "[", "--rg"]).status.success());
+}
+
+#[test]
+fn rg_streams_overlong_lines_and_preserves_regex_boundaries() {
+    use serde_json::json;
+
+    let (_temp, root, home) = fixture();
+    let path = root.join("minified.json");
+    let long = format!(
+        "BEGIN {}한글 marker {} END",
+        "x".repeat((256 << 10) - 9),
+        "x".repeat(1 << 20),
+    );
+    fs::write(&path, format!("first\r\n{long}\r\nlast END")).unwrap();
+    ok(&home, &["--reindex"]);
+
+    let search = |pattern| {
+        ok(
+            &home,
+            &["--content", pattern, "--rg", "--ext", "json", "--json"],
+        )
+    };
+    let result = search(r"^BEGIN .*한글 marker.* END$|^last END$");
+    let lines = result[0]["matches"].as_array().unwrap();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["line_number"], 2);
+    assert_eq!(lines[0]["truncated"], true);
+    let preview = lines[0]["text"].as_str().unwrap();
+    assert!(preview.len() <= 256 << 10 && long.starts_with(preview));
+    assert_eq!(lines[1], json!({"line_number":3,"text":"last END"}));
+    assert_eq!(search(r"한글 marker\b")[0]["matches"], json!([&lines[0]]));
+    assert_eq!(search(r"^한글|x$|\b한글"), json!([]));
+
+    fs::write(path, format!("{long}\r")).unwrap();
+    assert_eq!(search(r" END$")[0]["matches"][0]["line_number"], 1);
+    assert_eq!(search(r" END\r$"), json!([]));
 }
 
 #[test]
