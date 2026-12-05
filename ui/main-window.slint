@@ -1,5 +1,7 @@
-import { LineEdit, Button, CheckBox, ComboBox, ListView, Palette, ScrollView, TabWidget } from "std-widgets.slint";
+import { LineEdit, Button, CheckBox, ComboBox, ListView, Palette, ScrollView } from "std-widgets.slint";
 import { SearchPalette, SearchGlyph, Glyph, SearchButton, SearchField, FilterGroup, FilterOption, FilterChip } from "search-style.slint";
+import { SettingLabel, SettingsAction, SettingsForm, SettingsTabs } from "settings-style.slint";
+
 export struct FileRow {
     name:string, path:string, size:string, date:string, icon:image, selected:bool,
     file-index:int, expandable:bool, expanded:bool, preview:bool, preview-text:string,
@@ -8,13 +10,6 @@ export struct StickyPreview { row: FileRow, first: int, next: int }
 export struct DriveChoice {path:string,excluded:bool}
 export struct FolderChoice {name:string,excluded:bool}
 export struct Column { label:string, width:length, shown:bool }
-component SettingLabel inherits Text {
-    width:170px;
-    vertical-alignment:center;
-    color:Palette.foreground;
-    overflow:elide;
-}
-
 component McpConfigText inherits Rectangle {
     in property <string> config;
     in property <bool> ko;
@@ -242,16 +237,6 @@ component Heading inherits Rectangle {
     }
 }
 
-component SettingsPage inherits VerticalLayout {
-    in property <bool> dense;
-    padding-left:16px; padding-right:16px;
-    padding-top: dense ? 6px : 12px;
-    padding-bottom: dense ? 6px : 12px;
-    spacing: dense ? 2px : 5px;
-    alignment:start;
-    @children
-}
-
 export component MainWindow inherits Window {
     title:"RSeekLite"; icon:@image-url("../app.png"); preferred-width:980px; preferred-height:620px; min-width:600px; min-height:380px;
     default-font-family:root.font-family; default-font-size:13px; background:SearchPalette.canvas;
@@ -283,11 +268,16 @@ export component MainWindow inherits Window {
         && save-button.absolute-position.y + save-button.height <= settings-footer.absolute-position.y + settings-footer.height
         && back-button.absolute-position.x + back-button.width < save-button.absolute-position.x;
     in-out property <int> settings-tab <=> settings-tabs.current-index;
+    private property <length> settings-page-height:
+        root.settings-tab == 0 ? index-page.height
+        : root.settings-tab == 1 ? appearance-page.height
+        : root.settings-tab == 2 ? behavior-page.height
+        : performance-page.height;
     out property <bool> settings-content-fits:
-        (root.settings-tab == 0 ? index-scroll.absolute-position.y + index-scroll.visible-height
-        : root.settings-tab == 1 ? appearance-end.absolute-position.y
-        : root.settings-tab == 2 ? behavior-end.absolute-position.y
-        : performance-end.absolute-position.y) <= settings-footer.absolute-position.y;
+        settings-content.visible-height > 0px
+        && settings-content.absolute-position.y + settings-content.visible-height <= settings-footer.absolute-position.y + 1px
+        && settings-content.content-height >= root.settings-page-height;
+    changed settings-tab => { settings-content.content-y = 0px; }
     callback native-theme(int);
     in-out property <string> query <=> input.text;
     in-out property <bool> body-enabled;
@@ -495,46 +485,57 @@ export component MainWindow inherits Window {
                 }
             }
 
-            Rectangle {
-                height: root.compact ? 111px : 96px;
+            filter-panel := Rectangle {
+                private property <length> group-padding: root.compact ? 8px : 10px;
+                private property <length> group-spacing: root.compact ? 7px : 9px;
+                private property <length> scope-option-spacing: 9px;
+                private property <length> horizontal-scope-width: max(
+                    body-option.preferred-width + dev-option.preferred-width + hidden-option.preferred-width,
+                    all-types.preferred-width + files-option.preferred-width + folders-option.preferred-width
+                ) + 2 * self.scope-option-spacing;
+                private property <bool> stack-scope-options: self.width < self.horizontal-scope-width
+                    + file-types.min-width + match-options.min-width
+                    + 2 * self.group-padding + 4 * self.group-spacing + 2px;
+
+                height: self.stack-scope-options ? 111px : 96px;
                 border-radius: 9px;
                 border-width: 1px;
                 border-color: SearchPalette.line;
                 background: SearchPalette.surface;
                 HorizontalLayout {
-                    padding: root.compact ? 8px : 10px;
-                    spacing: root.compact ? 7px : 9px;
+                    padding: filter-panel.group-padding;
+                    spacing: filter-panel.group-spacing;
                     FilterGroup {
                         title: root.ko ? "검색 범위" : "Search scope";
                         glyph: SearchGlyph.layers;
-                        horizontal-stretch: 4;
+                        horizontal-stretch: 0;
                         FlexboxLayout {
                             flex-wrap: no-wrap;
-                            flex-direction: root.compact ? row : column;
+                            flex-direction: filter-panel.stack-scope-options ? row : column;
                             alignment: start;
                             cross-axis-alignment: start;
                             spacing: 6px;
                             FlexboxLayout {
                                 flex-wrap: no-wrap;
-                                flex-direction: root.compact ? column : row;
+                                flex-direction: filter-panel.stack-scope-options ? column : row;
                                 alignment: start;
                                 cross-axis-alignment: start;
-                                spacing-horizontal: 9px;
-                                FilterOption { text: root.ko ? "본문 검색" : "File contents"; checked <=> root.body-enabled; toggled => { root.filter-search(false); } }
-                                FilterOption {
+                                spacing-horizontal: filter-panel.scope-option-spacing;
+                                body-option := FilterOption { text: root.ko ? "본문 검색" : "File contents"; checked <=> root.body-enabled; toggled => { root.filter-search(false); } }
+                                dev-option := FilterOption {
                                     text: root.ko ? "개발 폴더 제외" : "Skip dev folders";
                                     checked <=> root.exclude-dev;
                                     toggled => { root.filter-search(false); }
                                     Tooltip { text: root.development-folders; }
                                 }
-                                FilterOption { text: root.ko ? "숨김 파일 제외" : "Skip hidden"; checked <=> root.exclude-hidden; toggled => { root.filter-search(false); } }
+                                hidden-option := FilterOption { text: root.ko ? "숨김 파일 제외" : "Skip hidden"; checked <=> root.exclude-hidden; toggled => { root.filter-search(false); } }
                             }
                             FlexboxLayout {
                                 flex-wrap: no-wrap;
-                                flex-direction: root.compact ? column : row;
+                                flex-direction: filter-panel.stack-scope-options ? column : row;
                                 alignment: start;
                                 cross-axis-alignment: start;
-                                spacing-horizontal: 9px;
+                                spacing-horizontal: filter-panel.scope-option-spacing;
                                 all-types := FilterOption {
                                     text: root.ko ? "모두" : "All";
                                     checked: true;
@@ -552,13 +553,13 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                FilterOption { text: root.ko ? "파일" : "Files"; checked <=> root.filter-files; toggled => { root.filter-search(false); } }
-                                FilterOption { text: root.ko ? "폴더" : "Folders"; checked <=> root.filter-folders; toggled => { root.filter-search(false); } }
+                                files-option := FilterOption { text: root.ko ? "파일" : "Files"; checked <=> root.filter-files; toggled => { root.filter-search(false); } }
+                                folders-option := FilterOption { text: root.ko ? "폴더" : "Folders"; checked <=> root.filter-folders; toggled => { root.filter-search(false); } }
                             }
                         }
                     }
                     Rectangle { width: 1px; background: SearchPalette.divider; }
-                    FilterGroup {
+                    file-types := FilterGroup {
                         title: root.ko ? "파일 유형" : "File type";
                         glyph: SearchGlyph.file;
                         horizontal-stretch: 3;
@@ -580,7 +581,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     Rectangle { width: 1px; background: SearchPalette.divider; }
-                    FilterGroup {
+                    match-options := FilterGroup {
                         title: root.ko ? "추가 조건" : "Match options";
                         glyph: SearchGlyph.sliders;
                         horizontal-stretch: 3;
@@ -888,183 +889,272 @@ export component MainWindow inherits Window {
             }
         }
         Rectangle {
-            visible:root.settings;
-            x:0px; y:0px;
-            width:pane.width; height:pane.height;
-            settings-tabs := TabWidget {
-                x:0px; y:0px;
-                width:parent.width;
-                height:max(0px,parent.height - settings-footer.height);
+            visible: root.settings;
+            x: 0px; y: 0px;
+            width: pane.width; height: pane.height;
+            background: SearchPalette.canvas;
 
-                index-tab := Tab {
-                    title:root.ko?"색인":"Index";
-                    index-scroll := ScrollView {
-                        horizontal-scrollbar-policy: always-off;
-                        content-width: self.visible-width;
-                        content-height: max(self.visible-height, index-page.height);
-                        index-page := SettingsPage {
-                            y: 0px;
-                            width: index-scroll.visible-width;
-                            height: self.min-height;
-                            dense: root.short;
-                            Text { text: root.ko ? "드라이브" : "Drives"; color: Palette.foreground; font-weight: 600; }
-                            CheckBox{text:root.ko?"연결된 드라이브 전체 색인":"Index connected drives";checked<=>root.all-drives;}
-                            Text{text:root.ko?"제외할 드라이브":"Excluded drives";color:Palette.foreground;}
-                            for row in Math.ceil(root.drive-choices.length / 7.0): HorizontalLayout {
-                                alignment:start; spacing:4px;
-                                for col in 7: Rectangle {
-                                    width:68px; height:32px;
-                                    property <int> drive-index:row * 7 + col;
-                                    if self.drive-index < root.drive-choices.length: CheckBox {
-                                        text:root.drive-choices[parent.drive-index].path;
-                                        checked:root.drive-choices[parent.drive-index].excluded;
-                                        toggled=>{root.drive-choices[parent.drive-index].excluded=self.checked;}
-                                    }
-                                }
+            settings-tabs := SettingsTabs {
+                x: 0px; y: 0px;
+                width: parent.width;
+                dense: root.short;
+                labels: root.ko ? ["색인", "화면", "동작", "성능"] : ["Index", "Appearance", "Behavior", "Performance"];
+            }
+
+            settings-content := ScrollView {
+                x: 0px;
+                y: settings-tabs.height;
+                width: parent.width;
+                height: max(0px, settings-footer.y - self.y);
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, root.settings-page-height);
+
+                index-page := SettingsForm {
+                    x: 0px;
+                    y: 0px;
+                    visible: root.settings-tab == 0;
+                    width: settings-content.visible-width;
+                    height: self.min-height;
+                    dense: root.short;
+                    accessible-role: tab-panel;
+                    accessible-label: settings-tabs.labels[0];
+                    Text { text: root.ko ? "드라이브" : "Drives"; color: SearchPalette.ink; font-weight: 600; }
+                    CheckBox{text:root.ko?"연결된 드라이브 전체 색인":"Index connected drives";checked<=>root.all-drives;}
+                    Text{text:root.ko?"제외할 드라이브":"Excluded drives";color:SearchPalette.ink;}
+                    for row in Math.ceil(root.drive-choices.length / 7.0): HorizontalLayout {
+                        alignment:start; spacing:4px;
+                        for col in 7: Rectangle {
+                            width:68px; height:32px;
+                            property <int> drive-index:row * 7 + col;
+                            if self.drive-index < root.drive-choices.length: CheckBox {
+                                text:root.drive-choices[parent.drive-index].path;
+                                checked:root.drive-choices[parent.drive-index].excluded;
+                                toggled=>{root.drive-choices[parent.drive-index].excluded=self.checked;}
                             }
-                            Rectangle { height: 1px; background: SearchPalette.divider; }
-                            Text { text: root.ko ? "색인 설정" : "Index settings"; color: Palette.foreground; font-weight: 600; }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                SettingLabel { text: root.ko ? "제외 경로/이름" : "Excluded paths/names"; }
-                                LineEdit {
-                                    text <=> root.excludes;
-                                    placeholder-text: "c:\\temp | c:\\tmp | temp | pagefile.sys";
-                                    horizontal-stretch: 1;
-                                }
+                        }
+                    }
+                    Rectangle { height: 1px; background: SearchPalette.line; }
+                    Text { text: root.ko ? "색인 설정" : "Index settings"; color: SearchPalette.ink; font-weight: 600; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SettingLabel { text: root.ko ? "제외 경로/이름" : "Excluded paths/names"; }
+                        LineEdit {
+                            text <=> root.excludes;
+                            placeholder-text: "c:\\temp | c:\\tmp | temp | pagefile.sys";
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    Text{text:root.ko?"색인에서 제외할 개발 폴더":"Development folders to exclude";color:SearchPalette.ink;}
+                    for row in Math.ceil(root.folder-choices.length / 7.0): HorizontalLayout {
+                        alignment:start; spacing:4px;
+                        for col in 7: Rectangle {
+                            width:col == 2 ? 122px : 65px;
+                            height:26px;
+                            property <int> folder-index:row * 7 + col;
+                            if self.folder-index < root.folder-choices.length: CheckBox {
+                                text:root.folder-choices[parent.folder-index].name;
+                                checked:root.folder-choices[parent.folder-index].excluded;
+                                toggled=>{root.folder-choices[parent.folder-index].excluded=self.checked;}
                             }
-                            Text{text:root.ko?"색인에서 제외할 개발 폴더":"Development folders to exclude";color:Palette.foreground;}
-                            for row in Math.ceil(root.folder-choices.length / 7.0): HorizontalLayout {
-                                alignment:start; spacing:4px;
-                                for col in 7: Rectangle {
-                                    width:col == 2 ? 122px : 65px;
-                                    height:26px;
-                                    property <int> folder-index:row * 7 + col;
-                                    if self.folder-index < root.folder-choices.length: CheckBox {
-                                        text:root.folder-choices[parent.folder-index].name;
-                                        checked:root.folder-choices[parent.folder-index].excluded;
-                                        toggled=>{root.folder-choices[parent.folder-index].excluded=self.checked;}
-                                    }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                SettingLabel { text: root.ko ? "색인 저장 폴더" : "Index folder"; }
-                                LineEdit { text <=> root.store-path; horizontal-stretch: 1; }
-                                Button {
-                                    text: root.ko ? "열기" : "Open";
-                                    clicked => { root.action("open-index-folder"); }
-                                }
-                                Button {
-                                    text: root.ko ? "찾아보기…" : "Browse…";
-                                    clicked => { root.action("pick-index-folder"); }
-                                }
-                            }
-                            HorizontalLayout {alignment:start;spacing:12px;
-                                CheckBox{text:root.ko?"크기":"Size";checked<=>root.sizes;}
-                                CheckBox{text:root.ko?"수정 날짜":"Modified";checked<=>root.dates;}
-                                CheckBox{text:root.ko?"속성":"Attributes";checked<=>root.attrs;}
-                            }
-                            CheckBox{text:root.ko?"검색 가속 (색인 용량 증가)":"Accelerate search (larger index)";checked<=>root.grams;}
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SettingLabel { text: root.ko ? "색인 저장 폴더" : "Index folder"; }
+                        LineEdit { text <=> root.store-path; horizontal-stretch: 1; }
+                        Button {
+                            text: root.ko ? "열기" : "Open";
+                            clicked => { root.action("open-index-folder"); }
+                        }
+                        Button {
+                            text: root.ko ? "찾아보기…" : "Browse…";
+                            clicked => { root.action("pick-index-folder"); }
+                        }
+                    }
+                    HorizontalLayout {alignment:start;spacing:12px;
+                        CheckBox{text:root.ko?"크기":"Size";checked<=>root.sizes;}
+                        CheckBox{text:root.ko?"수정 날짜":"Modified";checked<=>root.dates;}
+                        CheckBox{text:root.ko?"속성":"Attributes";checked<=>root.attrs;}
+                    }
+                }
+
+                appearance-page := SettingsForm {
+                    x: 0px;
+                    y: 0px;
+                    visible: root.settings-tab == 1;
+                    width: settings-content.visible-width;
+                    height: self.min-height;
+                    dense: root.short;
+                    accessible-role: tab-panel;
+                    accessible-label: settings-tabs.labels[1];
+                    HorizontalLayout {
+                        spacing: 10px;
+                        SettingLabel { text: root.ko ? "언어" : "Language"; }
+                        ComboBox {
+                            model: root.ko ? ["Windows 표시 언어", "한국어", "English"] : ["Windows language", "한국어", "English"];
+                            current-index <=> root.language;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        SettingLabel { text: root.ko ? "테마" : "Theme"; }
+                        ComboBox {
+                            model: root.ko ? ["시스템 설정 따름", "라이트", "다크"] : ["System", "Light", "Dark"];
+                            current-index <=> root.theme;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        SettingLabel { text: root.ko ? "폰트" : "Font"; }
+                        ComboBox { model: root.font-choices; current-index <=> root.font-choice; horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 14px;
+                        for col[i] in root.columns: CheckBox {
+                            text: col.label;
+                            checked: col.shown;
+                            enabled: i != 0;
+                            toggled => { root.action("column-" + i); }
                         }
                     }
                 }
 
-                appearance-tab := Tab {
-                    title:root.ko?"화면":"Appearance";
-                    SettingsPage {
-                        dense: root.short;
-                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"언어":"Language";}
-                            ComboBox{model:root.ko?["Windows 표시 언어","한국어","English"]:["Windows language","한국어","English"];current-index<=>root.language;horizontal-stretch:1;}
+                behavior-page := SettingsForm {
+                    x: 0px;
+                    y: 0px;
+                    visible: root.settings-tab == 2;
+                    width: settings-content.visible-width;
+                    height: self.min-height;
+                    dense: root.short;
+                    accessible-role: tab-panel;
+                    accessible-label: settings-tabs.labels[2];
+                    HorizontalLayout {
+                        spacing: 10px;
+                        hotkey-label := SettingLabel { text: root.ko ? "전역 단축키" : "Global hotkey"; }
+                        LineEdit {
+                            text <=> root.hotkey;
+                            accessible-label: hotkey-label.text;
+                            height: root.short ? 32px : 36px;
+                            font-size: 14px;
+                            horizontal-stretch: 1;
                         }
-                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"테마":"Theme";}
-                            ComboBox{model:root.ko?["시스템 설정 따름","라이트","다크"]:["System","Light","Dark"];current-index<=>root.theme;horizontal-stretch:1;}
-                        }
-                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"폰트":"Font";}
-                            ComboBox{model:root.font-choices;current-index<=>root.font-choice;horizontal-stretch:1;}
-                        }
-                        HorizontalLayout {alignment:start;spacing:12px;
-                            for col[i] in root.columns: CheckBox{text:col.label;checked:col.shown;enabled:i!=0;toggled=>{root.action("column-"+i);}}
-                        }
-                        appearance-end := Rectangle {height:0px;}
+                    }
+                    Rectangle { height: root.short ? 2px : 5px; }
+                    VerticalLayout {
+                        spacing: root.short ? 1px : 2px;
+                        CheckBox { font-size: 14px; height: root.short ? 25px : 30px; text: root.ko ? "Windows 시작 시 트레이 자동 실행" : "Start in tray at sign-in"; checked <=> root.startup; }
+                        CheckBox { font-size: 14px; height: root.short ? 25px : 30px; text: root.ko ? "시작 시 창 숨기기" : "Start hidden"; checked <=> root.hidden-start; }
+                        CheckBox { font-size: 14px; height: root.short ? 25px : 30px; text: root.ko ? "탐색기 우클릭 메뉴 추가" : "Add File Explorer context menu"; checked <=> root.explorer-search-menu; }
+                        CheckBox { font-size: 14px; height: root.short ? 25px : 30px; text: root.ko ? "닫으면 트레이로" : "Close to tray"; checked <=> root.close-tray; }
+                        CheckBox { font-size: 14px; height: root.short ? 25px : 30px; text: root.ko ? "Esc로 트레이 이동" : "Esc to tray"; checked <=> root.esc-tray; }
+                        CheckBox { font-size: 14px; height: root.short ? 25px : 30px; text: root.ko ? "항상 위에" : "Always on top"; checked <=> root.top; }
                     }
                 }
 
-                behavior-tab := Tab {
-                    title:root.ko?"동작":"Behavior";
-                    SettingsPage {
-                        dense: root.short;
-                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"전역 단축키":"Hotkey";}LineEdit{text<=>root.hotkey;horizontal-stretch:1;}}
-                        CheckBox{text:root.ko?"Windows 시작 시 트레이 자동 실행":"Start in tray at sign-in";checked<=>root.startup;}
-                        CheckBox{text:root.ko?"시작 시 창 숨기기":"Start hidden";checked<=>root.hidden-start;}
-                        CheckBox{text:root.ko?"탐색기 우클릭 메뉴 추가":"Add File Explorer context menu";checked<=>root.explorer-search-menu;}
-                        CheckBox{text:root.ko?"닫으면 트레이로":"Close to tray";checked<=>root.close-tray;}
-                        CheckBox{text:root.ko?"Esc로 트레이 이동":"Esc to tray";checked<=>root.esc-tray;}
-                        CheckBox{text:root.ko?"항상 위에":"Always on top";checked<=>root.top;}
-                        behavior-end := Rectangle {height:0px;}
+                performance-page := SettingsForm {
+                    x: 0px;
+                    y: 0px;
+                    visible: root.settings-tab == 3;
+                    width: settings-content.visible-width;
+                    height: self.min-height;
+                    dense: root.short;
+                    accessible-role: tab-panel;
+                    accessible-label: settings-tabs.labels[3];
+                    HorizontalLayout {
+                        spacing: 10px;
+                        SettingLabel { text: root.ko ? "성능 모드" : "Performance mode"; }
+                        ComboBox {
+                            model: root.ko ? ["저메모리", "균형", "고성능"] : ["Low Memory", "Balanced", "High Performance"];
+                            current-index <=> root.mode;
+                            horizontal-stretch: 1;
+                        }
                     }
-                }
-
-                performance-tab := Tab {
-                    title:root.ko?"성능":"Performance";
-                    SettingsPage {
-                        dense: root.short;
-                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"성능 모드":"Performance mode";}
-                            ComboBox{model:root.ko?["저메모리","균형","고성능"]:["Low Memory","Balanced","High Performance"];current-index<=>root.mode;horizontal-stretch:1;}
+                    HorizontalLayout {
+                        spacing: 10px;
+                        SettingLabel { text: root.ko ? "렌더러" : "Renderer"; }
+                        ComboBox {
+                            model: root.ko ? ["소프트웨어", "GPU (OpenGL)"] : ["Software", "GPU (OpenGL)"];
+                            current-index <=> root.renderer;
+                            horizontal-stretch: 1;
                         }
-                        HorizontalLayout {spacing:8px;SettingLabel{text:root.ko?"렌더러":"Renderer";}
-                            ComboBox{model:root.ko?["소프트웨어","GPU (OpenGL)"]:["Software","GPU (OpenGL)"];current-index<=>root.renderer;horizontal-stretch:1;}
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        SettingLabel { text: root.ko ? "검색 캐시 (MiB)" : "Cache (MiB)"; }
+                        LineEdit { width: 80px; text <=> root.cache-mib; }
+                        Rectangle { horizontal-stretch: 1; }
+                        SettingLabel { text: root.ko ? "아이콘 캐시 (개)" : "Icon cache"; }
+                        LineEdit { width: 80px; text <=> root.icon-cache; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        SettingLabel { text: root.ko ? "정렬 스레드" : "Sort threads"; }
+                        LineEdit { width: 80px; text <=> root.threads; }
+                        Rectangle { horizontal-stretch: 1; }
+                        SettingLabel { text: root.ko ? "UI 유지 (초)" : "Keep UI (seconds)"; }
+                        LineEdit { width: 80px; text <=> root.retention; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        SettingLabel { text: root.ko ? "WAL 병합 (페이지)" : "WAL checkpoint (pages)"; }
+                        LineEdit { width: 80px; text <=> root.checkpoint; }
+                        Rectangle { horizontal-stretch: 1; }
+                        CheckBox {
+                            width: 262px;
+                            cross-axis-self-alignment: center;
+                            text: root.ko ? "검색 가속 (색인 용량 증가)" : "Accelerate search (larger index)";
+                            checked <=> root.grams;
                         }
-                        HorizontalLayout {spacing:8px;
-                            SettingLabel{text:root.ko?"검색 캐시 (MiB)":"Cache (MiB)";}LineEdit{width:80px;text<=>root.cache-mib;}
-                            Rectangle{horizontal-stretch:1;}
-                            SettingLabel{text:root.ko?"아이콘 캐시 (개)":"Icon cache";}LineEdit{width:80px;text<=>root.icon-cache;}
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        SettingLabel { text: root.ko ? "문서 본문 캐시 (MiB)" : "Document text cache (MiB)"; }
+                        LineEdit { width: 80px; text <=> root.document-cache-mib; }
+                        Text {
+                            text: root.ko ? "0 = 끔" : "0 = off";
+                            color: SearchPalette.muted;
+                            vertical-alignment: center;
                         }
-                        HorizontalLayout {spacing:8px;
-                            SettingLabel{text:root.ko?"정렬 스레드":"Sort threads";}LineEdit{width:80px;text<=>root.threads;}
-                            Rectangle{horizontal-stretch:1;}
-                            SettingLabel{text:root.ko?"UI 유지 (초)":"Keep UI (seconds)";}LineEdit{width:80px;text<=>root.retention;}
-                        }
-                        HorizontalLayout {spacing:8px;alignment:start;SettingLabel{text:root.ko?"WAL 병합 (페이지)":"WAL checkpoint (pages)";}LineEdit{width:80px;text<=>root.checkpoint;}}
-                        HorizontalLayout {spacing:8px;alignment:start;
-                            SettingLabel{text:root.ko?"문서 본문 캐시 (MiB, 0 = 끔)":"Document text cache (MiB, 0 = off)";}
-                            LineEdit{width:80px;text<=>root.document-cache-mib;}
-                        }
-                        performance-end := Rectangle {height:0px;}
                     }
                 }
             }
 
             settings-footer := Rectangle {
-                x:0px;
-                width:parent.width;
-                height:49px;
-                y:parent.height - self.height;
-                visible:root.settings;
-                background:Palette.alternate-background;
-                VerticalLayout {
-                    settings-divider := Rectangle {
-                        height:1px;
-                        background:Palette.border;
+                x: 0px;
+                width: parent.width;
+                height: root.short ? 51px : 57px;
+                y: parent.height - self.height;
+                visible: root.settings;
+                background: SearchPalette.canvas;
+                settings-divider := Rectangle {
+                    x: 0px; y: 0px;
+                    width: parent.width;
+                    height: 1px;
+                    background: SearchPalette.line;
+                }
+                HorizontalLayout {
+                    x: 0px; y: settings-divider.height;
+                    width: parent.width;
+                    height: parent.height - self.y;
+                    padding-left: root.short ? 16px : 24px;
+                    padding-right: self.padding-left;
+                    spacing: 8px;
+                    alignment: end;
+                    back-button := SettingsAction {
+                        cross-axis-self-alignment: center;
+                        text: root.ko ? "뒤로가기" : "Back";
+                        clicked => { root.action("cancel-settings"); }
                     }
-                    HorizontalLayout {
-                        padding-left:16px;
-                        padding-right:16px;
-                        padding-top:8px;
-                        padding-bottom:8px;
-                        spacing:8px;
-                        alignment:end;
-                        back-button := Button {
-                            min-width:88px;
-                            text:root.ko?"뒤로가기":"Back";
-                            clicked=>{root.action("cancel-settings");}
-                        }
-                        save-button := Button {
-                            min-width:104px;
-                            primary:true;
-                            text:root.ko?"설정 저장":"Save settings";
-                            clicked=>{root.save-config();}
-                        }
+                    save-button := SettingsAction {
+                        cross-axis-self-alignment: center;
+                        primary: true;
+                        text: root.ko ? "설정 저장" : "Save settings";
+                        clicked => { root.save-config(); }
                     }
                 }
             }
