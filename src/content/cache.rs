@@ -16,12 +16,30 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const PAGE_BYTES: usize = 4096;
 const BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+const BATCH_DOCUMENTS: usize = 32;
+const BATCH_BYTES: usize = 1024 * 1024;
 // The marker cannot be a legacy entry's initial text length under BODY_LIMIT_BYTES.
 const ZSTD_BODY: &[u8; 4] = b"RSZ1";
 
 pub(super) struct Cache {
     db: Connection,
     max_pages: usize,
+    pending: Vec<Entry>,
+    pending_bytes: usize,
+}
+
+struct Entry {
+    path: Vec<u8>,
+    stamp: [u8; 48],
+    body: Vec<u8>,
+    needed_pages: usize,
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        // A scanner can stop early or finish with a partial batch.
+        let _ = self.flush();
+    }
 }
 
 impl Cache {
@@ -44,14 +62,6 @@ impl Cache {
             // Assigning auto_vacuum on an existing database can write its header.
             db.execute_batch("PRAGMA page_size=4096; PRAGMA auto_vacuum=FULL;")?;
         }
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS documents (
-                id INTEGER PRIMARY KEY,
-                path BLOB NOT NULL UNIQUE,
-                stamp BLOB NOT NULL,
-                body BLOB NOT NULL
-             );",
-        )?;
         let has_access_time = |db: &Connection| {
             db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('documents') WHERE name='touched')",
@@ -61,12 +71,23 @@ impl Cache {
         };
         if !has_access_time(&db)? {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS documents (
+                    id INTEGER PRIMARY KEY,
+                    path BLOB NOT NULL UNIQUE,
+                    stamp BLOB NOT NULL,
+                    body BLOB NOT NULL,
+                    touched INTEGER NOT NULL DEFAULT 0
+                 );",
+            )?;
             if !has_access_time(&tx)? {
                 tx.execute_batch(
-                    "ALTER TABLE documents ADD COLUMN touched INTEGER NOT NULL DEFAULT 0;
-                     CREATE INDEX documents_by_access ON documents(touched);",
+                    "ALTER TABLE documents ADD COLUMN touched INTEGER NOT NULL DEFAULT 0;",
                 )?;
             }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS documents_by_access ON documents(touched);",
+            )?;
             tx.commit()?;
         }
         if page_count(&db)? > max_pages {
@@ -92,7 +113,12 @@ impl Cache {
             actual_limit == max_pages,
             "Document cache exceeds its size limit"
         );
-        Ok(Self { db, max_pages })
+        Ok(Self {
+            db,
+            max_pages,
+            pending: Vec::new(),
+            pending_bytes: 0,
+        })
     }
 
     pub(super) fn lookup(
@@ -102,6 +128,16 @@ impl Cache {
         cancel: &Cancellation<'_>,
         mut matches: impl FnMut(&[u8]) -> bool,
     ) -> Result<Option<bool>> {
+        if let Some(entry) = self
+            .pending
+            .iter()
+            .rev()
+            .find(|entry| entry.path == path && entry.stamp == stamp)
+        {
+            return self
+                .lookup_compressed(&entry.body[ZSTD_BODY.len()..], cancel, matches)
+                .map(Some);
+        }
         let mut stmt = self
             .db
             .prepare_cached("SELECT id, touched, body FROM documents WHERE path=?1 AND stamp=?2")?;
@@ -180,7 +216,7 @@ impl Cache {
         (self.max_pages * PAGE_BYTES).min(BODY_LIMIT_BYTES)
     }
 
-    pub(super) fn save(&mut self, path: &[u8], stamp: &[u8], body: &[u8]) -> Result<()> {
+    pub(super) fn save(&mut self, path: Vec<u8>, stamp: [u8; 48], body: &[u8]) -> Result<()> {
         if body.len() > self.body_limit() {
             return Ok(());
         }
@@ -191,21 +227,55 @@ impl Cache {
         if needed > self.max_pages.saturating_sub(3) {
             return Ok(());
         }
+        if self.pending.len() >= BATCH_DOCUMENTS || self.pending_bytes + body.len() > BATCH_BYTES {
+            self.flush()?;
+        }
+        self.pending_bytes += body.len();
+        self.pending.push(Entry {
+            path,
+            stamp,
+            body,
+            needed_pages: needed,
+        });
+        if self.pending.len() >= BATCH_DOCUMENTS || self.pending_bytes >= BATCH_BYTES {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM documents WHERE path=?1", [path])?;
-        loop {
-            let free = self.max_pages.saturating_sub(used_pages(&tx)?);
-            if free >= needed {
-                break;
+        {
+            let mut delete = tx.prepare_cached("DELETE FROM documents WHERE path=?1")?;
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO documents(path, stamp, body, touched) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let touched = access_bucket();
+            self.pending_bytes = 0;
+            // Multiple documents share one durable commit. Preserve the existing
+            // space accounting as pages are reused or evicted within the batch.
+            for entry in self.pending.drain(..) {
+                delete.execute([entry.path.as_slice()])?;
+                loop {
+                    let free = self.max_pages.saturating_sub(used_pages(&tx)?);
+                    if free >= entry.needed_pages {
+                        break;
+                    }
+                    evict(&tx, entry.needed_pages - free)?;
+                }
+                insert.execute(params![
+                    entry.path,
+                    entry.stamp.as_slice(),
+                    entry.body,
+                    touched
+                ])?;
             }
-            evict(&tx, needed - free)?;
         }
-        tx.execute(
-            "INSERT INTO documents(path, stamp, body, touched) VALUES (?1, ?2, ?3, ?4)",
-            params![path, stamp, body, access_bucket()],
-        )?;
         tx.commit()?;
         Ok(())
     }
@@ -335,12 +405,14 @@ mod tests {
         body.extend_from_slice(&text);
         old.execute(
             "INSERT INTO documents(path,stamp,body) VALUES (?1,?2,?3)",
-            params![b"legacy", b"stamp", body],
+            params![b"legacy", &[1u8; 48][..], body],
         )
         .unwrap();
         drop(old);
         let mut cache = Cache::open_at(&path, 256 * 1024).unwrap();
-        cache.save(b"new", b"stamp", &body).unwrap();
+        let stamp = [1; 48];
+        cache.save(b"new".to_vec(), stamp, &body).unwrap();
+        cache.flush().unwrap();
         let unset = AtomicBool::new(false);
         let cancel = Cancellation {
             request: &unset,
@@ -349,12 +421,12 @@ mod tests {
         for path in [&b"legacy"[..], &b"new"[..]] {
             assert_eq!(
                 cache
-                    .lookup(path, b"stamp", &cancel, |bytes| bytes == text)
+                    .lookup(path, &stamp, &cancel, |bytes| bytes == text)
                     .unwrap(),
                 Some(true)
             );
             assert_eq!(
-                cache.lookup(path, b"stamp", &cancel, |_| false).unwrap(),
+                cache.lookup(path, &stamp, &cancel, |_| false).unwrap(),
                 Some(false)
             );
             let stored: Vec<u8> = cache
@@ -365,6 +437,42 @@ mod tests {
                 .unwrap();
             assert!(stored.starts_with(ZSTD_BODY) && stored.len() < 80);
         }
+    }
+
+    #[test]
+    fn full_batches_and_partial_batches_are_committed() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("cache.db");
+        let mut cache = Cache::open_at(&path, 1024 * 1024).unwrap();
+        let reader = Connection::open(&path).unwrap();
+        let count = || {
+            reader
+                .query_row("SELECT count(*) FROM documents", [], |r| {
+                    r.get::<_, usize>(0)
+                })
+                .unwrap()
+        };
+        let stamp = [1; 48];
+        let body = b"\x04\x00\x00\x00text";
+        let unset = AtomicBool::new(false);
+        let cancel = Cancellation {
+            request: &unset,
+            finished: &unset,
+        };
+        cache.save(vec![0], stamp, body).unwrap();
+        assert_eq!(count(), 0);
+        assert_eq!(
+            cache
+                .lookup(&[0], &stamp, &cancel, |bytes| bytes == b"text")
+                .unwrap(),
+            Some(true)
+        );
+        for key in 1..=BATCH_DOCUMENTS {
+            cache.save(vec![key as u8], stamp, body).unwrap();
+        }
+        assert_eq!(count(), BATCH_DOCUMENTS);
+        drop(cache);
+        assert_eq!(count(), BATCH_DOCUMENTS + 1);
     }
 
     #[test]
@@ -389,8 +497,10 @@ mod tests {
             request: &unset,
             finished: &unset,
         };
+        let stamp = [1; 48];
         for key in 0..16 {
-            cache.save(&[key], b"stamp", &body).unwrap();
+            cache.save(vec![key], stamp, &body).unwrap();
+            cache.flush().unwrap();
             assert!(path.metadata().unwrap().len() <= limit as u64);
             // Give other inserts an older access bucket than the first hit.
             cache
@@ -399,31 +509,39 @@ mod tests {
                 .unwrap();
             if key == 4 {
                 assert_eq!(
-                    cache.lookup(&[0], b"stamp", &cancel, |_| true).unwrap(),
+                    cache.lookup(&[0], &stamp, &cancel, |_| true).unwrap(),
                     Some(true)
                 );
             }
         }
         drop(cache);
 
-        let cache = Cache::open_at(&path, limit).unwrap();
+        let mut cache = Cache::open_at(&path, limit).unwrap();
         let lookup = |key| {
             cache
-                .lookup(&[key], b"stamp", &cancel, |bytes| bytes == text)
+                .lookup(&[key], &stamp, &cancel, |bytes| bytes == text)
                 .unwrap()
         };
         assert_eq!(lookup(0), Some(true));
         assert_eq!(lookup(1), None);
         assert_eq!(lookup(14), Some(true));
         assert_eq!(lookup(15), Some(true));
+        for key in 16..32 {
+            cache.save(vec![key], stamp, &body).unwrap();
+        }
+        cache.flush().unwrap();
+        assert!(path.metadata().unwrap().len() <= limit as u64);
+        assert_eq!(
+            cache
+                .lookup(&[31], &stamp, &cancel, |bytes| bytes == text)
+                .unwrap(),
+            Some(true)
+        );
         drop(cache);
 
         let smaller = 64 * 1024;
         let cache = Cache::open_at(&path, smaller).unwrap();
         assert!(path.metadata().unwrap().len() <= smaller as u64);
-        assert_eq!(
-            cache.lookup(&[0], b"stamp", &cancel, |_| true).unwrap(),
-            None
-        );
+        assert_eq!(cache.lookup(&[0], &stamp, &cancel, |_| true).unwrap(), None);
     }
 }

@@ -230,6 +230,23 @@ Each search requested every matching path in ascending filename order. Wall time
 
 RSeekLite's median CLI wall time was 31% to 67% lower across the four searches. At 50,000 files its main database was 17.1% larger. The size rows report the logical sizes of the saved main database files. These results cover warmed CLI filename searches on folder indexes. [Comparison records](benchmarks/everything.jsonl)
 
+### ripgrep-all CLI content search comparison
+
+Measured on December 5, 2026 with the RSeekLite 1.0.3 x64 release build and ripgrep-all (`rga`) 0.10.9. The machine ran Windows on an Intel Core i5-13600K with the generated corpus on an NTFS Samsung SSD 860 EVO SATA drive. The mixed corpus included the PDF and DOCX fixtures plus 2,048 TXT files.
+
+Each tool ran five timed, case-sensitive literal searches per corpus and cache condition in shuffled order and returned the paths of every matching file. Empty-cache trials started each run with a new document text cache. Cache-reuse trials used the cache populated by one untimed search of the same corpus. Wall time includes CLI startup, file traversal or index lookup, any text extraction and cache I/O, and result output. RSeekLite built its filename index before timing began. The operating system file cache was left in its normal state. Every run was checked against the expected matching paths.
+
+| Corpus | Document text cache | Files | Matching paths | RSeekLite 1.0.3 median (ms) | rga 0.10.9 median (ms) |
+|---|---|---:|---:|---:|---:|
+| PDF | Empty | 128 | 12 | 175.4 | 1,439.1 |
+| PDF | Reused | 128 | 12 | 30.7 | 815.1 |
+| DOCX | Empty | 128 | 12 | 191.1 | 1,573.1 |
+| DOCX | Reused | 128 | 12 | 30.2 | 788.7 |
+| TXT, PDF, and DOCX | Empty | 2,304 | 46 | 307.7 | 2,970.7 |
+| TXT, PDF, and DOCX | Reused | 2,304 | 46 | 109.8 | 1,526.9 |
+
+Across these fixtures, rga took 8.2 to 9.7 times as long as RSeekLite with an empty cache and 13.9 to 26.6 times as long when reusing the cache.
+
 ## Build, test and distribute
 
 ```powershell

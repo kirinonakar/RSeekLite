@@ -425,7 +425,7 @@ impl Scanner {
                 && let Some(body) = body
                 && cache::file_stamp(&file) == Some(stamp)
             {
-                let _ = cache.save(&key, &stamp, &body);
+                let _ = cache.save(key, stamp, &body);
             }
             return if matched { Ok(true) } else { result };
         }
