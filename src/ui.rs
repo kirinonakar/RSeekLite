@@ -434,6 +434,20 @@ impl Rows {
         self.previews.borrow().visual_row(file)
     }
 
+    fn has_expanded_previews(&self) -> bool {
+        let count = self.count.get();
+        let previews = self.previews.borrow();
+        // Sorting can detach an expanded file until its new result page loads.
+        count > 0
+            && (previews.visual_row(count) > count
+                || previews
+                    .entries
+                    .iter()
+                    .rev()
+                    .take_while(|item| item.file.is_none())
+                    .any(|item| !item.lines.is_empty()))
+    }
+
     fn sticky_preview(&self, visual: usize) -> StickyPreview {
         let previews = self.previews.borrow();
         let (file, _) = previews.file_row(visual);
@@ -860,7 +874,9 @@ fn matching_lines_expand_without_changing_file_selection_and_follow_reordered_fi
     rows.size(2);
     rows.page(0, vec![data(1, "first.txt"), data(2, "second.txt")]);
     assert!(!rows.row_data(0).unwrap().expanded);
+    assert!(!rows.has_expanded_previews());
     let first = rows.toggle_preview(0, 1, "Loading".into()).unwrap();
+    assert!(rows.has_expanded_previews());
     let second = rows.toggle_preview(1, 2, "Loading".into()).unwrap();
     rows.finish_preview(1, &first, vec!["1: first".into(), "9: other".into()]);
     assert_eq!(rows.row_count(), 5);
@@ -881,6 +897,13 @@ fn matching_lines_expand_without_changing_file_selection_and_follow_reordered_fi
     assert!(second.load(Ordering::Relaxed));
     assert_eq!(rows.row_count(), 4);
     assert_eq!(rows.visual_row(1), 1);
+    assert!(rows.has_expanded_previews());
+    rows.replace_results(2, None, vec![(0, vec![data(2, "second.txt")])]);
+    assert_eq!(rows.row_count(), 2);
+    assert!(rows.has_expanded_previews());
+    rows.page(0, vec![data(2, "second.txt"), data(1, "first.txt")]);
+    assert!(rows.toggle_preview(1, 1, "Loading".into()).is_none());
+    assert!(!rows.has_expanded_previews());
     rows.reset();
     assert!(first.load(Ordering::Relaxed));
 }
@@ -913,6 +936,7 @@ fn bulk_preview_uses_placeholders_and_sticks_to_the_current_file_group() {
     );
     rows.set_all_previews(true);
     assert_eq!(rows.row_count(), 199_999);
+    assert!(rows.has_expanded_previews());
     assert_eq!(rows.previews.borrow().entries.len(), 1);
     assert!(matches!(
         rows.previews.borrow().file_row(1),
@@ -945,6 +969,17 @@ fn bulk_preview_uses_placeholders_and_sticks_to_the_current_file_group() {
     assert!(second.load(Ordering::Relaxed));
     assert_eq!(rows.row_count(), 100_000);
     assert!(!rows.sticky_preview(0).row.expanded);
+    assert!(!rows.has_expanded_previews());
+
+    rows.replace_results(
+        2,
+        None,
+        vec![(0, vec![data(1, "alpha.txt", false), data(2, "folder", true)])],
+    );
+    rows.set_all_previews(true);
+    assert!(rows.has_expanded_previews());
+    assert!(rows.toggle_preview(0, 1, "Loading".into()).is_none());
+    assert!(!rows.has_expanded_previews());
 }
 struct Icons {
     map: HashMap<(String, bool), Option<Arc<Vec<u8>>>>,
@@ -1952,6 +1987,7 @@ fn preview_loading(w: &MainWindow) -> SharedString {
 fn set_preview_controls(s: &State, w: &MainWindow, enabled: bool) {
     s.rows.preview_enabled.set(enabled);
     w.set_content_previews(enabled);
+    w.set_has_expanded_previews(enabled && s.rows.has_expanded_previews());
     w.set_sticky_preview(StickyPreview::default());
 }
 
@@ -1988,7 +2024,11 @@ fn keep_preview_scroll(s: &State, w: &MainWindow, update: impl FnOnce()) {
 }
 
 fn update_visible_previews(s: &State, w: &MainWindow) {
-    if !s.rows.preview_enabled.get() || s.hidden.get() || w.get_settings() {
+    if !s.rows.preview_enabled.get() {
+        return;
+    }
+    w.set_has_expanded_previews(s.rows.has_expanded_previews());
+    if s.hidden.get() || w.get_settings() {
         return;
     }
     let first = w.get_first_visible_result_row().max(0) as usize;
@@ -2034,13 +2074,13 @@ fn toggle_content_preview(s: &State, w: &MainWindow, file: i32) {
     update_visible_previews(s, w);
 }
 
-fn set_all_content_previews(s: &State, w: &MainWindow, expand: bool) {
+fn toggle_all_content_previews(s: &State, w: &MainWindow) {
     if !s.rows.preview_enabled.get() {
         return;
     }
     let first = w.get_first_visible_result_row().max(0) as usize;
     let (file, _) = s.rows.previews.borrow().file_row(first);
-    s.rows.set_all_previews(expand);
+    s.rows.set_all_previews(!s.rows.has_expanded_previews());
     w.invoke_scroll_results_to_row(s.rows.visual_row(file) as i32);
     update_visible_previews(s, w);
 }
@@ -2990,7 +3030,7 @@ fn window(
         })
     });
     w.on_toggle_preview(|file| state(|s, w| toggle_content_preview(s, w, file)));
-    w.on_set_all_previews(|expand| state(|s, w| set_all_content_previews(s, w, expand)));
+    w.on_toggle_all_previews(|| state(toggle_all_content_previews));
     w.on_visible_previews_changed(|| state(|s, _| schedule_visible_previews(s)));
     w.on_context(|i| {
         state(|s, w| {

@@ -155,6 +155,7 @@ component PreviewTooltip inherits Rectangle {
 
 component PreviewToggle inherits Rectangle {
     in property <bool> expanded;
+    in property <bool> all-files;
     in property <bool> ko;
     in property <bool> enabled: true;
     in property <bool> keyboard-focus;
@@ -175,7 +176,8 @@ component PreviewToggle inherits Rectangle {
     Path {
         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: 10px; height: 10px;
         viewbox-width: 10; viewbox-height: 10;
-        commands: root.expanded ? "M 2 4 L 5 7 L 8 4" : "M 4 2 L 7 5 L 4 8";
+        commands: root.all-files && root.expanded ? "M 2 6 L 5 3 L 8 6"
+            : root.all-files || root.expanded ? "M 2 4 L 5 7 L 8 4" : "M 4 2 L 7 5 L 4 8";
         fill: transparent; stroke: root.enabled ? SearchPalette.ink : SearchPalette.muted; stroke-width: 1.4px;
     }
     hit := TouchArea {
@@ -197,14 +199,14 @@ component PreviewToggle inherits Rectangle {
 component Heading inherits Rectangle {
     in property <string> label;
     in property <bool> numeric;
-    in property <bool> preview-actions;
-    in property <bool> preview-actions-enabled;
+    in property <bool> preview-action;
+    in property <bool> preview-action-enabled;
+    in property <bool> has-expanded-previews;
     in property <bool> ko;
     callback sort();
     callback resize(length);
-    callback set-previews(bool);
-    private property <length> preview-button-width: min(22px, max(0px, (root.width - 13px) / 2));
-    private property <length> sort-start: root.preview-actions ? 7px + 2 * root.preview-button-width : 0px;
+    callback toggle-previews();
+    private property <length> sort-start: root.preview-action ? 29px : 0px;
     Rectangle {
         x: root.sort-start;
         width: max(0px, parent.width - self.x - 6px);
@@ -214,7 +216,7 @@ component Heading inherits Rectangle {
         accessible-label: root.label;
         accessible-action-default => { root.sort(); }
         Text {
-            x: root.preview-actions ? 4px : 12px;
+            x: root.preview-action ? 4px : 12px;
             width: max(0px, parent.width - self.x - 6px);
             text: root.label; color: SearchPalette.ink; font-weight: 600;
             horizontal-alignment: root.numeric ? right : left;
@@ -222,22 +224,16 @@ component Heading inherits Rectangle {
         }
         hit := TouchArea { clicked => { root.sort(); } }
     }
-    if root.preview-actions: Rectangle {
-        x: 7px; y: 4px;
-        width: 2 * root.preview-button-width;
-        height: parent.height - 8px;
-        for expand[i] in [false, true]: PreviewToggle {
-            x: i * root.preview-button-width;
-            width: root.preview-button-width;
-            height: parent.height;
-            expanded: expand;
-            enabled: root.preview-actions-enabled;
-            keyboard-focus: true;
-            show-tooltip: true;
-            label: expand ? (root.ko ? "모두 펼치기" : "Expand all")
-                : (root.ko ? "모두 접기" : "Collapse all");
-            toggle => { root.set-previews(expand); }
-        }
+    if root.preview-action: PreviewToggle {
+        x: 7px; y: 4px; height: parent.height - 8px;
+        all-files: true;
+        expanded: root.has-expanded-previews;
+        enabled: root.preview-action-enabled;
+        keyboard-focus: true;
+        show-tooltip: true;
+        label: root.has-expanded-previews ? (root.ko ? "모두 접기" : "Collapse all")
+            : (root.ko ? "모두 펼치기" : "Expand all");
+        toggle => { root.toggle-previews(); }
     }
     Rectangle { x: parent.width - 1px; width: 1px; height: 17px; background: SearchPalette.line; }
     TouchArea {
@@ -340,8 +336,9 @@ export component MainWindow inherits Window {
     in-out property <string> document-cache-mib;
     callback search(); callback filter-search(bool); callback action(string); callback select-row(int,bool,bool);
     callback move-file(int); callback toggle-preview(int);
-    callback set-all-previews(bool); callback visible-previews-changed();
+    callback toggle-all-previews(); callback visible-previews-changed();
     in property <bool> content-previews;
+    in property <bool> has-expanded-previews;
     in property <StickyPreview> sticky-preview;
     callback sorting(int); callback resizing(int,length); callback context(int); callback drag(int);
     callback save-config(); callback query-edited(); callback record-query();
@@ -705,10 +702,11 @@ export component MainWindow inherits Window {
                                 width: col.shown ? col.width : 0px;
                                 label: col.label;
                                 numeric: i == 2;
-                                preview-actions: i == 0 && root.content-previews;
-                                preview-actions-enabled: root.result-row-count > 0;
+                                preview-action: i == 0 && root.content-previews;
+                                preview-action-enabled: root.result-row-count > 0;
+                                has-expanded-previews: root.has-expanded-previews;
                                 ko: root.ko;
-                                set-previews(expand) => { root.set-all-previews(expand); }
+                                toggle-previews => { root.toggle-all-previews(); }
                                 sort => { root.sorting(i); }
                                 resize(delta) => { root.resizing(i, delta); }
                             }
