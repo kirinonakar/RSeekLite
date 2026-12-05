@@ -64,6 +64,8 @@ Hover over a truncated filename or path to read the full text. Click a column he
 
 Enable **File contents** and enter a phrase. The type checkboxes and filename input narrow candidates before files are opened. **All** searches supported documents and text files. **Text** includes plain text with uncommon extensions or no extension. Content matching uses literal text with the current case and whole-word settings.
 
+Cloud files participate in content searches when you select a folder or enter a filename or path keyword that narrows every branch of the query. RSeekLite skips files Windows marks offline or requiring recall, even in a narrowed search. Google Drive in streaming mode can fetch data during a narrowed search when its virtual drive reports the file as ordinary.
+
 Matching files start collapsed. Select the arrow next to a filename to load and show its first 50 matching lines, or select the file and press **Space**. Use the same control to collapse it. Line numbers in Office and PDF results refer to the extracted text.
 
 - Common binary extensions are excluded before opening the file. For unfamiliar extensions or files without an extension, the search checks the first read buffer for binary signatures and text encoding, then reuses that buffer for matching. Text is decoded in chunks with overlap for matches spanning a buffer boundary.
@@ -151,6 +153,8 @@ Start **RSeekLite.exe --mcp** as a local stdio server. It implements the MCP ini
 
 Open **Tools → MCP…** to view and copy the JSON configuration with the running executable's full path and, when configured, the active portable data directory.
 
+Run `RSeekLite.exe --mcp --allow-root "D:\Projects"` to restrict MCP searches and status to an existing directory and its descendants. The same restriction applies when `folder` is omitted, and the server rejects folders that resolve outside the allowed directory. Without `--allow-root`, the server can search all indexed roots.
+
 ```json
 {
   "mcpServers": {
@@ -168,7 +172,7 @@ Open **Tools → MCP…** to view and copy the JSON configuration with the runni
 | `search_content` | `{"folder":"D:\\Projects","text":"quarterly revenue","query":"ext:xlsx;docx dc:>=yesterday","limit":25}` |
 | `index_status` | `{}` |
 
-Use `index_status` to check that the index is ready and covers the intended folder. Both search tools accept filename, path, extension, date, size, and attribute filters in `query`. The server includes query syntax and escaping examples in its initialization instructions and tool schemas. For `search_content`, put the literal phrase in `text`. The `types` argument defaults to `all`, which covers all supported formats, including plain text, Office documents, and PDF text layers. Set `types` to `text`, `office`, `pdf`, or `custom` to restrict the search. With `custom`, pass a semicolon-separated list in `extensions`. See [Searching](#searching) for more query examples.
+Use `index_status` to check coverage, whether the index can be queried (`index_available`), whether the tray host is running (`host_running`), and when the profile's index last changed (`last_updated`, UTC). `ready` is true when the running tray reports `Ready` and the index is available. Both search tools accept filename, path, extension, date, size, and attribute filters in `query`. For `search_content`, put the literal phrase in `text`. The `types` argument defaults to `all`, which covers plain text, Office documents, and PDF text layers. Set `types` to `text`, `office`, `pdf`, or `custom` to restrict the search. With `custom`, pass a semicolon-separated list in `extensions`. See [Searching](#searching) for more query examples.
 
 Set `"rg":true` on `search_content` to match `text` as a regular expression one line at a time. Use `"case_sensitive":false` for case-insensitive matching. Results include up to 100 matches per file, numbered from one, with at most 4 KiB of text per line and 48 KiB per file. A `matches_truncated` flag marks omitted lines, and a line's `truncated` flag marks shortened text. Both offset and cursor pagination count files.
 
@@ -177,6 +181,8 @@ Pass an absolute Windows directory in `folder` to search its descendants. The sc
 MCP filename searches reuse the saved memory-mapped search cache across nearby requests and fall back to SQLite when required. The server releases its cached mapping after ten seconds without a request for that mapping. Each request reads its own consistent index snapshot. Closing stdin cancels active requests and gives workers up to one second to finish cleanup before the MCP process exits.
 
 Search responses include `results`, `elapsed_ms`, `skipped_files`, and `next_offset`. The default page size is 50 and the maximum is 200. If `next_offset` is a number, send it as `offset` with the same search arguments. Each page uses the current index. Connect only clients intended to access the current user's local search results. The repository includes an English [agent skill](skills/rseeklite/SKILL.md).
+
+For long searches, start with `"paginate":true`. A cursor page waits up to about two seconds for results and can be partial or empty while the scan runs. Pass `next_cursor` as `cursor` with an optional `limit` to the same tool until `next_cursor` is null. An empty page can repeat the cursor. Cursor pages read the same snapshot, and the cursor expires after two minutes of inactivity.
 
 ## Measurements
 

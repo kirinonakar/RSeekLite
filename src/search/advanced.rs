@@ -111,16 +111,14 @@ impl Compiler<'_> {
             "filelist" | "filelistfile" => {
                 if key == "filelistfile" {
                     use std::io::Read;
-                    let metadata = std::fs::symlink_metadata(value)?;
-                    ensure!(
-                        metadata.is_file() && metadata.file_attributes() & 0x400 == 0,
-                        "Expected a regular text file list"
-                    );
+                    let path = Path::new(value);
+                    let file = self
+                        .access
+                        .open(path, false, false, true)?
+                        .ok_or_else(|| anyhow::anyhow!("File list is unavailable locally"))?;
                     const MAX_LIST_BYTES: u64 = 16 << 20;
                     let mut list = String::new();
-                    std::fs::File::open(value)?
-                        .take(MAX_LIST_BYTES + 1)
-                        .read_to_string(&mut list)?;
+                    file.take(MAX_LIST_BYTES + 1).read_to_string(&mut list)?;
                     ensure!(
                         list.len() as u64 <= MAX_LIST_BYTES,
                         "File list is too large"
@@ -396,7 +394,16 @@ impl Compiler<'_> {
             .opt
             .document_cache_mib
             .unwrap_or(Config::DEFAULT_DOCUMENT_CACHE_MIB);
-        let filter = content_filter(value, mode, cache_mib)?;
+        let filter = content_filter(value, mode, cache_mib)?.with_access(self.access.clone());
+        // SQLite may evaluate a content predicate before the query's name terms.
+        // Evaluate the keyword on this row before permitting a cloud read.
+        let selector = self.cloud_selector.take();
+        let narrowed = selector
+            .as_ref()
+            .map(|term| self.expression(term))
+            .transpose()?;
+        self.cloud_selector = selector;
+        let narrowed = narrowed.as_deref().unwrap_or("0");
         let scanner = Mutex::new(filter.scanner());
         let request = self.cancel.clone();
         let finished = Default::default();
@@ -405,7 +412,7 @@ impl Compiler<'_> {
         let function = format!("test_{}", self.functions);
         self.db.create_scalar_function(
             function.as_str(),
-            1,
+            2,
             FunctionFlags::default(),
             move |ctx| {
                 let field = ctx.get_raw(0);
@@ -414,11 +421,16 @@ impl Compiler<'_> {
                     request: &request,
                     finished: &finished,
                 };
-                Ok(scanner.lock().unwrap().matches(path, false, &cancel).ok())
+                let narrowed = ctx.get::<bool>(1)?;
+                Ok(scanner
+                    .lock()
+                    .unwrap()
+                    .matches_narrowed(path, false, &cancel, narrowed)
+                    .ok())
             },
         )?;
         Ok(format!(
-            "CASE WHEN {DIRECTORY} THEN 0 ELSE {function}({FULL_PATH}) END"
+            "CASE WHEN {DIRECTORY} THEN 0 ELSE {function}({FULL_PATH},coalesce(({narrowed}),0)) END"
         ))
     }
 
@@ -429,12 +441,23 @@ impl Compiler<'_> {
         self.path = true;
         self.functions += 1;
         let name = format!("test_{}", self.functions);
+        let root = self.opt.allow_root.clone();
         self.db
             .create_scalar_function(name.as_str(), 1, FunctionFlags::default(), move |ctx| {
                 let field = ctx.get_raw(0);
                 Ok(match field {
                     ValueRef::Null => None,
-                    field => test(Path::new(field.as_str()?)),
+                    field => {
+                        let path = Path::new(field.as_str()?);
+                        if root
+                            .as_ref()
+                            .is_some_and(|root| root.resolve(path).is_err())
+                        {
+                            None
+                        } else {
+                            test(path)
+                        }
+                    }
                 })
             })?;
         Ok(name)

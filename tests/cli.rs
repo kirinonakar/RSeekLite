@@ -502,6 +502,197 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
 }
 
 #[test]
+fn cloud_content_needs_a_folder_or_keyword_and_skips_offline_files() {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+
+    let (_temp, root, home) = fixture();
+    let cloud = root.join("Cloud");
+    fs::create_dir(&cloud).unwrap();
+    fs::write(root.join("local.txt"), "cloud fixture phrase").unwrap();
+    fs::write(cloud.join("report.txt"), "cloud fixture phrase").unwrap();
+    let offline = cloud.join("remote.txt");
+    fs::write(&offline, "cloud fixture phrase").unwrap();
+    let wide = offline
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    assert_ne!(
+        unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_OFFLINE) },
+        0
+    );
+    ok(&home, &["--reindex"]);
+    let names = |args: &[&str]| {
+        let output = Command::new(CLI_EXE)
+            .env("OneDrive", &cloud)
+            .args(args)
+            .args(["--json", "--data-dir"])
+            .arg(&home)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let hits: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        hits.into_iter()
+            .map(|hit| hit["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&["--content", "cloud fixture phrase"]), ["local.txt"]);
+    assert_eq!(
+        names(&[
+            "--content",
+            "cloud fixture phrase",
+            "--folder",
+            cloud.to_str().unwrap()
+        ]),
+        ["report.txt"]
+    );
+    for query in ["content:\"cloud fixture phrase\" report", "report"] {
+        assert_eq!(
+            names(&["--search", query, "--content", "cloud fixture phrase"]),
+            ["report.txt"]
+        );
+    }
+    assert_eq!(
+        names(&["--search", "content:\"cloud fixture phrase\" report"]),
+        ["report.txt"]
+    );
+    assert_eq!(
+        names(&[
+            "--search",
+            "report OR ext:txt",
+            "--content",
+            "cloud fixture phrase"
+        ]),
+        ["local.txt"]
+    );
+    assert_ne!(
+        fs::symlink_metadata(offline).unwrap().file_attributes() & FILE_ATTRIBUTE_OFFLINE,
+        0
+    );
+}
+
+#[test]
+fn mcp_allow_root_bounds_search_and_status_even_with_an_indexed_junction() {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+
+    let (_temp, root, home) = fixture();
+    let allowed = root.join("Projects");
+    let outside = root.join("Projects-old");
+    let stale = allowed.join("stale");
+    fs::create_dir(&outside).unwrap();
+    fs::create_dir(&stale).unwrap();
+    fs::write(allowed.join("inside.txt"), "boundary phrase").unwrap();
+    fs::write(outside.join("inside.txt"), "boundary phrase").unwrap();
+    fs::write(outside.join("list.txt"), "inside.txt").unwrap();
+    fs::write(stale.join("list.txt"), "inside.txt").unwrap();
+    ok(&home, &["--reindex"]);
+    fs::remove_file(stale.join("list.txt")).unwrap();
+    fs::remove_dir(&stale).unwrap();
+    let junction = Command::new("cmd.exe")
+        .env("RSEEK_TEST_JUNCTION", &stale)
+        .env("RSEEK_TEST_OUTSIDE", &outside)
+        .args(["/d", "/c"])
+        .raw_arg(r#"mklink /J "%RSEEK_TEST_JUNCTION%" "%RSEEK_TEST_OUTSIDE%""#)
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    let lock = fs::File::create(home.join("tray.lock")).unwrap();
+    let mut process = Command::new(CLI_EXE)
+        .args(["--mcp", "--allow-root"])
+        .arg(&allowed)
+        .arg("--data-dir")
+        .arg(&home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = process.stdin.take().unwrap();
+    let mut output = BufReader::new(process.stdout.take().unwrap());
+    input.write_all(MCP_INITIALIZE.as_bytes()).unwrap();
+    output.read_line(&mut String::new()).unwrap();
+    let mut call = |name: &str, args: Value| {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":name,"arguments":args}})
+        )
+        .unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+    };
+
+    let status = call("index_status", json!({}))["structuredContent"].clone();
+    assert_eq!(status["roots"], json!([allowed]));
+    assert_eq!(status["host_running"], false);
+    assert_eq!(status["engine"], "Stopped");
+    assert_eq!(status["ready"], false);
+    assert_eq!(status["index_available"], true);
+    chrono::DateTime::parse_from_rfc3339(status["last_updated"].as_str().unwrap()).unwrap();
+    lock.try_lock().unwrap();
+    let running = call("index_status", json!({}))["structuredContent"].clone();
+    assert_eq!(running["host_running"], true);
+    assert_eq!(running["ready"], true);
+    drop(lock);
+    assert_eq!(
+        call("index_status", json!({}))["structuredContent"]["host_running"],
+        false
+    );
+
+    let has_only_inside = |reply: Value| {
+        let results = reply["structuredContent"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{reply}");
+        assert_eq!(results[0]["path"], json!(allowed.join("inside.txt")));
+    };
+    has_only_inside(call("search_files", json!({"query":"ext:txt OR list"})));
+    has_only_inside(call(
+        "search_content",
+        json!({"text":"boundary phrase","paginate":true}),
+    ));
+    has_only_inside(call(
+        "search_files",
+        json!({"query":"content:\"boundary phrase\""}),
+    ));
+    assert_eq!(
+        call("search_files", json!({"query":"dupe:stem inside.txt"}))["structuredContent"]["results"],
+        json!([])
+    );
+    for folder in [
+        outside.clone(),
+        allowed.join(r"..\Projects-old"),
+        stale.clone(),
+    ] {
+        assert_eq!(
+            call(
+                "search_content",
+                json!({"folder":folder, "text":"boundary phrase"})
+            )["isError"],
+            true
+        );
+    }
+    for list in [outside.join("list.txt"), stale.join("list.txt")] {
+        let query = format!("filelistfile:\"{}\"", list.display());
+        assert_eq!(
+            call("search_files", json!({"query":query}))["isError"],
+            true
+        );
+    }
+    drop(input);
+    assert!(process.wait().unwrap().success());
+    fs::remove_dir(stale).unwrap();
+}
+
+#[test]
 fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
     use serde_json::json;
 

@@ -141,6 +141,19 @@ pub fn quit() -> Result<()> {
         }
     }
 }
+
+pub(crate) fn host_running(home: &Path) -> Result<bool> {
+    let lock = match fs::File::open(home.join("tray.lock")) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    match lock.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
 pub fn create_event(cmd: &str) -> Result<OwnedHandle> {
     let name = event_name(cmd)?;
     let mut desc = ptr::null_mut();
@@ -475,6 +488,7 @@ pub fn run(open: bool) -> Result<()> {
         }
         return Ok(());
     }
+    watcher::status("Starting");
     let events = COMMANDS
         .iter()
         .map(|cmd| create_event(cmd))
@@ -621,5 +635,6 @@ pub fn run(open: bool) -> Result<()> {
         }
         crate::ntfs::service::wait_for_idle_service();
     }
+    watcher::status("Stopped");
     Ok(())
 }

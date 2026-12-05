@@ -116,6 +116,7 @@ pub struct Options {
     pub exclude_dev: bool,
     pub exclude_hidden: bool,
     pub folder: Option<PathBuf>,
+    pub(crate) allow_root: Option<Arc<content::SearchRoot>>,
     pub content: Option<ContentSearch>,
     pub document_cache_mib: Option<u32>,
 }
@@ -131,11 +132,14 @@ pub(crate) fn preview_filters(query: &str, opt: &Options) -> Result<Vec<content:
     let cache_mib = opt
         .document_cache_mib
         .unwrap_or(crate::config::Config::DEFAULT_DOCUMENT_CACHE_MIB);
+    let expression = syntax::parse(query, opt)?;
+    let access = read_policy(opt).with_cloud(cloud_selector(&expression, opt).is_some());
     let mut filters = Vec::new();
     if let Some(ContentSearch::SelectedTypes(text)) = &opt.content {
-        filters.push(content::Filter::new(text, opt.case, opt.word, cache_mib)?);
+        filters.push(
+            content::Filter::new(text, opt.case, opt.word, cache_mib)?.with_access(access.clone()),
+        );
     }
-    let expression = syntax::parse(query, opt)?;
     let mut terms = Vec::new();
     expression.visit_terms(false, &mut |term, inverted| {
         if !inverted {
@@ -149,10 +153,60 @@ pub(crate) fn preview_filters(query: &str, opt: &Options) -> Result<Vec<content:
             && query_key_name(key) == "content"
             && mode.directory != Some(true)
         {
-            filters.push(advanced::content_filter(value, mode, cache_mib)?);
+            filters.push(
+                advanced::content_filter(value, mode, cache_mib)?.with_access(access.clone()),
+            );
         }
     }
     Ok(filters)
+}
+
+fn cloud_selector(expr: &Expr, opt: &Options) -> Option<Expr> {
+    match expr {
+        Expr::Not(_) => None,
+        Expr::And(terms) => {
+            let selected: Vec<_> = terms
+                .iter()
+                .filter_map(|term| cloud_selector(term, opt))
+                .collect();
+            (!selected.is_empty()).then_some(Expr::And(selected))
+        }
+        Expr::Or(terms) => Some(Expr::Or(
+            terms
+                .iter()
+                .map(|term| cloud_selector(term, opt))
+                .collect::<Option<_>>()?,
+        )),
+        Expr::Term(term) => {
+            let mut mode = Mode::from_options(opt);
+            let value = mode.modifiers(term);
+            let (key, pattern) = query_key(value).unwrap_or(("", value));
+            (!mode.regex
+                && matches!(
+                    query_key_name(key).as_str(),
+                    "" | "name"
+                        | "stem"
+                        | "basename"
+                        | "namepart"
+                        | "initial"
+                        | "parent"
+                        | "ancestor"
+                        | "pathpart"
+                        | "location"
+                        | "loc"
+                )
+                && pattern.chars().any(char::is_alphanumeric)
+                && wildcard_extension(pattern).is_none())
+            .then(|| Expr::Term(term.clone()))
+        }
+    }
+}
+
+fn read_policy(opt: &Options) -> content::ReadPolicy {
+    content::ReadPolicy::new(
+        opt.folder.is_some() || opt.allow_root.is_some(),
+        opt.allow_root.clone(),
+    )
 }
 pub(crate) fn clauses(query: &str, options: &Options) -> Result<Option<Vec<Vec<(String, bool)>>>> {
     let expr = syntax::parse(query, options)?;
@@ -374,6 +428,8 @@ struct Compiler<'a> {
     count: Option<u64>,
     cancel: Arc<AtomicBool>,
     ctes: Vec<String>,
+    access: content::ReadPolicy,
+    cloud_selector: Option<Expr>,
 }
 impl Compiler<'_> {
     fn arg(&mut self, v: impl Into<Value>) -> String {
@@ -631,7 +687,15 @@ impl Compiler<'_> {
         Ok(name)
     }
 }
-const DIRECTORY_PATHS: &str = "t(id,path) AS MATERIALIZED (SELECT 0,'' UNION ALL SELECT f.id,CASE WHEN f.parent=0 THEN f.name ELSE rtrim(t.path,'\\')||'\\'||f.name END FROM files f JOIN t ON f.parent=t.id WHERE (f.attr&16)!=0)";
+fn directory_paths(source: &str, restriction: &str) -> String {
+    format!(
+        "t(id,path) AS MATERIALIZED (
+            SELECT 0,'' UNION ALL
+            SELECT f.id, CASE WHEN f.parent=0 THEN f.name ELSE rtrim(t.path,'\\')||'\\'||f.name END
+            FROM {source} f JOIN t ON f.parent=t.id WHERE (f.attr&16)!=0 {restriction}
+        )"
+    )
+}
 const PATH_JOIN: &str = " LEFT JOIN t ON t.id=f.parent";
 const FULL_PATH: &str =
     "(CASE WHEN f.parent=0 THEN f.name ELSE rtrim(t.path,'\\')||'\\'||f.name END)";
@@ -672,7 +736,7 @@ pub fn order_results(
     mut emit: impl FnMut(i64) -> Result<()>,
 ) -> Result<()> {
     let (cte, join) = if sort == "path" {
-        (format!("WITH RECURSIVE {DIRECTORY_PATHS} "), PATH_JOIN)
+        (format!("WITH RECURSIVE {} ", directory_paths("files", "")), PATH_JOIN)
     } else {
         (String::new(), "")
     };
@@ -688,11 +752,15 @@ pub fn order_results(
 }
 
 fn scope_directories(roots: &str) -> String {
+    scope_directories_from("scope_dirs", roots, "files")
+}
+
+fn scope_directories_from(name: &str, roots: &str, source: &str) -> String {
     format!(
-        "scope_dirs(id) AS (
-            SELECT id FROM files WHERE id IN ({roots})
+        "{name}(id) AS (
+            SELECT id FROM {source} WHERE id IN ({roots})
             UNION
-            SELECT f.id FROM scope_dirs d JOIN files f ON f.parent=d.id WHERE (f.attr&16)!=0
+            SELECT f.id FROM {name} d JOIN {source} f ON f.parent=d.id WHERE (f.attr&16)!=0
         )"
     )
 }
@@ -756,6 +824,7 @@ pub fn plan_cancellable(
         Ok(c.get_raw(0).as_str()?.to_lowercase())
     })?;
     advanced::register(db)?;
+    let expr = syntax::parse(query, opt)?;
     let mut c = Compiler {
         db,
         opt,
@@ -766,8 +835,9 @@ pub fn plan_cancellable(
         count: None,
         cancel: cancel.clone(),
         ctes: Vec::new(),
+        access: read_policy(opt),
+        cloud_selector: cloud_selector(&expr, opt),
     };
-    let expr = syntax::parse(query, opt)?;
     let relevance = if opt.sort == "relevance" {
         let mut terms = Vec::new();
         expr.visit_terms(false, &mut |term, inverted| terms.push((term, inverted)));
@@ -776,6 +846,13 @@ pub fn plan_cancellable(
         None
     };
     let mut cond = c.expression(&expr)?;
+    if let Some(root) = &opt.allow_root {
+        let allowed = root.clone();
+        let function =
+            c.text_function(move |value| Ok(allowed.resolve(Path::new(value.as_str()?)).is_ok()))?;
+        c.path = true;
+        cond = format!("CASE WHEN {function}({FULL_PATH}) THEN ({cond}) ELSE 0 END");
+    }
     let limit = match (limit, c.count) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -791,7 +868,11 @@ pub fn plan_cancellable(
                 "1".to_owned()
             } else {
                 let named = c.file_extensions(&extensions);
-                if opt.files.iter().any(|filter| matches!(filter, FileFilter::Text)) {
+                if opt
+                    .files
+                    .iter()
+                    .any(|filter| matches!(filter, FileFilter::Text))
+                {
                     format!("({named}) OR ({})", c.content_text())
                 } else {
                     named
@@ -821,16 +902,19 @@ pub fn plan_cancellable(
                     content::Scope::Custom(extensions) => c.file_extensions(extensions),
                 };
                 cond = format!("({filter}) AND ({cond})");
-                Some(if let Some(case) = req.rg_case {
+                let filter = if let Some(case) = req.rg_case {
                     content::Filter::rg(&req.text, case, opt.word, document_cache_mib)?
                 } else {
                     content::Filter::new(&req.text, opt.case, opt.word, document_cache_mib)?
-                })
+                };
+                Some(filter)
             } else {
                 None
             }
         }
     };
+    let body =
+        body.map(|body| body.with_access(c.access.clone().with_cloud(c.cloud_selector.is_some())));
     if body.is_some() {
         let nonbinary = c.exclude_extensions(content::BINARY.split_whitespace());
         cond = format!("(f.attr & 16)=0 AND {nonbinary} AND ({cond})");
@@ -839,7 +923,35 @@ pub fn plan_cancellable(
     if opt.exclude_hidden {
         cond = format!("({cond}) AND (f.attr & 2)=0");
     }
-    let mut ctes = std::mem::take(&mut c.ctes);
+    let mut ctes = Vec::new();
+    if let Some(root) = &opt.allow_root {
+        let anchors = index::scope_roots(db, &root.path)?
+            .into_iter()
+            .map(|(id, _)| c.arg(id))
+            .collect::<Vec<_>>()
+            .join(",");
+        ctes.push(scope_directories_from(
+            "allowed_dirs",
+            &anchors,
+            "main.files",
+        ));
+        // Limit every predicate that inspects other indexed rows, including duplicates and siblings.
+        ctes.push(format!(
+            "files AS (SELECT * FROM main.files WHERE id IN ({anchors}) OR parent IN (SELECT id FROM allowed_dirs))"
+        ));
+        ctes.push(format!(
+            "allowed_parents(id) AS (
+                SELECT parent FROM main.files WHERE id IN ({anchors})
+                UNION
+                SELECT f.parent FROM allowed_parents p CROSS JOIN main.files f ON f.id=p.id WHERE f.parent!=0
+            )"
+        ));
+        ctes.push(directory_paths(
+            "main.files",
+            "AND (f.id IN (SELECT id FROM allowed_dirs) OR f.id IN (SELECT id FROM allowed_parents))",
+        ));
+    }
+    ctes.append(&mut c.ctes);
     if let Some(folder) = &opt.folder {
         let mut ids = Vec::new();
         let mut nested = Vec::new();
@@ -902,7 +1014,9 @@ pub fn plan_cancellable(
     // Materialize one reconstructed path per directory. Scanning files in rowid
     // order avoids random reads and an extra full-path temporary table per file.
     let (source, cond, join) = if c.path {
-        ctes.insert(0, DIRECTORY_PATHS.into());
+        if opt.allow_root.is_none() {
+            ctes.insert(0, directory_paths("files", ""));
+        }
         ("files", cond, PATH_JOIN)
     } else if opt.sort == "path" {
         // Reconstruct paths only after filtering when paths are used solely for sorting.

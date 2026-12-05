@@ -33,7 +33,7 @@ RSeekLite --content TEXT [--rg] [--ignore-case] [--word] [--folder DIRECTORY] [-
 RSeekLite --install-service | --uninstall-service
 RSeekLite --indexer                  One-shot elevated NTFS indexing
 RSeekLite --service                  Service Control Manager entry point
-RSeekLite --mcp                      Local stdio MCP server
+RSeekLite --mcp [--allow-root PATH]   Local stdio MCP server, optionally scoped to one directory
 RSeekLite --licenses NEW.zip         Extract distribution notices
 RSeekLite --benchmark [COUNT] [--mmap]   Synthetic disk-backed index, JSON Lines
 RSeekLite --version
@@ -168,7 +168,16 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
         "--hide" => {
             tray::signal("hide")?;
         }
-        "--mcp" | "mcp" => mcp::run()?,
+        "--mcp" | "mcp" => {
+            let root = match &args[1..] {
+                [] => None,
+                [flag, root] if flag == "--allow-root" => {
+                    Some(content::SearchRoot::new(std::path::Path::new(root))?)
+                }
+                _ => bail!("Expected --mcp [--allow-root DIRECTORY]"),
+            };
+            mcp::run(root)?;
+        }
         "--quit" => tray::quit()?,
         "--help" | "-h" => println!("{HELP}"),
         "--version" => println!("RSeekLite {}", env!("CARGO_PKG_VERSION")),

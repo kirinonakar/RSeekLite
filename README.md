@@ -69,11 +69,13 @@ Content searches default to `--types all`, including plain text, Office document
 
 ## MCP
 
-Start the local stdio server with `RSeekLite.exe --mcp` or copy the client configuration from **Tools → MCP…**.
+Start the local stdio server with `RSeekLite.exe --mcp` or copy the client configuration from **Tools → MCP…**. Add `--allow-root "D:\Projects"` to restrict the server to that directory and its descendants.
 
 To replay newline-delimited MCP requests from a file, use `RSeekLite-cli.exe --mcp < requests.jsonl > responses.jsonl` in CMD or `Get-Content requests.jsonl | .\RSeekLite-cli.exe --mcp > responses.jsonl` in PowerShell.
 
 Use `search_files` for names and metadata, `search_content` for text inside files, and `index_status` to check indexed roots. Both search tools accept an absolute Windows directory in `folder` to search its descendants and filename or metadata filters in `query`. Use `dc:` for creation dates and `dm:` for modification dates.
+
+For long searches, start with `"paginate":true` and follow `next_cursor` until it is null, including after an empty page. `index_status` distinguishes a readable index from a running tray host and reports the last index update in UTC.
 
 Omit `types` in `search_content` to search all supported formats, including plain text, Office documents, and PDF text layers.
 

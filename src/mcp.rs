@@ -2,8 +2,8 @@ mod pages;
 
 use crate::{
     config::{Config, TRAY_RELEASE_SECONDS},
-    content::{DEFAULT_PRESET, LineLimits, LineMatches, Request},
-    index, search, search_cache,
+    content::{DEFAULT_PRESET, LineLimits, LineMatches, Request, SearchRoot, absolute_path},
+    index, search, search_cache, tray, watcher,
 };
 use anyhow::{Context, Result, ensure};
 use pages::{PAGE_BYTES, Revision, Sessions};
@@ -42,7 +42,8 @@ const SEARCH_INSTRUCTIONS: &str = concat!(
     "case: for case sensitivity, regex: for an inline regular expression, and content:\"release notes\" for a document text filter. ",
     "Windows file properties such as width:, title:, and artist: depend on the available metadata. ",
     "Use ㅎㄱ or initial:ㅎㄱ to match consecutive Hangul initials, such as 한글. ",
-    "For multiple pages, start with paginate:true. Then pass next_cursor as cursor to the same tool with an optional limit."
+    "For long searches, start with paginate:true. A page may be partial or empty after about two seconds. ",
+    "Keep passing next_cursor as cursor to the same tool until it is null, even if the cursor repeats."
 );
 
 pub fn client_config(executable: &Path, data_dir: Option<&Path>) -> Result<String> {
@@ -97,7 +98,7 @@ fn definitions() -> Value {
         },
         "limit": {"type": "integer", "minimum": 1, "maximum": 200},
         "offset": {"type": "integer", "minimum": 0},
-        "paginate": {"type": "boolean", "description": "Start a search snapshot and return a cursor for subsequent pages."},
+        "paginate": {"type": "boolean", "description": "Start a snapshot. Each page waits up to about two seconds for results and can return an empty page with a continuation cursor."},
         "cursor": {"type": "string", "description": "The previous page's next_cursor. Pass only cursor and an optional limit."},
         "sort": {"enum": ["name", "path", "size", "date", "relevance"]},
         "descending": {"type": "boolean"},
@@ -127,7 +128,7 @@ fn definitions() -> Value {
         json!([]),
     );
     content["inputSchema"]["anyOf"] = json!([{"required":["text"]},{"required":["cursor"]}]);
-    json!({"tools":[names,content,tool("index_status","Inspect configured roots, index availability, and engine state.",json!({}),json!([]))]})
+    json!({"tools":[names,content,tool("index_status","Inspect indexed roots, index availability, tray host state, and last index update.",json!({}),json!([]))]})
 }
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -165,10 +166,11 @@ struct SearchCache {
     index: Arc<Mutex<Option<CachedIndex>>>,
     pages: Arc<Sessions>,
     wake: mpsc::SyncSender<()>,
+    allow_root: Option<Arc<SearchRoot>>,
 }
 
 impl SearchCache {
-    fn new() -> Result<Self> {
+    fn new(allow_root: Option<SearchRoot>) -> Result<Self> {
         let index = Arc::new(Mutex::new(None::<CachedIndex>));
         let (wake, events) = mpsc::sync_channel(1);
         let idle_index = index.clone();
@@ -197,7 +199,12 @@ impl SearchCache {
                 }
             }
         })?;
-        Ok(Self { index, pages, wake })
+        Ok(Self {
+            index,
+            pages,
+            wake,
+            allow_root: allow_root.map(Arc::new),
+        })
     }
 
     fn view(
@@ -231,6 +238,31 @@ struct Query {
 }
 
 impl Query {
+    fn open(c: &Config, text: String, options: search::Options) -> Result<(Self, Revision)> {
+        if let (Some(root), Some(folder)) = (&options.allow_root, &options.folder) {
+            root.resolve(folder)?;
+        }
+        let (path, db) = index::active_reader(c)?;
+        db.execute_batch("BEGIN")?;
+        let revision = Revision {
+            generation: path
+                .file_name()
+                .context("Invalid generation")?
+                .to_string_lossy()
+                .into_owned(),
+            revision: index::search_revision(&db)?,
+        };
+        Ok((
+            Self {
+                db,
+                path,
+                text,
+                options,
+            },
+            revision,
+        ))
+    }
+
     fn stream(
         &self,
         c: &Config,
@@ -251,7 +283,8 @@ impl Query {
                 emit(id, Some(lines))
             });
         }
-        if let Some(query) = search_cache::Names::query(&self.text, &self.options)
+        if self.options.allow_root.is_none()
+            && let Some(query) = search_cache::Names::query(&self.text, &self.options)
             && let Some(view) = cache.view(&self.db, self.path.clone(), c)
             && view.stream(&self.db, &query, &self.options, &cancel, 48, end, |id| {
                 emit(id, None)
@@ -264,6 +297,62 @@ impl Query {
     }
 }
 
+fn index_status(c: &Config, root: Option<&SearchRoot>) -> Result<Value> {
+    let host = tray::host_running(&c.app_home)?;
+    let state = if host {
+        std::fs::read_to_string(c.app_home.join("engine.txt")).unwrap_or_default()
+    } else {
+        "Stopped".to_owned()
+    };
+    let engine = if root.is_some() && state.starts_with("Error:") {
+        "Error"
+    } else {
+        &state
+    };
+    let mut status = json!({
+        "ready": false,
+        "index_available": false,
+        "roots": root.map_or_else(|| c.targets.clone(), |root| vec![root.path.clone()]),
+        "engine": engine,
+        "host_running": host,
+        "last_updated": null
+    });
+    match index::active_reader(c) {
+        Ok((path, db)) => {
+            db.execute_batch("BEGIN")?;
+            let mut records = 0i64;
+            if let Some(root) = root {
+                if index::scope_roots(&db, &root.path)?.is_empty() {
+                    status["detail"] = json!("No index coverage for --allow-root");
+                    return Ok(status);
+                }
+                search::folder_candidates(&db, &root.path, |_| {
+                    records += 1;
+                    Ok(())
+                })?;
+            } else {
+                records = db.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
+            }
+            status["ready"] = json!(host && engine == "Ready");
+            status["index_available"] = json!(true);
+            status["records"] = json!(records);
+            status["version"] = json!(index::VERSION);
+            status["last_updated"] = json!(
+                watcher::last_updated(&c.app_home, &path)
+                    .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+            );
+        }
+        Err(error) => {
+            status["detail"] = if root.is_some() {
+                json!("Index unavailable")
+            } else {
+                json!(error.to_string())
+            };
+        }
+    }
+    Ok(status)
+}
+
 fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Result<Value> {
     ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
     let name = params["name"].as_str().context("Expected tool name")?;
@@ -271,16 +360,7 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
     if name == "index_status" {
         let c = Config::load()?;
         ensure!(value == json!({}), "index_status takes no arguments");
-        let state =
-            std::fs::read_to_string(crate::config::home()?.join("engine.txt")).unwrap_or_default();
-        return match index::reader(&c) {
-            Ok(db) => Ok(
-                json!({"ready":true,"records":db.query_row("SELECT count(*) FROM files",[],|r|r.get::<_,i64>(0))?,"roots":c.targets,"engine":state,"version":index::VERSION}),
-            ),
-            Err(e) => {
-                Ok(json!({"ready":false,"roots":c.targets,"engine":state,"detail":e.to_string()}))
-            }
-        };
+        return index_status(&c, cache.allow_root.as_deref());
     }
     let name = match name {
         "search_files" => "search_files",
@@ -307,14 +387,10 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
     let c = Config::load()?;
     let folder = a
         .folder
-        .map(|folder| {
-            ensure!(
-                folder.is_absolute(),
-                "folder must be an absolute Windows path"
-            );
-            Ok::<_, anyhow::Error>(std::path::absolute(folder)?)
-        })
-        .transpose()?;
+        .as_deref()
+        .map(absolute_path)
+        .transpose()
+        .context("folder must be an absolute Windows path")?;
     let content = if name == "search_content" {
         Some(search::ContentSearch::Preset(Request {
             text: a.text.context("Enter content search text")?,
@@ -325,7 +401,7 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
     } else {
         ensure!(!a.rg, "rg is available with search_content");
         ensure!(
-            folder.is_some() || !a.query.trim().is_empty(),
+            folder.is_some() || cache.allow_root.is_some() || !a.query.trim().is_empty(),
             "Enter a filename query or folder"
         );
         None
@@ -337,34 +413,20 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
         desc: a.descending,
         content,
         document_cache_mib: Some(c.document_cache_mib()),
+        allow_root: cache.allow_root.clone(),
         folder,
         ..Default::default()
     };
     let start = Instant::now();
-    let (path, db) = index::active_reader(&c)?;
-    db.execute_batch("BEGIN")?;
-    let revision = Revision {
-        generation: path
-            .file_name()
-            .context("Invalid generation")?
-            .to_string_lossy()
-            .into_owned(),
-        revision: index::search_revision(&db)?,
-    };
-    let query = Query {
-        db,
-        path,
-        text: a.query,
-        options: opts,
-    };
     if a.paginate {
         let snapshot = cache.pages.start(name)?;
-        snapshot.set_revision(revision);
         let writer = snapshot.clone();
         let writer_cache = cache.clone();
         let _ = cache.wake.try_send(());
         let job = std::thread::Builder::new().spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
+                let (query, revision) = Query::open(&c, a.query, opts)?;
+                writer.set_revision(revision);
                 let mut parents = HashMap::new();
                 query.stream(
                     &c,
@@ -387,12 +449,13 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
         });
         let page = job
             .map_err(anyhow::Error::from)
-            .and_then(|_| snapshot.page(0, limit as usize, &cancel));
+            .and_then(|_| snapshot.page(0, limit as usize, &cancel, start));
         if page.is_err() {
             cache.pages.remove(&snapshot);
         }
         return page;
     }
+    let (query, revision) = Query::open(&c, a.query, opts)?;
     let mut results = Vec::new();
     let mut n = 0;
     let mut bytes = 0;
@@ -448,9 +511,9 @@ impl Drop for ActiveRequest {
     }
 }
 
-pub fn run() -> Result<()> {
+pub fn run(allow_root: Option<SearchRoot>) -> Result<()> {
     let active = Arc::new(Mutex::new(HashMap::new()));
-    let cache = Arc::new(SearchCache::new()?);
+    let cache = Arc::new(SearchCache::new(allow_root)?);
     let closing = Arc::new(AtomicBool::new(false));
     let mut jobs = Vec::new();
     let result = run_session(&active, &cache, &closing, &mut jobs);

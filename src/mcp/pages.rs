@@ -16,6 +16,7 @@ const MAX_SESSIONS: usize = 4;
 const MAX_RESULTS: usize = 100_000;
 const MAX_SPOOL: u64 = 64 << 20;
 pub(super) const PAGE_BYTES: usize = 512 << 10;
+pub(super) const PAGE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub(super) struct Full;
@@ -80,8 +81,14 @@ impl Snapshot {
         self.changed.notify_all();
     }
 
-    pub fn page(&self, offset: usize, limit: usize, cancel: &AtomicBool) -> Result<Value> {
-        let start = Instant::now();
+    pub fn page(
+        &self,
+        offset: usize,
+        limit: usize,
+        cancel: &AtomicBool,
+        start: Instant,
+    ) -> Result<Value> {
+        let deadline = start + PAGE_WAIT;
         let mut records = Vec::with_capacity(limit);
         let mut bytes = 0;
         let mut s = self.state.lock().unwrap();
@@ -120,22 +127,23 @@ impl Snapshot {
                     Err(error) => anyhow::bail!("{error:#}"),
                 }
             } else {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break (Some(index), false);
+                }
                 (s, _) = self
                     .changed
-                    .wait_timeout(s, Duration::from_millis(25))
+                    .wait_timeout(s, left.min(Duration::from_millis(25)))
                     .unwrap();
             }
         };
-        let revision = s
-            .revision
-            .as_ref()
-            .context("Search snapshot has no index revision")?;
         Ok(json!({
             "results": records,
             "next_cursor": next.map(|index| format!("{}:{index}", self.id)),
             "next_offset": next,
-            "index_generation": revision.generation,
-            "index_revision": revision.revision,
+            "index_generation": s.revision.as_ref().map(|revision| &revision.generation),
+            "index_revision": s.revision.as_ref().and_then(|revision| revision.revision),
+            "search_in_progress": s.result.is_none(),
             "skipped_files": s.result.as_ref().and_then(|r| r.as_ref().ok()),
             "truncated": truncated,
             "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0
@@ -214,7 +222,7 @@ impl Sessions {
             .filter(|snapshot| snapshot.tool == tool)
             .cloned()
             .context("Search cursor expired or belongs to a different tool")?;
-        snapshot.page(position, limit, cancel)
+        snapshot.page(position, limit, cancel, Instant::now())
     }
 
     pub fn remove(&self, snapshot: &Snapshot) {
@@ -242,4 +250,45 @@ impl Sessions {
             snapshot.cancel.store(true, Ordering::Relaxed);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn expired_page_wait_returns_partial_and_empty_pages_with_resumable_cursors() {
+    let snapshot = Snapshot {
+        id: "test".into(),
+        tool: "search_content",
+        state: Mutex::new(State {
+            file: tempfile::tempfile().unwrap(),
+            positions: Vec::new(),
+            end: 0,
+            revision: None,
+            result: None,
+            last_used: Instant::now(),
+        }),
+        changed: Condvar::new(),
+        cancel: Arc::default(),
+    };
+    let request = AtomicBool::new(false);
+    let elapsed = Instant::now() - PAGE_WAIT;
+    let empty = snapshot.page(0, 2, &request, elapsed).unwrap();
+    assert_eq!(empty["results"], json!([]));
+    assert_eq!(empty["next_cursor"], "test:0");
+    assert_eq!(empty["search_in_progress"], true);
+    snapshot.set_revision(Revision {
+        generation: "files-test.db".into(),
+        revision: Some(1),
+    });
+    snapshot.push(&json!({"id": 1})).unwrap();
+    let partial = snapshot.page(0, 2, &request, elapsed).unwrap();
+    assert_eq!(partial["results"], json!([{"id": 1}]));
+    assert_eq!(partial["next_cursor"], "test:1");
+    let pending = snapshot.page(1, 2, &request, elapsed).unwrap();
+    assert_eq!(pending["next_cursor"], partial["next_cursor"]);
+    snapshot.push(&json!({"id": 2})).unwrap();
+    snapshot.finish(Ok(0));
+    let last = snapshot.page(1, 2, &request, elapsed).unwrap();
+    assert_eq!(last["results"], json!([{"id": 2}]));
+    assert_eq!(last["next_cursor"], Value::Null);
+    assert_eq!(last["search_in_progress"], false);
 }

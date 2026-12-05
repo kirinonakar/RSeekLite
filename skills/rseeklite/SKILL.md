@@ -5,7 +5,7 @@ description: Search indexed Windows filenames, folders, and text or Office docum
 
 # RSeekLite
 
-Use the connected RSeekLite MCP tools when available. Call `index_status` to check the indexed roots and readiness if coverage is uncertain.
+Use the connected RSeekLite MCP tools when available. Call `index_status` to check indexed roots and `index_available`. Check `host_running` and `last_updated` when recency matters. The server can query a saved index while the tray is stopped.
 
 - For a workspace or folder search, pass its absolute Windows directory in `folder` when starting `search_files` or `search_content`. The folder scopes every branch of the query. Escape each backslash once when writing raw JSON.
 - Call `search_files` with `{"folder":"D:\\Projects","query":"file: ext:pdf dm:today","limit":25}` to locate PDFs modified today.
@@ -15,7 +15,7 @@ Use the connected RSeekLite MCP tools when available. Call `index_status` to che
 - Pass `"rg":true` to `search_content` to treat `text` as a line-by-line regular expression and return 1-based `line_number` and `text` in each file's `matches`. Use `"case_sensitive":false` to ignore case. `matches_truncated` marks omitted lines and a line's `truncated` field marks shortened text.
 - Use `"types":"pdf"` to search the text layer of PDFs.
 - Choose `types: "custom"` and `extensions: "toml;json"` for a custom extension list.
-- For multiple pages, pass `"paginate": true` on the first request, then pass `next_cursor` as `cursor` with an optional `limit` to the same tool. The cursor reuses the original index snapshot and expires after two minutes of inactivity. Restart the search if it expires. The final page reports `truncated: true` if the snapshot reaches its capacity.
+- For long searches, pass `"paginate": true` on the first request. Pages wait up to about two seconds and may be partial or empty. Pass `next_cursor` as `cursor` with an optional `limit` to the same tool until `next_cursor` is null. An empty page may repeat the cursor. The cursor reuses the original index snapshot and expires after two minutes of inactivity. The final page reports `truncated: true` if the snapshot reaches its capacity.
 - Treat `skipped_files` as incomplete coverage. Locked, encrypted, unsupported, and oversized documents can contribute to this count.
 
 ## Search query options
@@ -69,6 +69,8 @@ After resolving `$exe`, run the needed command.
 ```
 
 Use `--data-dir` with the same absolute profile directory as the tray host when searching a portable profile. Connect a stdio MCP client by setting its command to the absolute executable path and its argument list to `["--mcp"]`. Opening the GUI is unnecessary.
+
+Use `["--mcp", "--allow-root", "D:\\Projects"]` to restrict the server to an existing directory and its descendants.
 
 Omit `--types` to search all supported file formats. With `--rg`, plain output is `path:line:text`. Add `--json` for one record per file with `matches`, or `--ignore-case` to ignore case. In Office and PDF files, line numbers refer to extracted text.
 

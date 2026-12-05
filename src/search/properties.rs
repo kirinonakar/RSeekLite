@@ -148,6 +148,16 @@ fn copy_string(value: PWSTR) -> Option<String> {
 }
 
 impl Compiler<'_> {
+    fn property_number(&mut self, property: Property) -> Result<String> {
+        let access = self.access.clone();
+        self.path_number(move |path| {
+            access
+                .can_read_properties(path)
+                .then(|| property.number(path))
+                .flatten()
+        })
+    }
+
     pub(super) fn property_term(&mut self, key: &str, value: &str, mode: Mode) -> Result<String> {
         if matches!(key, "dimension" | "dimensions" | "orientation") {
             return self.image_dimensions(key, value);
@@ -172,11 +182,15 @@ impl Compiler<'_> {
                     .map(|part| mode.pattern(part, false))
                     .collect::<Result<Vec<_>>>()?;
                 self.path = true;
+                let access = self.access.clone();
                 let function = self.text_function(move |input| {
                     if matches!(input, ValueRef::Null) {
                         return Ok(unknown);
                     }
                     let path = Path::new(input.as_str()?);
+                    if !access.can_read_properties(path) {
+                        return Ok(unknown);
+                    }
                     let matched = property.any_text(path, |text| {
                         if unknown {
                             return false;
@@ -206,7 +220,7 @@ impl Compiler<'_> {
                     Kind::Size => values::sizes(value),
                     Kind::Text => unreachable!(),
                 }?;
-                let function = self.path_number(move |path| property.number(path))?;
+                let function = self.property_number(property)?;
                 self.numeric(&format!("{function}({FULL_PATH})"), test)
             }
         };
@@ -223,8 +237,8 @@ impl Compiler<'_> {
                 "square" => "=",
                 _ => bail!("Expected landscape, portrait, or square"),
             };
-            let w = self.path_number(move |path| width.number(path))?;
-            let h = self.path_number(move |path| height.number(path))?;
+            let w = self.property_number(width)?;
+            let h = self.property_number(height)?;
             return Ok(format!("{w}({FULL_PATH}){operator}{h}({FULL_PATH})"));
         }
         let value = value.to_ascii_lowercase();
@@ -244,8 +258,8 @@ impl Compiler<'_> {
             from.0 <= to.0 && from.1 <= to.1,
             "Reversed dimensions range"
         );
-        let w = self.path_number(move |path| width.number(path))?;
-        let h = self.path_number(move |path| height.number(path))?;
+        let w = self.property_number(width)?;
+        let h = self.property_number(height)?;
         Ok(format!(
             "({w}({FULL_PATH}) BETWEEN {} AND {} AND {h}({FULL_PATH}) BETWEEN {} AND {})",
             from.0, to.0, from.1, to.1

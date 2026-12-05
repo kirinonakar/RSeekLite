@@ -41,6 +41,20 @@ pub fn index_changed() {
         );
     }
 }
+
+pub(crate) fn last_updated(home: &Path, database: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(stamp) = fs::read_to_string(home.join("index-update.txt"))
+        && let Ok(nanos) = stamp.trim().parse::<u64>()
+        && let Some(time) = chrono::DateTime::from_timestamp(
+            (nanos / 1_000_000_000) as i64,
+            (nanos % 1_000_000_000) as u32,
+        )
+    {
+        return Some(time);
+    }
+    // Older profiles may have a usable database without the update marker.
+    Some(fs::metadata(database).ok()?.modified().ok()?.into())
+}
 pub fn refresh(db: &Connection, c: &Config, p: &Path) -> Result<()> {
     if index::excluded(c, p) || !c.targets.iter().any(|r| index::within(p, r)) {
         return Ok(());

@@ -1,13 +1,13 @@
+mod access;
 mod cache;
 mod encoding;
 mod office;
 mod pdf;
 mod worker;
+pub(crate) use access::{ReadPolicy, SearchRoot, absolute_path};
 use anyhow::{Result, ensure};
 use regex::bytes::{Regex, RegexBuilder};
 use std::{
-    fs::File,
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -96,6 +96,7 @@ pub struct Filter {
     matcher: Regex,
     context: usize,
     cache_mib: u32,
+    access: ReadPolicy,
 }
 
 pub(crate) struct Scanner {
@@ -140,7 +141,13 @@ impl Filter {
                 .build()?,
             context,
             cache_mib,
+            access: ReadPolicy::default(),
         })
+    }
+
+    pub(crate) fn with_access(mut self, access: ReadPolicy) -> Self {
+        self.access = access;
+        self
     }
     pub fn scanner(&self) -> Scanner {
         Scanner {
@@ -279,7 +286,17 @@ impl Scanner {
         exclude_hidden: bool,
         cancel: &Cancellation<'_>,
     ) -> Result<bool> {
-        self.scan(p, exclude_hidden, cancel, None)
+        self.matches_narrowed(p, exclude_hidden, cancel, false)
+    }
+
+    pub fn matches_narrowed(
+        &mut self,
+        p: &Path,
+        exclude_hidden: bool,
+        cancel: &Cancellation<'_>,
+        narrowed: bool,
+    ) -> Result<bool> {
+        self.scan(p, exclude_hidden, cancel, None, narrowed)
     }
 
     pub fn matching_lines(
@@ -300,7 +317,7 @@ impl Scanner {
             alternatives,
             pending: Vec::new(),
         };
-        let result = self.scan(p, exclude_hidden, cancel, Some(&mut lines));
+        let result = self.scan(p, exclude_hidden, cancel, Some(&mut lines), false);
         cancel.check()?;
         result?;
         Ok(lines.matches)
@@ -312,6 +329,7 @@ impl Scanner {
         exclude_hidden: bool,
         cancel: &Cancellation<'_>,
         mut lines: Option<&mut Lines<'_>>,
+        narrowed: bool,
     ) -> Result<bool> {
         cancel.check()?;
         let ext = p
@@ -322,26 +340,23 @@ impl Scanner {
         if has_extension(BINARY, &ext) {
             return Ok(false);
         }
-        let m = std::fs::symlink_metadata(p)?;
-        let attributes = m.file_attributes();
-        if exclude_hidden && attributes & 2 != 0 {
+        let Some(mut file) = self
+            .filter
+            .access
+            .open(p, exclude_hidden, false, narrowed)?
+        else {
             return Ok(false);
-        }
-        ensure!(m.is_file() && attributes & 0x400 == 0, "Unavailable file");
-        let document = ext == "pdf" || has_extension(OFFICE, &ext);
-        let mut file = File::open(p)?;
-        let size = if document {
-            file.metadata()?.len()
-        } else {
-            m.len()
         };
+        let document = ext == "pdf" || has_extension(OFFICE, &ext);
+        let size = if document { file.metadata()?.len() } else { 0 };
         let isolated = document && worker::isolates(&ext, size);
         if isolated && ext == "pdf" {
             // Keep the length and contents stable while the worker maps the file.
-            file = File::options()
-                .read(true)
-                .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
-                .open(p)?;
+            drop(file);
+            let Some(stable) = self.filter.access.open(p, exclude_hidden, true, narrowed)? else {
+                return Ok(false);
+            };
+            file = stable;
         }
         let matcher = &self.filter.matcher;
         if document {

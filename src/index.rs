@@ -795,6 +795,15 @@ fn same_component(a: Component<'_>, b: Component<'_>) -> bool {
     }
 }
 
+pub(crate) fn scope_within(path: &Path, root: &Path) -> bool {
+    let mut components = path.components();
+    root.components().all(|base| {
+        components
+            .next()
+            .is_some_and(|part| same_component(part, base))
+    })
+}
+
 pub fn scope_roots(db: &Connection, folder: &Path) -> Result<Vec<(i64, bool)>> {
     const DIRECTORIES: &str = "SELECT f.id,n.raw FROM files f JOIN lookup_names n ON n.id=f.id WHERE f.parent=?1 AND (f.attr&16)!=0";
     let selected = folder.components().collect::<Vec<_>>();

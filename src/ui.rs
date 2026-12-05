@@ -1831,6 +1831,7 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
         path: w.get_full_path(),
         sort: c.sort.clone(),
         desc: c.descending,
+        ..Default::default()
     };
     if !matches!(mode, SearchMode::Refresh) {
         let filters = search::preview_filters(&q, &opt).unwrap_or_default();
