@@ -4,9 +4,11 @@
 
 Detailed usage, implementation notes, benchmarks, and redistribution information.
 
+[Desktop settings](#getting-started) · [Search syntax and formats](#searching) · [CLI](#command-line) · [NTFS indexing](#ntfs-indexing-and-the-optional-windows-service) · [Storage](#storage-and-memory) · [MCP](#mcp-and-agent-skill) · [Benchmarks](#measurements) · [Build and packaging](#build-test-and-distribute)
+
 ## Getting started
 
-Run **RSeekLite.exe** for portable use or **RSeekLite-Setup-x64.exe** for a per-user installation on Windows 11 x64. Start the application as your normal Windows user. By default, the first run indexes accessible files and folders on connected drives.
+See [Getting started](README.md#getting-started) for the portable download and first run. The [packaging script](#build-test-and-distribute) can also produce **RSeekLite-Setup-x64.exe** for a per-user installation.
 
 The window opens with an empty result table. Type a filename or turn on **File contents** and enter a phrase. Double-click a name to open the item. Double-click the **Path** column to open its containing folder. **Open location** selects the item in Explorer. Right-click a result for its Windows Shell menu.
 
@@ -36,11 +38,13 @@ In **Behavior**, enable **Add File Explorer context menu** and click **Save sett
 | `dc:>=2026-01-01 hidden:false` | Entries created on or after the local date without the Hidden attribute |
 | `dm:>=2026-01-01 dm:<2026-02-01` | Entries last modified in January 2026 |
 | `tip.txt dm:2026-01-01..2026-10-12` | Entries with `tip.txt` in the name, including both dates |
+| `file: ext:pdf dc:>=yesterday` | PDF files created yesterday or later |
 | `dc:2026-01 da:7days` | Created in January 2026 and last accessed in the past seven days |
 | `parent:"D:\Projects"` | Direct children of the folder. Use `ancestor:` for descendants |
 | `size:1MB..10MB attr:a` | Size range and Archive attribute |
 | `whole:tip.txt` or `case:stem:Readme` | Full filename or case-sensitive match on the stem |
 | `width:1920..3840` | Image width reported by Windows |
+| `ext:txt content:"release notes"` | TXT files containing the phrase |
 | `ext:txt content:<release notes>` | TXT files containing both words |
 | `file: system:yes` | Files with the Windows System attribute |
 
@@ -72,13 +76,15 @@ Matching files start collapsed. Select the arrow next to a filename to load and 
 - Detection checks byte-order marks, UTF-16 byte patterns, declared HTML/XML encodings, JIS escape sequences, UTF-8 validity, and legacy decoding candidates. It supports UTF-8, UTF-16, UTF-32 with a BOM, Windows-949, Shift-JIS, ISO-2022-JP, Johab, GB18030, Big5, and a Western single-byte fallback. Short unmarked byte sequences can be ambiguous.
 - Built-in readers extract text from DOCX/DOCM, XLSX/XLSM, PPTX/PPTM, Word 97–2003 DOC files, BIFF8 XLS files, binary PPT files, RTF, HWP 2.00/2.10/3.00/5, HWPX, ODT, ODS, and ODP. The RTF reader handles formatting groups, code pages, and Unicode escapes. Text in adjacent formatting runs is joined. Spreadsheet readers resolve referenced shared strings. Numbers are searched using stored or cached values.
 - Built-in PDF search reads the page text layer, including Unicode font mappings. Image-only scans require a text layer from OCR. The PDF reader accepts files up to 1 GiB and handles PDFs that open without a password.
-- Content searches share up to four active file scans per process and return results in the selected sort order. Office and PDF containers of at least 32 MiB are parsed one at a time per process.
+- Content searches share up to four active file scans per process and return results in the selected sort order. DOC, XLS, PPT, HWP, and Office or PDF files of at least 32 MiB are parsed in a separate worker. A local Windows mutex serializes these worker parses.
 - During a long content scan, the search copies remaining candidates and result metadata into temporary SQLite storage and releases its read transaction on the main index. The search retains the paths and sort order from its original snapshot. Other index readers can still hold a WAL snapshot.
-- The application can cache extracted Office and PDF text on disk with Zstandard level 1 compression for later searches, including after a restart. Existing uncompressed entries are compressed when reused. The 200 MiB cache evicts least recently accessed entries, recording accesses in ten-minute intervals. New entries contain up to 8 MiB of extracted data before compression. On a cache miss, documents of at least 1 MiB stop scanning at the first match. Changed files are parsed again. The cache is stored as `document-text-v1.db` in the application data directory.
+- The application can cache extracted Office and PDF text on disk with Zstandard level 1 compression for later searches, including after a restart. Existing uncompressed entries are compressed when reused. **Tools → Settings → Performance → Document text cache (MiB)** defaults to 200 MiB. Set it to 0 to disable the cache. The cache evicts least recently accessed entries, recording accesses in ten-minute intervals. New entries contain up to 8 MiB of extracted data before compression. On a cache miss, a phrase search can stop at the first match in documents of at least 1 MiB. Changed files are parsed again. The cache is stored as `document-text-v1.db` in the application data directory.
 - The application opens documents with the current user's permissions. Office, external converters and preview handlers are unnecessary. Limits are 512 MiB per Office container, 48 MiB per decoded part and 128 MiB of decoded parts per document. Unreadable or unsupported candidates are counted as skipped.
 - File contents are read on demand. The persistent index stores filenames and metadata. The program performs no telemetry or advertising requests. Selecting a network drive can generate normal file-sharing traffic.
 
 ## Command line
+
+Run `RSeekLite-cli.exe` from CMD or PowerShell. It starts the copy of `RSeekLite.exe` alongside it, uses the same index and settings, and displays help when invoked without arguments.
 
 ```powershell
 .\RSeekLite-cli.exe --search 'report.pdf' --json
@@ -99,15 +105,34 @@ Matching files start collapsed. Select the arrow next to a filename to load and 
 .\RSeekLite-cli.exe --quit
 ```
 
-CLI search reads a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types all`. Use `--types text`, `office`, or `pdf` to select a preset, or `--ext 'toml;json'` to choose extensions. See [CMD and PowerShell pipeline examples](README.md#cli) for filtering or saving CLI output.
+CLI search reads a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types all`. Use `--types text`, `office`, or `pdf` to select a preset, or `--ext 'toml;json'` to choose extensions.
 
 Pass `--folder DIRECTORY` with `--search` or `--content` to search only the directory's indexed descendants. The scope applies to every branch of an `OR` expression.
 
-Add `--rg` to a `--content` search to match a regular expression against each line. The default is case-sensitive, and `--ignore-case` (`-i`) changes it. Plain output uses `path:line:text`, and `--json` adds `matches` with 1-based `line_number` and `text` to each file record. `--limit` still counts files.
+Add `--rg` to a `--content` search to match a regular expression against each line. The default is case-sensitive, and `--ignore-case` (`-i`) changes it. Plain output uses `path:line:text`, and `--json` adds `matches` with 1-based `line_number` and `text` to each file record. The matcher searches the full line and returns up to 256 KiB of its text. Shortened lines end in `…` in plain output and have `"truncated":true` in JSON. For Office and PDF files, line numbers refer to the extracted text. `--limit` counts files.
 
 Choose **Search → Sort by filename relevance** in the search window, pass `--sort relevance` on the CLI, or send `"sort":"relevance"` in MCP. The best positive literal filename term determines the rank. Exact names and stems come first, followed by prefixes, whole words, and other substrings. Ties use filename order.
 
 Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Supply `--data-dir D:\Portable\RSeekData` or set `RSEEKLITE_HOME` for a portable profile. Apply the same profile to tray, CLI and MCP processes. **Tools → Settings → Index** shows the current **Index folder**. Use **Open** to view it in File Explorer, or **Browse…** and **Save settings** to change it. Use a user-private location for the database and search history. `--reindex --root D:\Projects` saves an explicit folder scope and builds it synchronously.
+
+### Shell pipelines and redirection
+
+```powershell
+.\RSeekLite-cli.exe --search 'ext:pdf' --json | ConvertFrom-Json | Select-Object -ExpandProperty path
+.\RSeekLite-cli.exe --search 'ext:pdf' --json > results.json
+.\RSeekLite-cli.exe --search 'ext:pdf' >> paths.txt 2> errors.txt
+.\RSeekLite-cli.exe --status > status.log 2>&1
+```
+
+```bat
+chcp 65001 >nul
+.\RSeekLite-cli.exe --search "ext:pdf" | findstr /i "report"
+.\RSeekLite-cli.exe --search "ext:pdf" --json > results.json
+.\RSeekLite-cli.exe --search "ext:pdf" >> paths.txt 2> errors.txt
+.\RSeekLite-cli.exe --status > status.log 2>&1
+```
+
+RSeekLite writes UTF-8 to a pipe. In PowerShell sessions that use another console encoding, run `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` before piping filenames or JSON with non-ASCII text.
 
 ## NTFS indexing and the optional Windows service
 
@@ -151,19 +176,18 @@ The `.db` file is the SQLite index. The `.db.search-*` file is a disposable file
 
 Start **RSeekLite.exe --mcp** as a local stdio server. It implements the MCP initialize handshake through protocol revision 2025-11-25. The server exposes three read-only tools. It does not start the tray or rebuild the database. [MCP lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
 
-Open **Tools → MCP…** to view and copy the JSON configuration with the running executable's full path and, when configured, the active portable data directory.
+See [MCP setup](README.md#mcp-setup) for the client JSON. The configuration shown in **Tools → MCP…** includes the running executable's full path and the active portable data directory when configured. For a manually configured portable profile, add `"--data-dir", "D:\\Portable\\RSeekData"` to `args`, using the same data directory as the desktop app.
 
 Run `RSeekLite.exe --mcp --allow-root "D:\Projects"` to restrict MCP searches and status to an existing directory and its descendants. The same restriction applies when `folder` is omitted, and the server rejects folders that resolve outside the allowed directory. Without `--allow-root`, the server can search all indexed roots.
 
-```json
-{
-  "mcpServers": {
-    "rseeklite": {
-      "command": "C:\\Tools\\RSeekLite\\RSeekLite.exe",
-      "args": ["--mcp"]
-    }
-  }
-}
+To replay newline-delimited MCP requests from a file, use the CLI wrapper.
+
+```powershell
+Get-Content requests.jsonl | .\RSeekLite-cli.exe --mcp > responses.jsonl
+```
+
+```bat
+.\RSeekLite-cli.exe --mcp < requests.jsonl > responses.jsonl
 ```
 
 | Tool | Example arguments |
@@ -264,7 +288,7 @@ python scripts/measure-windows.py
 .\scripts\package.ps1 -Version 1.0.0
 ```
 
-Use stable Rust with the x64 MSVC toolchain and Windows SDK. Packaging uses Inno Setup 6. The Cargo target statically links the MSVC runtime. The release executable is **target/x86_64-pc-windows-msvc/release/RSeekLite.exe**. The packaging script creates the portable EXE, the per-user installer and SHA-256 checksums under **dist**.
+Use stable Rust with the x64 MSVC toolchain and Windows SDK. The Cargo target statically links the MSVC runtime and writes **RSeekLite.exe** and **RSeekLite-cli.exe** to **target/x86_64-pc-windows-msvc/release/**. The packaging script uses Inno Setup 6 and puts both executables, the per-user installer **RSeekLite-Setup-x64.exe**, and SHA-256 checksums under **dist**.
 
 The tests cover live file changes, index generations and corruption recovery, query semantics, Unicode preservation, cancellation, raw journal bounds, hard-link directory records, content extraction, language selection, caption state, settings layout, and the MCP handshake and tool calls. Elevated service installation, full-volume MFT/USN operation, manual Explorer interactions and long-running production use need additional Windows verification.
 

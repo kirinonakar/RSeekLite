@@ -1,96 +1,92 @@
 # RSeekLite
 
-Fast, lightweight Windows file search built with Rust and Slint, designed for minimal idle memory usage.
+RSeekLite is a lightweight Windows app for finding files by name, path, or contents. It keeps a local index of filenames and metadata up to date in the background and uses a low-memory tray mode between searches.
 
-![RSeekLite screenshot](screenshot.png)
+[Download for Windows](https://github.com/kirinonakar/RSeekLite/releases/latest) · [NTFS service](#optional-ntfs-service) · [MCP setup](#mcp-setup) · [Full reference](REFERENCE.md)
+
+![RSeekLite search window](screenshot.png)
 
 ## Features
 
-- Indexed filename and path search with live updates, configurable drive and name exclusions, and optional NTFS USN journal support.
-- Low-memory system tray with a global search hotkey.
-- On-demand content search in text, source code, Office (DOC/DOCX, XLS/XLSX, PPT/PPTX, RTF), HWP (2.00, 2.10, 3.00, and 5), HWPX, OpenDocument (ODT/ODS/ODP), and PDF files with a text layer. Repeat searches can reuse compressed document text.
-- Regex, Boolean operators, creation and modification date filters, folder scopes, saved filters, and TSV export.
-- Folder-scoped search from File Explorer, an English and Korean UI, and light and dark themes.
-- CLI with JSON output and a read-only MCP server that describes query syntax to clients.
-- No telemetry or ads.
+- **File and folder search** with live index updates, configurable drive and folder exclusions, and optional NTFS change journal support.
+- **On-demand content search** in plain text, source code, Microsoft Office and RTF, HWP and HWPX, OpenDocument, and PDFs with a text layer. Repeat searches can reuse cached document text.
+- **Search filters** for file type, size, dates, and folder scope, with regex, Boolean operators, and Hangul initial matching. Save frequently used filters and export results as TSV.
+- **Desktop shortcuts** with a global hotkey and an optional File Explorer context menu. The app has English and Korean interfaces and light and dark themes.
+- **Scripting and agent access** through a JSON-capable CLI and a local, read-only MCP server.
+- **Local operation** with no telemetry or ads.
 
-## Download
+## Getting started
 
-You can download the latest version from the [Releases Page](https://github.com/kirinonakar/RSeekLite/releases).
+1. On **Windows 11 x64**, download the RSeekLite ZIP from the [latest release](https://github.com/kirinonakar/RSeekLite/releases/latest) and extract it.
+2. Run **RSeekLite.exe** as your regular Windows user. The first run builds an index of accessible files and folders on connected drives. Standard indexing requires no administrator rights. To set the indexing scope, open **Tools → Settings → Index**.
+3. Once the index is ready, type a filename in the search box. Press **Ctrl+Alt+Space** to open search and **Esc** to return to the tray.
 
-Run the application to build the index. Standard indexing requires no administrator rights. Press **Ctrl+Alt+Space** to open search and **Esc** to return to the tray.
+To search inside files, turn on **File contents**, enter a word or phrase, and expand a result to see matching lines. Scanned PDFs need a text layer added by OCR.
 
-To search an indexed folder from File Explorer, enable **Add File Explorer context menu** in **Tools → Settings → Behavior** and save. Right-click the folder and choose **Search with RSeekLite**.
+To search within a folder, use **Search in folder…**. To launch a scoped search directly from Explorer, enable **Add File Explorer context menu** under **Tools → Settings → Behavior**, save, and choose **Search with RSeekLite** from a folder’s context menu. On Windows 11, check **Show more options** if needed.
 
 ## Search examples
 
-| Query | Matches |
+| Query | Finds |
 |---|---|
-| `ext:pdf` | PDF files |
-| `ext:jpg;png;webp` | Multiple extensions |
-| `report !draft` | Report, excluding draft |
-| `invoice OR receipt` | Either term |
-| `path:"My Documents" drive:D` | Path and drive |
-| `size:>100MB dm:today` | Large files modified today |
-| `tip.txt dm:2026-01-01..2026-10-12` | `tip.txt` modified within the range, including both dates |
-| `file: ext:pdf dc:>=yesterday` | PDFs created yesterday or later |
-| `report <draft\|final> !old` | Reports containing draft or final and excluding old |
-| `ext:txt content:"release notes"` | TXT files containing the phrase |
+| `report !draft` | Names containing report and excluding draft |
+| `ext:pdf dm:today` | PDFs modified today |
+| `ext:jpg;png;webp` | Images with any of those extensions |
+| `path:"My Documents" size:>100MB` | Files over 100 MiB whose path contains My Documents |
+| `ext:txt content:"release notes"` | TXT files containing the phrase release notes |
 
-Enable **File contents** to search document text. Matching files start collapsed. Select the arrow before a filename to load and display its matching lines, then select it again to collapse them. RSeekLite reads file contents on demand and indexes filenames and metadata.
+[Full search syntax and filters](REFERENCE.md#searching)
 
-## CLI
+## Optional NTFS service
 
-Use `RSeekLite-cli.exe` in CMD and PowerShell. It runs the copy of `RSeekLite.exe` in the same directory and uses the same index and settings as the desktop app. Keep both executables together when using the portable distribution.
+Windows uses the NTFS change journal to record events such as files and folders being created, renamed, or deleted. An **update sequence number (USN)** identifies a record's position in that journal. [Microsoft's change journal documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-records)
 
-Run `RSeekLite-cli.exe` without arguments to display help.
+Standard indexing works without the service. On indexed NTFS drives with a usable journal, the service lets RSeekLite resume from a saved journal position and catch up on changes made during indexing or while the app was closed. This can avoid a full drive scan at startup. The service starts on demand and also enables an explicit Master File Table (MFT) scan with `--reindex --scan mft`.
+
+Choose **Tools → Install NTFS service (administrator)…** and approve the Windows UAC prompt. To install from PowerShell, run this command from the folder containing RSeekLite.
 
 ```powershell
-.\RSeekLite-cli.exe --search 'ext:pdf' --json | ConvertFrom-Json | Select-Object -ExpandProperty path
-.\RSeekLite-cli.exe --search 'ext:pdf' --json > results.json
-.\RSeekLite-cli.exe --search 'ext:pdf' >> paths.txt 2> errors.txt
-.\RSeekLite-cli.exe --status > status.log 2>&1
-.\RSeekLite-cli.exe --content '^(ERROR|WARN)\b' --rg --folder 'D:\Projects' --ext log
+.\RSeekLite.exe --install-service
 ```
 
-```bat
-chcp 65001 >nul
-.\RSeekLite-cli.exe --search "ext:pdf" | findstr /i "report"
-.\RSeekLite-cli.exe --search "ext:pdf" --json > results.json
-.\RSeekLite-cli.exe --search "ext:pdf" >> paths.txt 2> errors.txt
-.\RSeekLite-cli.exe --status > status.log 2>&1
-```
+For an existing index, use **Tools → Rebuild index** after installation to start tracking changes through the journal. When the NTFS service is available and the index has a saved journal position, the status bar appends `(USN)` to the indexed item count, as in `12,345 indexed (USN)`.
 
-RSeekLite writes UTF-8 to a pipe. In PowerShell sessions that use another console encoding, run `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` before piping filenames or JSON with non-ASCII text.
+To uninstall the service, choose **Tools → Remove NTFS service (administrator)…** or run `.\RSeekLite.exe --uninstall-service`.
 
-`--rg` searches each line with a regular expression and prints `path:line:text`. Add `--ignore-case` (`-i`) to ignore case, or `--json` to include `matches` with `line_number` and `text` on each matching file. It searches the entire line and returns up to 256 KiB of its text, marking shortened lines with `…` in plain output and `truncated: true` in JSON. `--limit` counts files. For Office and PDF, line numbers refer to the extracted text.
+[NTFS indexing modes and service details](REFERENCE.md#ntfs-indexing-and-the-optional-windows-service)
 
-Content searches default to `--types all`, including plain text, Office documents, and PDFs with a text layer. Use `--types text`, `office`, or `pdf`, or pass an extension list with `--ext` to narrow the search.
+## Command line
 
-## MCP
-
-Start the local stdio server with `RSeekLite.exe --mcp` or copy the client configuration from **Tools → MCP…**. Add `--allow-root "D:\Projects"` to restrict the server to that directory and its descendants.
-
-To replay newline-delimited MCP requests from a file, use `RSeekLite-cli.exe --mcp < requests.jsonl > responses.jsonl` in CMD or `Get-Content requests.jsonl | .\RSeekLite-cli.exe --mcp > responses.jsonl` in PowerShell.
-
-Use `search_files` for names and metadata, `search_content` for text inside files, and `index_status` to check indexed roots. Both search tools accept an absolute Windows directory in `folder` to search its descendants and filename or metadata filters in `query`. Use `dc:` for creation dates and `dm:` for modification dates.
-
-For long searches, start with `"paginate":true` and follow `next_cursor` until it is null, including after an empty page. `index_status` distinguishes a readable index from a running tray host and reports the last index update in UTC.
-
-Omit `types` in `search_content` to search all supported formats, including plain text, Office documents, and PDF text layers.
-
-Pass `{"text":"^(ERROR|WARN)\\b","rg":true,"types":"custom","extensions":"log"}` to `search_content` for case-sensitive regex matching by line. Use `"case_sensitive":false` to ignore case. Each file includes `matches` with 1-based `line_number` and `text`. MCP returns up to 100 matches per file, with at most 4 KiB per line and 48 KiB of line text per file. `matches_truncated` marks omitted lines, and a line's `truncated` field marks shortened text. Cursor pagination counts files.
-
-[MCP configuration](REFERENCE.md#mcp-and-agent-skill) · [Agent skill](skills/rseeklite/SKILL.md)
-
-## Build
-
-Requires stable Rust, the x64 MSVC toolchain, and the Windows SDK.
+Keep **RSeekLite-cli.exe** next to **RSeekLite.exe**. The CLI uses the same index and settings as the desktop app. Run it without arguments for help.
 
 ```powershell
-cargo build --release --locked
+.\RSeekLite-cli.exe --search 'ext:pdf dm:today' --json
+.\RSeekLite-cli.exe --content 'release notes' --folder 'D:\Projects' --ext 'txt;md'
 ```
 
-## Documentation & License
+[CLI options, shell pipelines, and output formats](REFERENCE.md#command-line)
 
-[User and technical reference](REFERENCE.md) · [GPL-3.0-only](LICENSE)
+## MCP setup
+
+RSeekLite runs as a local **stdio** MCP server. Build the index in the desktop app first, then open **Tools → MCP…** and copy the configuration into your MCP client.
+
+For MCP clients that use an `mcpServers` JSON configuration, add the following entry. Set `command` to the full path to **RSeekLite.exe** and double each backslash in the JSON path. If `mcpServers` already exists in your client’s settings, add only the `rseeklite` entry inside it.
+
+```json
+{
+  "mcpServers": {
+    "rseeklite": {
+      "command": "C:\\Tools\\RSeekLite\\RSeekLite.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+Reconnect the MCP client and use `index_status` to check index availability and coverage. `search_files` finds files and folders by name, path, or metadata. `search_content` searches for text inside files. Add `"--allow-root", "D:\\Projects"` to the `args` array to limit access to a folder and its descendants.
+
+[MCP arguments, examples, and pagination](REFERENCE.md#mcp-and-agent-skill) · [Agent skill](skills/rseeklite/SKILL.md)
+
+## Documentation and license
+
+[Build and packaging](REFERENCE.md#build-test-and-distribute) · [Benchmarks](REFERENCE.md#measurements) · [GPL-3.0-only](LICENSE)
