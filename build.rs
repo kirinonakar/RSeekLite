@@ -25,6 +25,6 @@ fn main() {
         // The launcher links the manifest and version info without the app library.
         let resources = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
             .join("resource.lib");
-        println!("cargo:rustc-link-arg-bin=RSeekLite-cli={}", resources.display());
+        println!("cargo:rustc-link-arg-bin=rsl={}", resources.display());
     }
 }

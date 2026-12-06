@@ -50,10 +50,10 @@ For filename relevance, pass `"sort":"relevance"` in MCP or `--sort relevance` o
 
 ## CLI
 
-Use the first `RSeekLite-cli.exe` found on `PATH`. If it is absent from `PATH`, look for it alongside `RSeekLite.exe` in the installation, portable directory, or repository’s `dist` directory. Pass arguments individually and read UTF-8 JSON from stdout.
+Use the first `rsl.exe` found on `PATH`. If it is absent from `PATH`, look for it alongside `RSeekLite.exe` in the installation, portable directory, or repository’s `dist` directory. Pass arguments individually and read UTF-8 JSON from stdout.
 
 ```powershell
-$exe = Get-Command RSeekLite-cli.exe -CommandType Application -ErrorAction SilentlyContinue |
+$exe = Get-Command rsl.exe -CommandType Application -ErrorAction SilentlyContinue |
     Select-Object -First 1 -ExpandProperty Source
 ```
 
@@ -65,15 +65,16 @@ After resolving `$exe`, run the needed command.
 & $exe --content 'quarterly revenue' --types office --json --limit 25
 & $exe --content '^(ERROR|WARN)\b' --rg --ext log --folder 'D:\Projects'
 & $exe --content 'ERROR [0-9]+' --rg -F --ext log --folder 'D:\Projects'
+& $exe 'ERROR [0-9]+' --ext log
 & $exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
 & $exe --status
 ```
 
-Use `--data-dir` with the same absolute profile directory as the tray host when searching a portable profile. Connect a stdio MCP client by setting its command to the absolute executable path and its argument list to `["--mcp"]`. Opening the GUI is unnecessary.
+Use `--data-dir` with the same absolute profile directory as the tray host when searching a portable profile. Connect a stdio MCP client by setting its command to the full path of `RSeekLite.exe` and its argument list to `["--mcp"]`. Opening the GUI is unnecessary. The `rsl.exe` launcher forwards the same arguments, so `rsl.exe --mcp` behaves identically.
 
-Use `["--mcp", "--allow-root", "D:\\Projects"]` to restrict the server to an existing directory and its descendants.
+Use `["--mcp", "--allow-root", "D:\\Projects"]` with `RSeekLite.exe` to restrict the server to an existing directory and its descendants.
 
-Omit `--types` to search all supported file formats. Content searches without `--folder` stay inside the current directory; add `--global` to search the whole index. With `--rg`, plain output prints each path above its `line:text` matches, keeps 100 characters around the match with `...` for omitted text, and colors the output on a terminal. Add `--json` for one record per file with `matches`, or `--case` for a case-sensitive match. `--rg` patterns are regular expressions by default; add `-F` or `--fixed-strings` to match a literal string, and `--word` to apply word boundaries. PDF matches show page numbers, and Office line numbers refer to extracted text.
+Omit `--types` to search all supported file formats. Content searches without `--folder` stay inside the current directory; add `--global` to search the whole index. With `--rg`, plain output prints each path above its `line:text` matches, keeps 100 characters around the match with `...` for omitted text, and colors the output on a terminal. Add `--json` for one record per file with `matches`, or `--case` for a case-sensitive match. `--rg` patterns are regular expressions by default; add `-F` or `--fixed-strings` to match a literal string, and `--word` to apply word boundaries. PDF matches show page numbers, and Office line numbers refer to extracted text. A bare pattern as the first argument, as in `& $exe 'ERROR [0-9]+'`, runs the same search as `--content PATTERN --rg`.
 
 File sizes are bytes. Modification times are Unix seconds. For a path containing an unpaired UTF-16 surrogate, use the returned `path_utf16` array for lossless reconstruction.
 

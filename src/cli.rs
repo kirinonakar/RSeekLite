@@ -58,7 +58,7 @@ fn main() {
     let code = match run() {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
-            eprintln!("Could not run RSeekLite.exe next to RSeekLite-cli.exe: {error}");
+            eprintln!("Could not run RSeekLite.exe next to rsl.exe: {error}");
             1
         }
     };

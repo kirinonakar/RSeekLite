@@ -24,19 +24,20 @@ use windows_sys::Win32::{
     System::Console::*,
     UI::WindowsAndMessaging::*,
 };
-const HELP:&str="RSeekLite — Fast file search. Minimal memory. Powered by Rust.
-RSeekLite [--tray | --ui] [--data-dir DIRECTORY]
-RSeekLite --search-folder DIRECTORY  Open the search window scoped to a folder
-RSeekLite --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
-RSeekLite --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
-RSeekLite --content TEXT [--rg [-F]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
-RSeekLite --install-service | --uninstall-service
-RSeekLite --indexer                  One-shot elevated NTFS indexing
-RSeekLite --service                  Service Control Manager entry point
-RSeekLite --mcp [--allow-root PATH]   Local stdio MCP server, optionally scoped to one directory
-RSeekLite --licenses NEW.zip         Extract distribution notices
-RSeekLite --benchmark [COUNT] [--mmap]   Synthetic disk-backed index, JSON Lines
-RSeekLite --version
+const HELP:&str="rsl — Fast file search. Minimal memory. Powered by Rust.
+rsl [--tray | --ui] [--data-dir DIRECTORY]
+rsl --search-folder DIRECTORY  Open the search window scoped to a folder
+rsl --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
+rsl --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
+rsl --content TEXT [--rg [-F]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
+rsl TEXT                             Same as --content TEXT --rg
+rsl --install-service | --uninstall-service
+rsl --indexer                  One-shot elevated NTFS indexing
+rsl --service                  Service Control Manager entry point
+rsl --mcp [--allow-root PATH]   Local stdio MCP server, optionally scoped to one directory
+rsl --licenses NEW.zip         Extract distribution notices
+rsl --benchmark [COUNT] [--mmap]   Synthetic disk-backed index, JSON Lines
+rsl --version
 
 Search syntax (--search and the GUI search field)
   report                     Filename contains report
@@ -81,6 +82,15 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             std::env::set_var("RSEEKLITE_HOME", p);
         }
         args.drain(i..i + 2);
+    }
+    // A bare first argument runs the rg-style content search:
+    // `rsl TEXT` is the same as `rsl --content TEXT --rg`.
+    if let Some(first) = args.first().and_then(|value| value.to_str())
+        && !first.is_empty()
+        && !first.starts_with('-')
+    {
+        args.insert(0, "--content".into());
+        args.push("--rg".into());
     }
     let cmd = args.first().and_then(|a| a.to_str()).unwrap_or("");
     if !matches!(
@@ -173,7 +183,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
         "--hide" => {
             tray::signal("hide")?;
         }
-        "--mcp" | "mcp" => {
+        "--mcp" => {
             let root = match &args[1..] {
                 [] => None,
                 [flag, root] if flag == "--allow-root" => {

@@ -84,26 +84,27 @@ Matching files start collapsed. Select the arrow next to a filename to load and 
 
 ## Command line
 
-Run `RSeekLite-cli.exe` from CMD or PowerShell. It starts the copy of `RSeekLite.exe` alongside it, uses the same index and settings, and displays help when invoked without arguments.
+Run `rsl.exe` from CMD or PowerShell. It starts the copy of `RSeekLite.exe` alongside it, uses the same index and settings, and displays help when invoked without arguments.
 
 ```powershell
-.\RSeekLite-cli.exe --search 'report.pdf' --json
-.\RSeekLite-cli.exe --search '*.hwp' --limit 100 --json
-.\RSeekLite-cli.exe --search 'ext:rs' --sort date --desc --json
-.\RSeekLite-cli.exe --search 'ext:pdf dm:today' --folder 'D:\Projects' --json
-.\RSeekLite-cli.exe --content 'quarterly revenue' --types office --limit 30 --json
-.\RSeekLite-cli.exe --content 'quarterly revenue' --types pdf --limit 30 --json
-.\RSeekLite-cli.exe --content '^(ERROR|WARN)\b' --rg --folder 'D:\Projects' --ext log
-.\RSeekLite-cli.exe --content 'ERROR [0-9]+' --rg -F --folder 'D:\Projects' --ext log
-.\RSeekLite-cli.exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
-.\RSeekLite-cli.exe --status
-.\RSeekLite-cli.exe --reindex
-.\RSeekLite-cli.exe --compact-index
+.\rsl.exe --search 'report.pdf' --json
+.\rsl.exe --search '*.hwp' --limit 100 --json
+.\rsl.exe --search 'ext:rs' --sort date --desc --json
+.\rsl.exe --search 'ext:pdf dm:today' --folder 'D:\Projects' --json
+.\rsl.exe --content 'quarterly revenue' --types office --limit 30 --json
+.\rsl.exe --content 'quarterly revenue' --types pdf --limit 30 --json
+.\rsl.exe --content '^(ERROR|WARN)\b' --rg --folder 'D:\Projects' --ext log
+.\rsl.exe --content 'ERROR [0-9]+' --rg -F --folder 'D:\Projects' --ext log
+.\rsl.exe 'ERROR [0-9]+' --ext log
+.\rsl.exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
+.\rsl.exe --status
+.\rsl.exe --reindex
+.\rsl.exe --compact-index
 .\RSeekLite.exe --search-folder 'D:\My Projects'
 .\RSeekLite.exe --tray
 .\RSeekLite.exe --ui
-.\RSeekLite-cli.exe --hide
-.\RSeekLite-cli.exe --quit
+.\rsl.exe --hide
+.\rsl.exe --quit
 ```
 
 CLI search reads a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types all`. Use `--types text`, `office`, or `pdf` to select a preset, or `--ext 'toml;json'` to choose extensions.
@@ -112,6 +113,8 @@ Pass `--folder DIRECTORY` with `--search` or `--content` to search only the dire
 
 Add `--rg` to a `--content` search to match a regular expression against each line. Matching ignores case by default like `--content`, and `--case` makes it case-sensitive; `--word` applies word boundaries. Add `-F` or `--fixed-strings` to treat the pattern as a literal string while keeping the same line output. Plain output prints each path once above its matching `line:text` rows and keeps 100 characters on either side of the match, marking omitted text with `...`. On a terminal it colors the path, line numbers, and matched text; `NO_COLOR` disables colors. `--json` adds `matches` with 1-based `line_number` and `text` to each file record. The matcher searches the full line and returns up to 256 KiB of its text; such lines end in `…` in plain output when the match window reaches their end and have `"truncated":true` in JSON. PDF matches carry a `page` number, and plain output labels them `page N:` instead of a line number, while Office line numbers refer to the extracted text. `--limit` counts files.
 
+A bare first argument is shorthand for a line search: `rsl 'ERROR [0-9]+'` matches the same lines as `rsl --content 'ERROR [0-9]+' --rg`, including `-F`, `--case`, `--word`, `--folder`, `--ext`, and `--json`.
+
 Choose **Search → Sort by filename relevance** in the search window, pass `--sort relevance` on the CLI, or send `"sort":"relevance"` in MCP. The best positive literal filename term determines the rank. Exact names and stems come first, followed by prefixes, whole words, and other substrings. Ties use filename order.
 
 Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Supply `--data-dir D:\Portable\RSeekData` or set `RSEEKLITE_HOME` for a portable profile. Apply the same profile to tray, CLI and MCP processes. **Tools → Settings → Index** shows the current **Index folder**. Use **Open** to view it in File Explorer, or **Browse…** and **Save settings** to change it. Use a user-private location for the database and search history. `--reindex --root D:\Projects` saves an explicit folder scope and builds it synchronously.
@@ -119,18 +122,18 @@ Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Suppl
 ### Shell pipelines and redirection
 
 ```powershell
-.\RSeekLite-cli.exe --search 'ext:pdf' --json | ConvertFrom-Json | Select-Object -ExpandProperty path
-.\RSeekLite-cli.exe --search 'ext:pdf' --json > results.json
-.\RSeekLite-cli.exe --search 'ext:pdf' >> paths.txt 2> errors.txt
-.\RSeekLite-cli.exe --status > status.log 2>&1
+.\rsl.exe --search 'ext:pdf' --json | ConvertFrom-Json | Select-Object -ExpandProperty path
+.\rsl.exe --search 'ext:pdf' --json > results.json
+.\rsl.exe --search 'ext:pdf' >> paths.txt 2> errors.txt
+.\rsl.exe --status > status.log 2>&1
 ```
 
 ```bat
 chcp 65001 >nul
-.\RSeekLite-cli.exe --search "ext:pdf" | findstr /i "report"
-.\RSeekLite-cli.exe --search "ext:pdf" --json > results.json
-.\RSeekLite-cli.exe --search "ext:pdf" >> paths.txt 2> errors.txt
-.\RSeekLite-cli.exe --status > status.log 2>&1
+.\rsl.exe --search "ext:pdf" | findstr /i "report"
+.\rsl.exe --search "ext:pdf" --json > results.json
+.\rsl.exe --search "ext:pdf" >> paths.txt 2> errors.txt
+.\rsl.exe --status > status.log 2>&1
 ```
 
 RSeekLite writes UTF-8 to a pipe. In PowerShell sessions that use another console encoding, run `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` before piping filenames or JSON with non-ASCII text.
@@ -181,15 +184,17 @@ See [MCP setup](README.md#mcp-setup) for the client JSON. The configuration show
 
 Run `RSeekLite.exe --mcp --allow-root "D:\Projects"` to restrict MCP searches and status to an existing directory and its descendants. The same restriction applies when `folder` is omitted, and the server rejects folders that resolve outside the allowed directory. Without `--allow-root`, the server can search all indexed roots.
 
-To replay newline-delimited MCP requests from a file, use the CLI wrapper.
+To replay newline-delimited MCP requests from a file, run the server directly.
 
 ```powershell
-Get-Content requests.jsonl | .\RSeekLite-cli.exe --mcp > responses.jsonl
+Get-Content requests.jsonl | .\RSeekLite.exe --mcp > responses.jsonl
 ```
 
 ```bat
-.\RSeekLite-cli.exe --mcp < requests.jsonl > responses.jsonl
+.\RSeekLite.exe --mcp < requests.jsonl > responses.jsonl
 ```
+
+The `rsl.exe` launcher forwards the same arguments, so `rsl.exe --mcp` behaves identically.
 
 | Tool | Example arguments |
 |---|---|
@@ -289,7 +294,7 @@ python scripts/measure-windows.py
 .\scripts\package.ps1 -Version 1.0.0
 ```
 
-Use stable Rust with the x64 MSVC toolchain and Windows SDK. The Cargo target statically links the MSVC runtime and writes **RSeekLite.exe** and **RSeekLite-cli.exe** to **target/x86_64-pc-windows-msvc/release/**. The packaging script uses Inno Setup 6 and puts both executables, the per-user installer **RSeekLite-Setup-x64.exe**, and SHA-256 checksums under **dist**.
+Use stable Rust with the x64 MSVC toolchain and Windows SDK. The Cargo target statically links the MSVC runtime and writes **RSeekLite.exe** and **rsl.exe** to **target/x86_64-pc-windows-msvc/release/**. The packaging script uses Inno Setup 6 and puts both executables, the per-user installer **RSeekLite-Setup-x64.exe**, and SHA-256 checksums under **dist**.
 
 The tests cover live file changes, index generations and corruption recovery, query semantics, Unicode preservation, cancellation, raw journal bounds, hard-link directory records, content extraction, language selection, caption state, settings layout, and the MCP handshake and tool calls. Elevated service installation, full-volume MFT/USN operation, manual Explorer interactions and long-running production use need additional Windows verification.
 

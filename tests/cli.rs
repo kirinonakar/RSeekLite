@@ -8,7 +8,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const CLI_EXE: &str = env!("CARGO_BIN_EXE_RSeekLite-cli");
+const CLI_EXE: &str = env!("CARGO_BIN_EXE_rsl");
 const MCP_INITIALIZE: &str = concat!(
     r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
     "\n"
@@ -84,7 +84,7 @@ fn cmd_and_powershell_can_pipe_search_results() {
         .args([
             "/d",
             "/c",
-            r".\RSeekLite-cli.exe --search ext:pdf | findstr /l Report.PDF",
+            r".\rsl.exe --search ext:pdf | findstr /l Report.PDF",
         ])
         .output()
         .unwrap();
@@ -96,7 +96,7 @@ fn cmd_and_powershell_can_pipe_search_results() {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            r"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); .\RSeekLite-cli.exe --search ext:pdf --json | ConvertFrom-Json | ForEach-Object { $_.path }",
+            r"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); .\rsl.exe --search ext:pdf --json | ConvertFrom-Json | ForEach-Object { $_.path }",
         ])
         .output()
         .unwrap();
@@ -124,8 +124,8 @@ fn cmd_redirects_all_standard_streams() {
             .unwrap()
     };
     for line in [
-        r#".\RSeekLite-cli.exe --search ext:pdf --json > "%RSEEKLITE_PIPE_DIR%\results.jsonl""#,
-        r#".\RSeekLite-cli.exe --search ext:pdf --json >> "%RSEEKLITE_PIPE_DIR%\results.jsonl""#,
+        r#".\rsl.exe --search ext:pdf --json > "%RSEEKLITE_PIPE_DIR%\results.jsonl""#,
+        r#".\rsl.exe --search ext:pdf --json >> "%RSEEKLITE_PIPE_DIR%\results.jsonl""#,
     ] {
         let output = cmd(line);
         assert!(
@@ -141,7 +141,7 @@ fn cmd_redirects_all_standard_streams() {
     }
 
     let output = cmd(
-        r#".\RSeekLite-cli.exe --search ext:pdf --tray > "%RSEEKLITE_PIPE_DIR%\empty.txt" 2> "%RSEEKLITE_PIPE_DIR%\stderr.txt""#,
+        r#".\rsl.exe --search ext:pdf --tray > "%RSEEKLITE_PIPE_DIR%\empty.txt" 2> "%RSEEKLITE_PIPE_DIR%\stderr.txt""#,
     );
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(fs::metadata(dir.join("empty.txt")).unwrap().len(), 0);
@@ -150,7 +150,7 @@ fn cmd_redirects_all_standard_streams() {
             .unwrap()
             .contains("Unknown search option")
     );
-    let output = cmd(r#".\RSeekLite-cli.exe --search > "%RSEEKLITE_PIPE_DIR%\merged.txt" 2>&1"#);
+    let output = cmd(r#".\rsl.exe --search > "%RSEEKLITE_PIPE_DIR%\merged.txt" 2>&1"#);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stderr.is_empty());
     assert!(
@@ -161,7 +161,7 @@ fn cmd_redirects_all_standard_streams() {
 
     fs::write(dir.join("request.jsonl"), MCP_INITIALIZE).unwrap();
     let output = cmd(
-        r#".\RSeekLite-cli.exe --mcp < "%RSEEKLITE_PIPE_DIR%\request.jsonl" > "%RSEEKLITE_PIPE_DIR%\response.jsonl""#,
+        r#".\rsl.exe --mcp < "%RSEEKLITE_PIPE_DIR%\request.jsonl" > "%RSEEKLITE_PIPE_DIR%\response.jsonl""#,
     );
     assert!(output.status.success(), "{output:?}");
     let response: serde_json::Value =
@@ -181,20 +181,20 @@ fn powershell_redirects_standard_output_and_errors() {
         $results = Join-Path $env:RSEEKLITE_PIPE_DIR 'ps-results.jsonl'
         $stderr = Join-Path $env:RSEEKLITE_PIPE_DIR 'ps-stderr.txt'
         $merged = Join-Path $env:RSEEKLITE_PIPE_DIR 'ps-merged.txt'
-        .\RSeekLite-cli.exe --search ext:pdf --json > $results
+        .\rsl.exe --search ext:pdf --json > $results
         if ($LASTEXITCODE -ne 0) { throw 'Writing results failed' }
-        .\RSeekLite-cli.exe --search ext:pdf --json >> $results
+        .\rsl.exe --search ext:pdf --json >> $results
         if ($LASTEXITCODE -ne 0) { throw 'Appending results failed' }
         $ErrorActionPreference = 'Continue'
-        $stdout = .\RSeekLite-cli.exe --search ext:pdf --tray 2> $stderr
+        $stdout = .\rsl.exe --search ext:pdf --tray 2> $stderr
         if ($LASTEXITCODE -ne 1 -or $stdout -or !(Select-String -Quiet -LiteralPath $stderr -Pattern 'Unknown search option')) {
             throw 'Redirecting stderr failed'
         }
-        .\RSeekLite-cli.exe --search 2>&1 > $merged
+        .\rsl.exe --search 2>&1 > $merged
         if ($LASTEXITCODE -ne 1 -or !(Select-String -Quiet -LiteralPath $merged -Pattern 'Expected a search expression')) {
             throw 'Merging stderr failed'
         }
-        $reply = Get-Content -LiteralPath (Join-Path $env:RSEEKLITE_PIPE_DIR 'request.jsonl') | .\RSeekLite-cli.exe --mcp | ConvertFrom-Json
+        $reply = Get-Content -LiteralPath (Join-Path $env:RSEEKLITE_PIPE_DIR 'request.jsonl') | .\rsl.exe --mcp | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or $reply.id -ne 1 -or $reply.result.protocolVersion -ne '2025-11-25') {
             throw 'Piping stdin failed'
         }
@@ -866,6 +866,10 @@ fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
         "{}",
         String::from_utf8_lossy(&plain.stderr)
     );
+    // A bare pattern means --content PATTERN --rg.
+    let shorthand = cli(&home, &["^ERROR [0-9]+$", "--ext", "log"]);
+    assert!(shorthand.status.success());
+    assert_eq!(shorthand.stdout, plain.stdout);
     assert_eq!(
         String::from_utf8(plain.stdout).unwrap(),
         format!("{}\n2:ERROR 42\n3:error 43\n4:ERROR 7\n", log.display())

@@ -1,6 +1,6 @@
 [package]
 name = "rseeklite"
-version = "1.0.6"
+version = "1.0.7"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "A lightweight, high-speed Windows file search utility written in Rust and Slint, designed to minimize idle memory usage."
@@ -12,7 +12,7 @@ name = "RSeekLite"
 path = "src/main.rs"
 
 [[bin]]
-name = "RSeekLite-cli"
+name = "rsl"
 path = "src/cli.rs"
 test = false
 

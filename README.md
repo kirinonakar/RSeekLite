@@ -57,15 +57,16 @@ To uninstall the service, choose **Tools → Remove NTFS service (administrator)
 
 ## Command line
 
-Keep **RSeekLite-cli.exe** next to **RSeekLite.exe**. The CLI uses the same index and settings as the desktop app. Run it without arguments for help.
+Keep **rsl.exe** next to **RSeekLite.exe**. The CLI uses the same index and settings as the desktop app. Run it without arguments for help.
 
 ```powershell
-.\RSeekLite-cli.exe --search 'ext:pdf dm:today' --json
-.\RSeekLite-cli.exe --content 'release notes' --folder 'D:\Projects' --ext 'txt;md'
-.\RSeekLite-cli.exe --content '^(ERROR|WARN)\b' --rg --ext log
+.\rsl.exe --search 'ext:pdf dm:today' --json
+.\rsl.exe --content 'release notes' --folder 'D:\Projects' --ext 'txt;md'
+.\rsl.exe --content '^(ERROR|WARN)\b' --rg --ext log
+.\rsl.exe 'ERROR [0-9]+' --ext log
 ```
 
-Add `--rg` to a `--content` search for ripgrep-style line output. The pattern is a regular expression by default; use `-F` or `--fixed-strings` to match a literal string.
+Add `--rg` to a `--content` search for ripgrep-style line output. The pattern is a regular expression by default; use `-F` or `--fixed-strings` to match a literal string. A bare pattern is shorthand, so `rsl 'ERROR [0-9]+' --ext log` is the same as `rsl --content 'ERROR [0-9]+' --rg --ext log`.
 
 [CLI options, shell pipelines, and output formats](REFERENCE.md#command-line)
 
