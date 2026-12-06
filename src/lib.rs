@@ -69,7 +69,7 @@ Pass --folder DIRECTORY with --search or --content to search another indexed dir
 Add --rg to search each line with a regular expression and print each path above its numbered matching lines.
 Long lines keep 100 characters on either side of the match; omitted text appears as ...
 On a terminal, rg output colors the path, line numbers, and matched text.
-rg mode is case-sensitive by default. Use -i or --ignore-case to ignore case.";
+rg mode ignores case by default like --content. Use --case for a case-sensitive match.";
 fn run(mut args: Vec<OsString>) -> Result<()> {
     // Set the portable data root before starting any threads.
     if let Some(i) = args.iter().position(|v| v == "--data-dir") {
@@ -348,13 +348,14 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 opt.folder = Some(std::env::current_dir()?);
                 opt.folder_implicit = true;
             }
-            // Rg output trims long lines and colors matches, so keep a matcher for printing.
+            // Rg mode shares --content's case default so both modes return the same files.
+            let rg_case = body_case.unwrap_or(opt.case);
             let matcher = (rg && !json)
-                .then(|| content::Filter::rg(&body.text, body_case.unwrap_or(true), opt.word, 0))
+                .then(|| content::Filter::rg(&body.text, rg_case, opt.word, 0))
                 .transpose()?;
             let color = matcher.is_some() && color_stdout();
             if has_content {
-                body.rg_case = rg.then(|| body_case.unwrap_or(true));
+                body.rg_case = rg.then_some(rg_case);
                 opt.content = Some(search::ContentSearch::Preset(body));
             }
             let c = config::Config::load()?;

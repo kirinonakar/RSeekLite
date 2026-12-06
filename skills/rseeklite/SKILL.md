@@ -72,7 +72,7 @@ Use `--data-dir` with the same absolute profile directory as the tray host when 
 
 Use `["--mcp", "--allow-root", "D:\\Projects"]` to restrict the server to an existing directory and its descendants.
 
-Omit `--types` to search all supported file formats. Content searches without `--folder` stay inside the current directory. With `--rg`, plain output prints each path above its `line:text` matches, keeps 100 characters around the match with `...` for omitted text, and colors the output on a terminal. Add `--json` for one record per file with `matches`, or `--ignore-case` to ignore case. In Office and PDF files, line numbers refer to extracted text.
+Omit `--types` to search all supported file formats. Content searches without `--folder` stay inside the current directory. With `--rg`, plain output prints each path above its `line:text` matches, keeps 100 characters around the match with `...` for omitted text, and colors the output on a terminal. Add `--json` for one record per file with `matches`, or `--case` for a case-sensitive match. In Office and PDF files, line numbers refer to extracted text.
 
 File sizes are bytes. Modification times are Unix seconds. For a path containing an unpaired UTF-16 surrogate, use the returned `path_utf16` array for lossless reconstruction.
 

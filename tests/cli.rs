@@ -788,7 +788,7 @@ fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
     );
     assert_eq!(
         String::from_utf8(plain.stdout).unwrap(),
-        format!("{}\n2:ERROR 42\n4:ERROR 7\n", log.display())
+        format!("{}\n2:ERROR 42\n3:error 43\n4:ERROR 7\n", log.display())
     );
     let insensitive = ok(
         &home,
@@ -845,6 +845,28 @@ fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
         );
     }
     assert!(!cli(&home, &["--content", "[", "--rg"]).status.success());
+}
+
+#[test]
+fn rg_defaults_to_the_same_case_rules_as_content_search() {
+    let (_temp, root, home) = fixture();
+    fs::write(root.join("case.txt"), "Samsung\nsamsung\nSAMSUNG\n").unwrap();
+    ok(&home, &["--reindex"]);
+    let names = |args: &[&str]| {
+        let mut names = ok(&home, args)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names
+    };
+    let plain = names(&["--content", "samsung", "--json"]);
+    assert_eq!(plain, ["case.txt"]);
+    assert_eq!(names(&["--content", "samsung", "--rg", "--json"]), plain);
+    let sensitive = ok(&home, &["--content", "samsung", "--rg", "--case", "--json"]);
+    assert_eq!(sensitive[0]["matches"].as_array().unwrap().len(), 1);
 }
 
 #[test]
