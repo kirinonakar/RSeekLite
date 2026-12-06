@@ -1,6 +1,6 @@
 ---
 name: rseeklite
-description: Search indexed Windows filenames, folders, and text or Office document contents with RSeekLite. Use its local MCP server or CLI to locate files, filter results by metadata, or check index coverage.
+description: Search indexed Windows filenames, folders, and text or Office document contents with RSeekLite. Use its local MCP server or the CLI (rsl.exe) to locate files, filter results by metadata, or check index coverage.
 ---
 
 # RSeekLite
@@ -77,4 +77,3 @@ Use `["--mcp", "--allow-root", "D:\\Projects"]` with `RSeekLite.exe` to restrict
 Omit `--types` to search all supported file formats. Content searches without `--folder` stay inside the current directory; add `--global` to search the whole index. With `--rg`, plain output prints each path above its `line:text` matches, keeps 100 characters around the match with `...` for omitted text, and colors the output on a terminal. Add `--json` for one record per file with `matches`, or `--case` for a case-sensitive match. `--rg` patterns are regular expressions by default; add `-F` or `--fixed-strings` to match a literal string, and `--word` to apply word boundaries. PDF matches show page numbers, and Office line numbers refer to extracted text. A bare pattern as the first argument, as in `& $exe 'ERROR [0-9]+'`, runs the same search as `--content PATTERN --rg`.
 
 File sizes are bytes. Modification times are Unix seconds. For a path containing an unpaired UTF-16 surrogate, use the returned `path_utf16` array for lossless reconstruction.
-
