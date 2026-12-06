@@ -48,7 +48,7 @@ In **Behavior**, enable **Add File Explorer context menu** and click **Save sett
 | `ext:txt content:<release notes>` | TXT files containing both words |
 | `file: system:yes` | Files with the Windows System attribute |
 
-Spaces or `AND` require all terms. `!` or `NOT` excludes a term. `|` binds before spaces, so `report draft | final` requires `report` and either `draft` or `final`. Use `< >` to group terms explicitly. The textual `OR` alias keeps its lower precedence for saved queries. Use double quotes to keep spaces together and `*` or `?` for wildcards. Apply `regex:` to a single term or turn on **Regex** for the entire filename query. **About → Help** lists the query syntax in the app.
+Spaces or `AND` require all terms. `!` or `NOT` excludes a term. `|` binds before spaces, so `report draft | final` requires `report` and either `draft` or `final`. Use `< >` to group terms explicitly. The textual `OR` alias keeps its lower precedence for saved queries. Use double quotes to keep spaces together and `*` or `?` for wildcards. Apply `regex:` to a single term, or turn on **Regex** to treat the filename query and the **File contents** query as regular expressions. **About → Help** lists the query syntax in the app.
 
 Use `dc:` or `date-created:` for creation dates, `dm:` or `date-modified:` for modification dates, and `da:` or `date-accessed:` for access dates. Dates accept `YYYY-MM-DD`, `YYYY-MM`, `YYYY`, `today`, `yesterday`, `thisweek`, `thismonth`, `thisyear`, and rolling intervals such as `7days`. Day and month ranges use the local calendar and include the last day of the final period. Date and size filters accept `=`, `!=`, `>`, `>=`, `<`, and `<=`, with `..` for ranges and `;` for alternatives. Sizes default to bytes. `KB`, `MB`, `GB`, and `TB` use powers of 1024.
 
@@ -66,7 +66,7 @@ Hover over a truncated filename or path to read the full text. Click a column he
 
 ### Searching inside files
 
-Enable **File contents** and enter a phrase. The type checkboxes and filename input narrow candidates before files are opened. **All** searches supported documents and text files. **Text** includes plain text with uncommon extensions or no extension. Content matching uses literal text with the current case and whole-word settings.
+Enable **File contents** and enter a phrase. The type checkboxes and filename input narrow candidates before files are opened. **All** searches supported documents and text files. **Text** includes plain text with uncommon extensions or no extension. Content matching uses literal text with the current case and whole-word settings, or a regular expression against each line when **Regex** is enabled. **Match case** and **Whole word** apply in both modes.
 
 Cloud files participate in content searches when you select a folder or enter a filename or path keyword that narrows every branch of the query. RSeekLite skips files Windows marks offline or requiring recall, even in a narrowed search. Google Drive in streaming mode can fetch data during a narrowed search when its virtual drive reports the file as ordinary.
 
@@ -94,6 +94,7 @@ Run `RSeekLite-cli.exe` from CMD or PowerShell. It starts the copy of `RSeekLite
 .\RSeekLite-cli.exe --content 'quarterly revenue' --types office --limit 30 --json
 .\RSeekLite-cli.exe --content 'quarterly revenue' --types pdf --limit 30 --json
 .\RSeekLite-cli.exe --content '^(ERROR|WARN)\b' --rg --folder 'D:\Projects' --ext log
+.\RSeekLite-cli.exe --content 'ERROR [0-9]+' --rg -F --folder 'D:\Projects' --ext log
 .\RSeekLite-cli.exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
 .\RSeekLite-cli.exe --status
 .\RSeekLite-cli.exe --reindex
@@ -109,7 +110,7 @@ CLI search reads a transactionally consistent snapshot of the active database. F
 
 Pass `--folder DIRECTORY` with `--search` or `--content` to search only the directory's indexed descendants. The scope applies to every branch of an `OR` expression. A `--content` search without `--folder` searches the current directory; add `--global` to search the whole index, or pass `--folder` with an indexed directory.
 
-Add `--rg` to a `--content` search to match a regular expression against each line. Matching ignores case by default like `--content`, and `--case` makes it case-sensitive. Plain output prints each path once above its matching `line:text` rows and keeps 100 characters on either side of the match, marking omitted text with `...`. On a terminal it colors the path, line numbers, and matched text; `NO_COLOR` disables colors. `--json` adds `matches` with 1-based `line_number` and `text` to each file record. The matcher searches the full line and returns up to 256 KiB of its text; such lines end in `…` in plain output when the match window reaches their end and have `"truncated":true` in JSON. PDF matches carry a `page` number, and plain output labels them `page N:` instead of a line number, while Office line numbers refer to the extracted text. `--limit` counts files.
+Add `--rg` to a `--content` search to match a regular expression against each line. Matching ignores case by default like `--content`, and `--case` makes it case-sensitive; `--word` applies word boundaries. Add `-F` or `--fixed-strings` to treat the pattern as a literal string while keeping the same line output. Plain output prints each path once above its matching `line:text` rows and keeps 100 characters on either side of the match, marking omitted text with `...`. On a terminal it colors the path, line numbers, and matched text; `NO_COLOR` disables colors. `--json` adds `matches` with 1-based `line_number` and `text` to each file record. The matcher searches the full line and returns up to 256 KiB of its text; such lines end in `…` in plain output when the match window reaches their end and have `"truncated":true` in JSON. PDF matches carry a `page` number, and plain output labels them `page N:` instead of a line number, while Office line numbers refer to the extracted text. `--limit` counts files.
 
 Choose **Search → Sort by filename relevance** in the search window, pass `--sort relevance` on the CLI, or send `"sort":"relevance"` in MCP. The best positive literal filename term determines the rank. Exact names and stems come first, followed by prefixes, whole words, and other substrings. Ties use filename order.
 

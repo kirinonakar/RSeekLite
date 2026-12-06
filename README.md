@@ -21,7 +21,7 @@ RSeekLite is a lightweight Windows app for finding files by name, path, or conte
 2. Run **RSeekLite.exe** as your regular Windows user. The first run builds an index of accessible files and folders on connected drives. Standard indexing requires no administrator rights. To set the indexing scope, open **Tools → Settings → Index**.
 3. Once the index is ready, type a filename in the search box. Press **Ctrl+Alt+Space** to open search and **Esc** to return to the tray.
 
-To search inside files, turn on **File contents**, enter a word or phrase, and expand a result to see matching lines. Scanned PDFs need a text layer added by OCR.
+To search inside files, turn on **File contents**, enter a word or phrase, and expand a result to see matching lines. The **Match case**, **Whole word**, and **Regex** options apply to the content query as well. Scanned PDFs need a text layer added by OCR.
 
 To search within a folder, use **Search in folder…**. To launch a scoped search directly from Explorer, enable **Add File Explorer context menu** under **Tools → Settings → Behavior**, save, and choose **Search with RSeekLite** from a folder’s context menu. On Windows 11, check **Show more options** if needed.
 
@@ -62,7 +62,10 @@ Keep **RSeekLite-cli.exe** next to **RSeekLite.exe**. The CLI uses the same inde
 ```powershell
 .\RSeekLite-cli.exe --search 'ext:pdf dm:today' --json
 .\RSeekLite-cli.exe --content 'release notes' --folder 'D:\Projects' --ext 'txt;md'
+.\RSeekLite-cli.exe --content '^(ERROR|WARN)\b' --rg --ext log
 ```
+
+Add `--rg` to a `--content` search for ripgrep-style line output. The pattern is a regular expression by default; use `-F` or `--fixed-strings` to match a literal string.
 
 [CLI options, shell pipelines, and output formats](REFERENCE.md#command-line)
 
