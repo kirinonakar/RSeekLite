@@ -103,6 +103,8 @@ pub struct Filter {
     context: usize,
     cache_mib: u32,
     access: ReadPolicy,
+    /// Scan line by line so anchors follow line boundaries.
+    line_based: bool,
 }
 
 pub(crate) struct Scanner {
@@ -134,7 +136,9 @@ impl Filter {
         } else {
             text.to_owned()
         };
-        Self::from_pattern(&pattern, sensitive, 0, cache_mib)
+        let mut filter = Self::from_pattern(&pattern, sensitive, 0, cache_mib)?;
+        filter.line_based = true;
+        Ok(filter)
     }
     pub(crate) fn from_pattern(
         pattern: &str,
@@ -152,6 +156,7 @@ impl Filter {
             context,
             cache_mib,
             access: ReadPolicy::default(),
+            line_based: false,
         })
     }
 
@@ -203,6 +208,12 @@ impl LineLimits {
         count: usize::MAX,
         line_bytes: usize::MAX,
         total_bytes: usize::MAX,
+    };
+    /// Stop at the first matching line and keep no line text.
+    pub const FIRST_MATCH: Self = Self {
+        count: 0,
+        line_bytes: 0,
+        total_bytes: 0,
     };
 }
 
@@ -418,6 +429,18 @@ impl Scanner {
         limits: LineLimits,
         alternatives: &[Filter],
     ) -> Result<LineMatches> {
+        self.matching_lines_narrowed(p, exclude_hidden, cancel, limits, alternatives, false)
+    }
+
+    fn matching_lines_narrowed(
+        &mut self,
+        p: &Path,
+        exclude_hidden: bool,
+        cancel: &Cancellation<'_>,
+        limits: LineLimits,
+        alternatives: &[Filter],
+        narrowed: bool,
+    ) -> Result<LineMatches> {
         cancel.check()?;
         let filter = self.filter.clone();
         let streams = std::iter::once(&filter)
@@ -449,7 +472,7 @@ impl Scanner {
             lookahead,
             window_start: 0,
         };
-        let result = self.scan(p, exclude_hidden, cancel, Some(&mut lines), false);
+        let result = self.scan(p, exclude_hidden, cancel, Some(&mut lines), narrowed);
         cancel.check()?;
         result?;
         Ok(lines.matches)
@@ -464,6 +487,17 @@ impl Scanner {
         narrowed: bool,
     ) -> Result<bool> {
         cancel.check()?;
+        if lines.is_none() && self.filter.line_based {
+            let lines = self.matching_lines_narrowed(
+                p,
+                exclude_hidden,
+                cancel,
+                LineLimits::FIRST_MATCH,
+                &[],
+                narrowed,
+            )?;
+            return Ok(lines.truncated);
+        }
         let ext = p
             .extension()
             .unwrap_or_default()
@@ -606,4 +640,32 @@ impl Scanner {
 
 pub fn run_worker(ext: &str) -> Result<()> {
     worker::run(ext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cancellation, Filter};
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn rg_filter_matches_each_line_with_case_and_word_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+        std::fs::write(&path, "first line\nERROR 42\nlast line\n").unwrap();
+        let request = AtomicBool::new(false);
+        let finished = AtomicBool::new(false);
+        let cancel = Cancellation {
+            request: &request,
+            finished: &finished,
+        };
+        let matches = |pattern: &str, case: bool, word: bool| {
+            let mut scanner = Filter::rg(pattern, case, word, 0).unwrap().scanner();
+            scanner.matches(&path, false, &cancel).unwrap()
+        };
+        assert!(matches("^ERROR", true, false));
+        assert!(!matches("^error", true, false));
+        assert!(matches("^error", false, false));
+        assert!(!matches("ERR", true, true));
+        assert!(matches("ERROR", true, true));
+    }
 }

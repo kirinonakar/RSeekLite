@@ -858,6 +858,45 @@ fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
     assert!(!cli(&home, &["--content", "[", "--rg"]).status.success());
 }
 
+
+#[test]
+fn rg_fixed_strings_searches_literally() {
+    use serde_json::json;
+
+    let (_temp, root, home) = fixture();
+    fs::write(root.join("literal.txt"), "a.b\naxb\nERROR 42\n").unwrap();
+    ok(&home, &["--reindex"]);
+    let hit = |args: &[&str]| {
+        ok(&home, args)
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["name"] == "literal.txt")
+            .cloned()
+    };
+    let regex = hit(&["--content", "a.b", "--rg", "--json"]).unwrap();
+    assert_eq!(
+        regex["matches"],
+        json!([
+            {"line_number":1,"text":"a.b"},
+            {"line_number":2,"text":"axb"}
+        ])
+    );
+    let fixed = hit(&["--content", "a.b", "--rg", "-F", "--json"]).unwrap();
+    assert_eq!(
+        fixed["matches"],
+        json!([{"line_number":1,"text":"a.b"}])
+    );
+    let long = hit(&["--content", "error 42", "--rg", "--fixed-strings", "--json"]).unwrap();
+    assert_eq!(
+        long["matches"],
+        json!([{"line_number":3,"text":"ERROR 42"}])
+    );
+    assert!(hit(&["--content", "error 42", "--rg", "-F", "--case", "--json"]).is_none());
+    let bracket = cli(&home, &["--content", "[", "--rg", "-F", "--json"]);
+    assert!(bracket.status.success());
+    assert_eq!(String::from_utf8(bracket.stdout).unwrap().trim(), "[]");
+}
 #[test]
 fn rg_defaults_to_the_same_case_rules_as_content_search() {
     let (_temp, root, home) = fixture();

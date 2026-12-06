@@ -138,9 +138,12 @@ pub(crate) fn preview_filters(query: &str, opt: &Options) -> Result<Vec<content:
     let access = read_policy(opt).with_cloud(cloud_selector(&expression, opt).is_some());
     let mut filters = Vec::new();
     if let Some(ContentSearch::SelectedTypes(text)) = &opt.content {
-        filters.push(
-            content::Filter::new(text, opt.case, opt.word, cache_mib)?.with_access(access.clone()),
-        );
+        let filter = if opt.regex {
+            content::Filter::rg(text, opt.case, opt.word, cache_mib)?
+        } else {
+            content::Filter::new(text, opt.case, opt.word, cache_mib)?
+        };
+        filters.push(filter.with_access(access.clone()));
     }
     let mut terms = Vec::new();
     expression.visit_terms(false, &mut |term, inverted| {
@@ -875,7 +878,12 @@ pub fn plan_cancellable(
                 }
             };
             cond = format!("({filter}) AND ({cond})");
-            Some(content::Filter::new(text, opt.case, opt.word, document_cache_mib)?)
+            let filter = if opt.regex {
+                content::Filter::rg(text, opt.case, opt.word, document_cache_mib)?
+            } else {
+                content::Filter::new(text, opt.case, opt.word, document_cache_mib)?
+            };
+            Some(filter)
         }
         request => {
             if !(files && folders) {

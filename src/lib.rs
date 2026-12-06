@@ -29,7 +29,7 @@ RSeekLite [--tray | --ui] [--data-dir DIRECTORY]
 RSeekLite --search-folder DIRECTORY  Open the search window scoped to a folder
 RSeekLite --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
 RSeekLite --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
-RSeekLite --content TEXT [--rg] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
+RSeekLite --content TEXT [--rg [-F]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
 RSeekLite --install-service | --uninstall-service
 RSeekLite --indexer                  One-shot elevated NTFS indexing
 RSeekLite --service                  Service Control Manager entry point
@@ -67,6 +67,7 @@ Use --content TEXT for a literal search inside files.
 Content searches use --types all by default and stay inside the current directory.
 Add --global to search the whole index, or pass --folder DIRECTORY to search another directory.
 Add --rg to search each line with a regular expression and print each path above its numbered matching lines.
+Pass -F or --fixed-strings with --rg to match the pattern as a literal string.
 Long lines keep 100 characters on either side of the match; omitted text appears as ...
 PDF matches show page numbers instead of line numbers.
 On a terminal, rg output colors the path, line numbers, and matched text.
@@ -273,6 +274,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             };
             let mut has_content = cmd == "--content";
             let mut rg = false;
+            let mut fixed = false;
             let mut body_case = None;
             if cmd == "--content" {
                 body.text = first_arg.to_string();
@@ -318,6 +320,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     "--json" => json = true,
                     "--global" => global = true,
                     "--rg" => rg = true,
+                    "-F" | "--fixed-strings" => fixed = true,
                     "--case" => {
                         opt.case = true;
                         body_case = Some(true);
@@ -358,11 +361,17 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             // Rg mode shares --content's case default so both modes return the same files.
             let rg_case = body_case.unwrap_or(opt.case);
             let matcher = (rg && !json)
-                .then(|| content::Filter::rg(&body.text, rg_case, opt.word, 0))
+                .then(|| {
+                    if fixed {
+                        content::Filter::new(&body.text, rg_case, opt.word, 0)
+                    } else {
+                        content::Filter::rg(&body.text, rg_case, opt.word, 0)
+                    }
+                })
                 .transpose()?;
             let color = matcher.is_some() && color_stdout();
             if has_content {
-                body.rg_case = rg.then_some(rg_case);
+                body.rg_case = (rg && !fixed).then_some(rg_case);
                 opt.content = Some(search::ContentSearch::Preset(body));
             }
             let c = config::Config::load()?;
