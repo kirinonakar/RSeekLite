@@ -29,7 +29,7 @@ RSeekLite [--tray | --ui] [--data-dir DIRECTORY]
 RSeekLite --search-folder DIRECTORY  Open the search window scoped to a folder
 RSeekLite --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
 RSeekLite --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
-RSeekLite --content TEXT [--rg] [--ignore-case] [--word] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
+RSeekLite --content TEXT [--rg] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
 RSeekLite --install-service | --uninstall-service
 RSeekLite --indexer                  One-shot elevated NTFS indexing
 RSeekLite --service                  Service Control Manager entry point
@@ -65,7 +65,7 @@ Search syntax (--search and the GUI search field)
 Regex mode (--regex) treats the whole query as one regular expression.
 Use --content TEXT for a literal search inside files.
 Content searches use --types all by default and stay inside the current directory.
-Pass --folder DIRECTORY with --search or --content to search another indexed directory.
+Add --global to search the whole index, or pass --folder DIRECTORY to search another directory.
 Add --rg to search each line with a regular expression and print each path above its numbered matching lines.
 Long lines keep 100 characters on either side of the match; omitted text appears as ...
 On a terminal, rg output colors the path, line numbers, and matched text.
@@ -279,6 +279,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             let mut opt = search::Options::default();
             let mut limit = None;
             let mut json = false;
+            let mut global = false;
             let mut rest = args[2..].iter();
             while let Some(k) = rest.next() {
                 match k.to_str().unwrap_or("") {
@@ -314,6 +315,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                         )
                     }
                     "--json" => json = true,
+                    "--global" => global = true,
                     "--rg" => rg = true,
                     "--case" => {
                         opt.case = true;
@@ -343,7 +345,11 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 }
             }
             ensure!(!rg || has_content, "--rg requires --content PATTERN");
-            if has_content && opt.folder.is_none() {
+            ensure!(
+                !global || opt.folder.is_none(),
+                "--folder and --global cannot be combined"
+            );
+            if has_content && !global && opt.folder.is_none() {
                 // Stay inside the current directory like rg unless --folder widens the scope.
                 opt.folder = Some(std::env::current_dir()?);
                 opt.folder_implicit = true;

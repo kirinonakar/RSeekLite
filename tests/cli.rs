@@ -617,6 +617,12 @@ fn content_search_defaults_to_the_current_directory() {
     let mut widened = content.to_vec();
     widened.extend(["--folder", root.to_str().unwrap()]);
     assert_eq!(names(&nested, &widened), ["deep.txt", "top.txt"]);
+    let mut whole = content.to_vec();
+    whole.push("--global");
+    assert_eq!(names(&nested, &whole), ["deep.txt", "top.txt"]);
+    let mut conflict = whole.clone();
+    conflict.extend(["--folder", root.to_str().unwrap()]);
+    assert!(!cli_in(&nested, &home, &conflict).status.success());
 }
 
 #[test]
