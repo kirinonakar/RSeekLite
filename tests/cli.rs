@@ -39,6 +39,9 @@ fn ok(home: &Path, args: &[&str]) -> serde_json::Value {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     serde_json::from_slice(&o.stdout).unwrap()
 }
+fn payload(response: &serde_json::Value) -> serde_json::Value {
+    serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap()
+}
 fn fixture() -> (TempDir, PathBuf, PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().join("files");
@@ -391,7 +394,8 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
             json!({"name":"search_content","arguments":arguments}),
         );
         assert_eq!(response["isError"], false, "{response}");
-        let names = response["structuredContent"]["results"]
+        let data = payload(&response);
+        let names = data["results"]
             .as_array()
             .unwrap()
             .iter()
@@ -406,12 +410,13 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
                 "folder":scope,"query":query,"limit":1,"offset":offset
             }}),
         );
+        let data = payload(&page);
         assert_eq!(
-            page["structuredContent"]["results"],
+            data["results"],
             json!([expected[offset]])
         );
         assert_eq!(
-            page["structuredContent"]["next_offset"],
+            data["next_offset"],
             json!((offset < 2).then_some(offset + 1))
         );
     }
@@ -421,14 +426,13 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
             "folder":scope,"text":"unique body"
         }}),
     );
-    assert_eq!(content["structuredContent"]["results"], body);
-    let rg = request(
+    assert_eq!(payload(&content)["results"], body);
+    let rg = payload(&request(
         "tools/call",
         json!({"name":"search_content","arguments":{
             "folder":scope,"text":"cursor text$|^second","rg":true,"case_sensitive":false
         }}),
-    )["structuredContent"]
-        .clone();
+    ));
     assert_eq!(
         rg["results"][0]["matches"],
         json!([
@@ -436,27 +440,25 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
             {"line_number":2,"text":"Second line"}
         ])
     );
-    let rg_page = request(
+    let rg_page = payload(&request(
         "tools/call",
         json!({"name":"search_content","arguments":{
             "folder":scope,"text":"cursor text$|^second","rg":true,"case_sensitive":false,
             "paginate":true,"limit":1
         }}),
-    )["structuredContent"]
-        .clone();
+    ));
     assert_eq!(rg_page["results"][0], rg["results"][0]);
-    let rg_next = request(
+    let rg_next = payload(&request(
         "tools/call",
         json!({"name":"search_content","arguments":{"cursor":rg_page["next_cursor"],"limit":1}}),
-    )["structuredContent"]
-        .clone();
+    ));
     assert_eq!(rg_next["results"][0], rg["results"][1]);
-    let first = request(
+    let first = payload(&request(
         "tools/call",
         json!({"name":"search_content","arguments":{
             "folder":scope,"text":"cursor text","paginate":true,"limit":1
         }}),
-    )["structuredContent"].clone();
+    ));
     assert_eq!(first["results"][0]["name"], "inside.txt");
     let cursor = first["next_cursor"].as_str().unwrap();
 
@@ -466,10 +468,10 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         fs::remove_file(cache).unwrap();
     }
     fs::remove_file(scope.join("later.txt")).unwrap();
-    let second = request(
+    let second = payload(&request(
         "tools/call",
         json!({"name":"search_content","arguments":{"cursor":cursor,"limit":1}}),
-    )["structuredContent"].clone();
+    ));
     assert_eq!(second["results"][0]["name"], "later.txt");
     assert_eq!(second["index_generation"], first["index_generation"]);
     assert_eq!(second["index_revision"], first["index_revision"]);
@@ -480,13 +482,14 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
             "folder":scope,"query":query
         }}),
     );
-    assert_eq!(fallback["structuredContent"]["results"], expected);
-    assert_ne!(fallback["structuredContent"]["index_generation"], first["index_generation"]);
+    let fallback_data = payload(&fallback);
+    assert_eq!(fallback_data["results"], expected);
+    assert_ne!(fallback_data["index_generation"], first["index_generation"]);
     let contents = request(
         "tools/call",
         json!({"name":"search_files","arguments":{"folder":scope}}),
     );
-    assert_eq!(contents["structuredContent"]["results"], expected);
+    assert_eq!(payload(&contents)["results"], expected);
     let invalid = request(
         "tools/call",
         json!({"name":"search_files","arguments":{"folder":"Projects"}}),
@@ -498,12 +501,13 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         format!("{long}\n{}", "MARK more\n".repeat(105)),
     )
     .unwrap();
-    let rg_capped = request(
+    let capped = payload(&request(
         "tools/call",
         json!({"name":"search_content","arguments":{
             "folder":scope,"text":"^MARK","rg":true
         }}),
-    )["structuredContent"]["results"][0].clone();
+    ));
+    let rg_capped = capped["results"][0].clone();
     let lines = rg_capped["matches"].as_array().unwrap();
     assert_eq!(lines.len(), 100);
     assert_eq!(lines[0]["truncated"], true);
@@ -697,7 +701,7 @@ fn mcp_allow_root_bounds_search_and_status_even_with_an_indexed_junction() {
         serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
     };
 
-    let status = call("index_status", json!({}))["structuredContent"].clone();
+    let status = payload(&call("index_status", json!({})));
     assert_eq!(status["roots"], json!([allowed]));
     assert_eq!(status["host_running"], false);
     assert_eq!(status["engine"], "Stopped");
@@ -705,17 +709,18 @@ fn mcp_allow_root_bounds_search_and_status_even_with_an_indexed_junction() {
     assert_eq!(status["index_available"], true);
     chrono::DateTime::parse_from_rfc3339(status["last_updated"].as_str().unwrap()).unwrap();
     lock.try_lock().unwrap();
-    let running = call("index_status", json!({}))["structuredContent"].clone();
+    let running = payload(&call("index_status", json!({})));
     assert_eq!(running["host_running"], true);
     assert_eq!(running["ready"], true);
     drop(lock);
     assert_eq!(
-        call("index_status", json!({}))["structuredContent"]["host_running"],
+        payload(&call("index_status", json!({})))["host_running"],
         false
     );
 
     let has_only_inside = |reply: Value| {
-        let results = reply["structuredContent"]["results"].as_array().unwrap();
+        let data = payload(&reply);
+        let results = data["results"].as_array().unwrap();
         assert_eq!(results.len(), 1, "{reply}");
         assert_eq!(results[0]["path"], json!(allowed.join("inside.txt")));
     };
@@ -740,7 +745,7 @@ fn mcp_allow_root_bounds_search_and_status_even_with_an_indexed_junction() {
         json!({"query":"content:\"boundary phrase\""}),
     ));
     assert_eq!(
-        call("search_files", json!({"query":"dupe:stem inside.txt"}))["structuredContent"]["results"],
+        payload(&call("search_files", json!({"query":"dupe:stem inside.txt"})))["results"],
         json!([])
     );
     for folder in [

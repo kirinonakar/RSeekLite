@@ -23,15 +23,16 @@ with tempfile.TemporaryDirectory() as t:
     def request(i,method,params):
         p.stdin.write(json.dumps(dict(jsonrpc="2.0",id=i,method=method,params=params))+"\n");p.stdin.flush()
         r=json.loads(p.stdout.readline());assert r["id"]==i;return r["result"]
+    def payload(r):return json.loads(r["content"][0]["text"])
     try:
         assert request(1,"initialize",{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}})["capabilities"]=={"tools":{}}
         p.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');p.stdin.flush()
         assert len(request(2,"tools/list",{})["tools"])==3
         for i,(tool,arguments) in enumerate([("search_files",{"query":"report","limit":25}),("search_content",{"text":"quarterly revenue","types":"custom","extensions":"md"})],3):
             r=request(i,"tools/call",{"name":tool,"arguments":arguments})
-            assert not r["isError"] and r["structuredContent"]["results"][0]["name"]=="report.md"
+            assert not r["isError"] and payload(r)["results"][0]["name"]=="report.md"
         r=request(5,"tools/call",{"name":"index_status","arguments":{}})
-        assert r["structuredContent"]["records"]==2
+        assert payload(r)["records"]==2
     finally:p.stdin.close();p.wait(timeout=5)
     cfgpath=base/"profile/settings.json"
     cfg=json.loads(cfgpath.read_text(encoding="utf8"))

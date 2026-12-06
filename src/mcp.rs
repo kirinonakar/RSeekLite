@@ -667,7 +667,7 @@ fn run_session(
                         return;
                     }
                     let result = match outcome {
-                        Ok(Ok(v)) => json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false}),
+                        Ok(Ok(v)) => json!({"content":[{"type":"text","text":v.to_string()}],"isError":false}),
                         Ok(Err(e)) => json!({"content":[{"type":"text","text":format!("{e:#}")}],"isError":true}),
                         Err(_) => json!({"content":[{"type":"text","text":"Search request failed unexpectedly"}],"isError":true}),
                     };
