@@ -1436,7 +1436,7 @@ fn searches_pdf_text_by_type_and_custom_extension() {
         let hits = ok(&home, rg);
         assert_eq!(
             hits[0]["matches"][0],
-            serde_json::json!({"line_number":2,"text":"한글"})
+            serde_json::json!({"line_number":2,"page":1,"text":"한글"})
         );
     }
     // The large-PDF worker uses the same line boundaries as the in-process parser.
@@ -1462,6 +1462,47 @@ fn searches_pdf_text_by_type_and_custom_extension() {
             ]
         ),
         serde_json::json!([])
+    );
+}
+
+#[test]
+fn rg_reports_pdf_page_numbers() {
+    let (_temp, root, home) = fixture();
+    let mut pdf = text_pdf();
+    let first = *pdf.get_pages().values().next().unwrap();
+    let (pages_id, contents) = {
+        let page = pdf.get_object(first).unwrap().as_dict().unwrap();
+        (
+            page.get(b"Parent").unwrap().as_reference().unwrap(),
+            page.get(b"Contents").unwrap().clone(),
+        )
+    };
+    let second = pdf.add_object(lopdf::dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => contents
+    });
+    let pages = pdf.get_object_mut(pages_id).unwrap().as_dict_mut().unwrap();
+    let mut kids = pages.get(b"Kids").unwrap().as_array().unwrap().clone();
+    kids.push(second.into());
+    pages.set("Kids", kids);
+    pages.set("Count", 2i64);
+    pdf.save(root.join("pages.PDF")).unwrap();
+    ok(&home, &["--reindex"]);
+    let hits = ok(
+        &home,
+        &["--content", "^한글$", "--types", "pdf", "--rg", "--json"],
+    );
+    let matches = hits[0]["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0]["page"], 1);
+    assert_eq!(matches[1]["page"], 2);
+    let plain = cli(&home, &["--content", "^한글$", "--types", "pdf", "--rg"]);
+    assert!(plain.status.success());
+    assert_eq!(
+        String::from_utf8(plain.stdout).unwrap(),
+        format!(
+            "{}\npage 1:한글\npage 2:한글\n",
+            root.join("pages.PDF").display()
+        )
     );
 }
 

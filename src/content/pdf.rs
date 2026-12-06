@@ -101,6 +101,11 @@ fn scan(
         }
         if line_breaks {
             text.truncate(text.trim_end_matches([' ', '\t']).len());
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            // A form feed marks the page boundary so the line scanner can report pages.
+            text.push('\u{c}');
         }
         if visit(&text) {
             return Ok(true);

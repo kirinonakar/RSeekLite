@@ -209,6 +209,9 @@ impl LineLimits {
 #[derive(serde::Serialize)]
 pub(crate) struct MatchLine {
     pub line_number: usize,
+    /// PDF matches report the page that held the line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<usize>,
     pub text: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
@@ -224,6 +227,8 @@ struct Lines<'a> {
     matches: LineMatches,
     limits: LineLimits,
     number: usize,
+    page: usize,
+    pages: bool,
     bytes: usize,
     cancel: &'a Cancellation<'a>,
     matcher: Regex,
@@ -249,6 +254,7 @@ impl Lines<'_> {
     fn reset(&mut self) {
         self.matches = LineMatches::default();
         self.number = 0;
+        self.page = 1;
         self.bytes = 0;
         self.pending.clear();
         self.long_line = None;
@@ -329,8 +335,13 @@ impl Lines<'_> {
         if self.cancel.check().is_err() {
             return true;
         }
-        self.number += 1;
         let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // PDF extractors separate pages with a form feed.
+        if self.pages && line == b"\x0c" {
+            self.page += 1;
+            return false;
+        }
+        self.number += 1;
         if !self.matcher.is_match(line)
             && !self
                 .alternatives
@@ -371,6 +382,7 @@ impl Lines<'_> {
             .min(self.limits.total_bytes);
         self.matches.lines.push(MatchLine {
             line_number: self.number,
+            page: self.pages.then_some(self.page),
             text,
             truncated,
         });
@@ -417,10 +429,16 @@ impl Scanner {
             .map(|stream| stream.pattern.lookahead())
             .max()
             .unwrap_or(5);
+        let pages = p
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
         let mut lines = Lines {
             matches: LineMatches::default(),
             limits,
             number: 0,
+            page: 1,
+            pages,
             bytes: 0,
             cancel,
             matcher: filter.matcher.clone(),
@@ -505,8 +523,9 @@ impl Scanner {
             };
             let mut key = crate::index::raw(p.as_os_str());
             if pdf_lines {
-                // Keep line-preserving PDF text separate from the existing phrase-search cache.
-                key.extend_from_slice(&[0, 0]);
+                // Keep line-preserving PDF text separate from the phrase-search cache.
+                // Version 1 adds the page markers the line scanner reads.
+                key.extend_from_slice(&[0, 1]);
             }
             if let Ok(Some(matched)) =
                 cache.lookup(&key, &stamp, cancel, |text| visit(&mut lines, text))

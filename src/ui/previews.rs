@@ -22,12 +22,12 @@ fn preview_text(result: Result<LineMatches>, ko: bool) -> Vec<SharedString> {
                 .into_iter()
                 .map(|line| {
                     let suffix = if line.truncated { "…" } else { "" };
-                    format!(
-                        "{}: {}{suffix}",
-                        line.line_number,
-                        line.text.replace('\t', "    ")
-                    )
-                    .into()
+                    let at = match line.page {
+                        Some(page) if ko => format!("페이지 {page}"),
+                        Some(page) => format!("page {page}"),
+                        None => line.line_number.to_string(),
+                    };
+                    format!("{at}: {}{suffix}", line.text.replace('\t', "    ")).into()
                 })
                 .collect::<Vec<_>>();
             if result.truncated {

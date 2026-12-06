@@ -68,6 +68,7 @@ Content searches use --types all by default and stay inside the current director
 Add --global to search the whole index, or pass --folder DIRECTORY to search another directory.
 Add --rg to search each line with a regular expression and print each path above its numbered matching lines.
 Long lines keep 100 characters on either side of the match; omitted text appears as ...
+PDF matches show page numbers instead of line numbers.
 On a terminal, rg output colors the path, line numbers, and matched text.
 rg mode ignores case by default like --content. Use --case for a case-sensitive match.";
 fn run(mut args: Vec<OsString>) -> Result<()> {
@@ -461,6 +462,14 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
 
 const MATCH_CONTEXT: usize = 100;
 
+/// PDF matches report a page number instead of a text line.
+fn match_location(line: &content::MatchLine) -> String {
+    match line.page {
+        Some(page) => format!("page {page}"),
+        None => line.line_number.to_string(),
+    }
+}
+
 /// Print one file's matches with rg's heading layout: the path once, then the
 /// numbered lines. Long lines keep 100 characters on either side of the match.
 fn write_matches(
@@ -478,7 +487,7 @@ fn write_matches(
     for line in &lines.lines {
         let Some(matcher) = matcher else {
             let suffix = if line.truncated { "…" } else { "" };
-            writeln!(out, "{}:{}{suffix}", line.line_number, line.text)?;
+            writeln!(out, "{}:{}{suffix}", match_location(line), line.text)?;
             continue;
         };
         let mut ranges = matcher.match_ranges(&line.text);
@@ -486,10 +495,11 @@ fn write_matches(
             line.text.is_char_boundary(range.start) && line.text.is_char_boundary(range.end)
         });
         let (start, end) = match_window(&line.text, &ranges);
+        let label = match_location(line);
         if color {
-            write!(out, "\x1b[32m{}\x1b[0m:", line.line_number)?;
+            write!(out, "\x1b[32m{label}\x1b[0m:")?;
         } else {
-            write!(out, "{}:", line.line_number)?;
+            write!(out, "{label}:")?;
         }
         if start > 0 {
             write!(out, "...")?;
