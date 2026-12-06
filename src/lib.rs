@@ -15,8 +15,8 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::HashMap,
     ffi::OsString,
-    io::{self, Write},
-    path::PathBuf,
+    io::{self, IsTerminal, Write},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use windows_sys::Win32::{
@@ -64,8 +64,11 @@ Search syntax (--search and the GUI search field)
   \"exact phrase\"             Double quotes keep words with spaces together
 Regex mode (--regex) treats the whole query as one regular expression.
 Use --content TEXT for a literal search inside files.
-Content searches use --types all by default.
-Add --rg to search each line with a regular expression and print path:line:text.
+Content searches use --types all by default and stay inside the current directory.
+Pass --folder DIRECTORY with --search or --content to search another indexed directory.
+Add --rg to search each line with a regular expression and print each path above its numbered matching lines.
+Long lines keep 100 characters on either side of the match; omitted text appears as ...
+On a terminal, rg output colors the path, line numbers, and matched text.
 rg mode is case-sensitive by default. Use -i or --ignore-case to ignore case.";
 fn run(mut args: Vec<OsString>) -> Result<()> {
     // Set the portable data root before starting any threads.
@@ -340,6 +343,16 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 }
             }
             ensure!(!rg || has_content, "--rg requires --content PATTERN");
+            if has_content && opt.folder.is_none() {
+                // Stay inside the current directory like rg unless --folder widens the scope.
+                opt.folder = Some(std::env::current_dir()?);
+                opt.folder_implicit = true;
+            }
+            // Rg output trims long lines and colors matches, so keep a matcher for printing.
+            let matcher = (rg && !json)
+                .then(|| content::Filter::rg(&body.text, body_case.unwrap_or(true), opt.word, 0))
+                .transpose()?;
+            let color = matcher.is_some() && color_stdout();
             if has_content {
                 body.rg_case = rg.then(|| body_case.unwrap_or(true));
                 opt.content = Some(search::ContentSearch::Preset(body));
@@ -348,6 +361,15 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             opt.document_cache_mib = Some(c.document_cache_mib());
             let (path, db) = index::active_reader(&c)?;
             db.execute_batch("BEGIN")?;
+            if opt.folder_implicit
+                && let Some(folder) = &opt.folder
+                && index::scope_roots(&db, folder)?.is_empty()
+            {
+                eprintln!(
+                    "No indexed files under {}. Pass --folder to search elsewhere.",
+                    folder.display()
+                );
+            }
             let mut w = io::BufWriter::new(io::stdout().lock());
             let mut first = true;
             let view = search_cache::Names::query(q, &opt).and_then(|query| {
@@ -363,6 +385,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 w.write_all(b"[")?;
             }
             let mut parents = HashMap::new();
+            let mut first_block = true;
             let mut emit = |id, lines: Option<content::LineMatches>| {
                 // Bound memory when streaming matches from many unrelated directories.
                 if parents.len() >= 1024 {
@@ -377,19 +400,17 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     serde_json::to_writer(&mut w, &h.json_with_matches(lines))?;
                 } else {
                     let path = search::page_path(&db, id, &mut parents)?;
-                    if let Some(lines) = lines {
-                        for line in lines.lines {
-                            let suffix = if line.truncated { "…" } else { "" };
-                            writeln!(
-                                w,
-                                "{}:{}:{}{suffix}",
-                                path.display(),
-                                line.line_number,
-                                line.text
-                            )?;
+                    match &lines {
+                        Some(lines) if !lines.lines.is_empty() => {
+                            if first_block {
+                                first_block = false;
+                            } else {
+                                w.write_all(b"\n")?;
+                            }
+                            write_matches(&mut w, &path, lines, matcher.as_ref(), color)?;
                         }
-                    } else {
-                        writeln!(w, "{}", path.display())?;
+                        Some(_) => {}
+                        None => writeln!(w, "{}", path.display())?,
                     }
                 }
                 Ok(())
@@ -429,6 +450,99 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
         _ => bail!("Unknown option. {HELP}"),
     }
     Ok(())
+}
+
+const MATCH_CONTEXT: usize = 100;
+
+/// Print one file's matches with rg's heading layout: the path once, then the
+/// numbered lines. Long lines keep 100 characters on either side of the match.
+fn write_matches(
+    out: &mut impl Write,
+    path: &Path,
+    lines: &content::LineMatches,
+    matcher: Option<&content::Filter>,
+    color: bool,
+) -> io::Result<()> {
+    if color {
+        writeln!(out, "\x1b[96m{}\x1b[0m", path.display())?;
+    } else {
+        writeln!(out, "{}", path.display())?;
+    }
+    for line in &lines.lines {
+        let Some(matcher) = matcher else {
+            let suffix = if line.truncated { "…" } else { "" };
+            writeln!(out, "{}:{}{suffix}", line.line_number, line.text)?;
+            continue;
+        };
+        let mut ranges = matcher.match_ranges(&line.text);
+        ranges.retain(|range| {
+            line.text.is_char_boundary(range.start) && line.text.is_char_boundary(range.end)
+        });
+        let (start, end) = match_window(&line.text, &ranges);
+        if color {
+            write!(out, "\x1b[32m{}\x1b[0m:", line.line_number)?;
+        } else {
+            write!(out, "{}:", line.line_number)?;
+        }
+        if start > 0 {
+            write!(out, "...")?;
+        }
+        let mut at = start;
+        for range in ranges
+            .iter()
+            .filter(|range| range.start >= start && range.end <= end)
+        {
+            write!(out, "{}", &line.text[at..range.start])?;
+            if color {
+                write!(out, "\x1b[1;31m{}\x1b[0m", &line.text[range.clone()])?;
+            } else {
+                write!(out, "{}", &line.text[range.clone()])?;
+            }
+            at = range.end;
+        }
+        write!(out, "{}", &line.text[at..end])?;
+        if end < line.text.len() {
+            writeln!(out, "...")?;
+        } else if line.truncated {
+            writeln!(out, "…")?;
+        } else {
+            writeln!(out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Keep the first match and 100 characters on either side of it.
+fn match_window(text: &str, ranges: &[std::ops::Range<usize>]) -> (usize, usize) {
+    let Some(first) = ranges.first() else {
+        return (0, text.len());
+    };
+    let start = text[..first.start]
+        .char_indices()
+        .rev()
+        .nth(MATCH_CONTEXT - 1)
+        .map_or(0, |(index, _)| index);
+    let end = text[first.end..]
+        .char_indices()
+        .nth(MATCH_CONTEXT)
+        .map_or(text.len(), |(index, _)| first.end + index);
+    (start, end)
+}
+
+/// Report whether ANSI colors can be written to the attached console.
+fn color_stdout() -> bool {
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    if no_color || !io::stdout().is_terminal() {
+        return false;
+    }
+    // Windows consoles need virtual terminal processing before they read escapes.
+    unsafe {
+        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        let mut mode = 0;
+        GetConsoleMode(handle, &mut mode) != 0
+            && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0
+                || SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0)
+    }
 }
 
 fn attach_cli_console() {

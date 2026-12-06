@@ -116,6 +116,8 @@ pub struct Options {
     pub exclude_dev: bool,
     pub exclude_hidden: bool,
     pub folder: Option<PathBuf>,
+    /// The folder was filled in from the process directory, so cloud files stay unread.
+    pub folder_implicit: bool,
     pub(crate) allow_root: Option<Arc<content::SearchRoot>>,
     pub content: Option<ContentSearch>,
     pub document_cache_mib: Option<u32>,
@@ -204,7 +206,7 @@ fn cloud_selector(expr: &Expr, opt: &Options) -> Option<Expr> {
 
 fn read_policy(opt: &Options) -> content::ReadPolicy {
     content::ReadPolicy::new(
-        opt.folder.is_some() || opt.allow_root.is_some(),
+        (opt.folder.is_some() && !opt.folder_implicit) || opt.allow_root.is_some(),
         opt.allow_root.clone(),
     )
 }

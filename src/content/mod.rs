@@ -169,6 +169,15 @@ impl Filter {
             .map_err(|error| anyhow::anyhow!("{error}"))
     }
 
+    /// Byte ranges of each match in a printed line, used to colorize rg output.
+    pub(crate) fn match_ranges(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+        self.matcher
+            .find_iter(text.as_bytes())
+            .filter(|matched| matched.start() < matched.end())
+            .map(|matched| matched.start()..matched.end())
+            .collect()
+    }
+
     pub(crate) fn with_access(mut self, access: ReadPolicy) -> Self {
         self.access = access;
         self

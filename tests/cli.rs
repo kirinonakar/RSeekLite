@@ -14,13 +14,25 @@ const MCP_INITIALIZE: &str = concat!(
     "\n"
 );
 
-fn cli(home: &Path, args: &[&str]) -> Output {
+fn cli_in(dir: &Path, home: &Path, args: &[&str]) -> Output {
     Command::new(CLI_EXE)
+        .current_dir(dir)
         .args(args)
         .arg("--data-dir")
         .arg(home)
         .output()
         .unwrap()
+}
+fn cli(home: &Path, args: &[&str]) -> Output {
+    // Content searches default to the current directory, so run inside the fixture root.
+    let root = home.parent().map(|dir| dir.join("files"));
+    cli_in(
+        root.as_deref()
+            .filter(|root| root.is_dir())
+            .unwrap_or(Path::new(".")),
+        home,
+        args,
+    )
 }
 fn ok(home: &Path, args: &[&str]) -> serde_json::Value {
     let o = cli(home, args);
@@ -525,6 +537,7 @@ fn cloud_content_needs_a_folder_or_keyword_and_skips_offline_files() {
     ok(&home, &["--reindex"]);
     let names = |args: &[&str]| {
         let output = Command::new(CLI_EXE)
+            .current_dir(&root)
             .env("OneDrive", &cloud)
             .args(args)
             .args(["--json", "--data-dir"])
@@ -574,6 +587,36 @@ fn cloud_content_needs_a_folder_or_keyword_and_skips_offline_files() {
         fs::symlink_metadata(offline).unwrap().file_attributes() & FILE_ATTRIBUTE_OFFLINE,
         0
     );
+}
+
+#[test]
+fn content_search_defaults_to_the_current_directory() {
+    let (_temp, root, home) = fixture();
+    let nested = root.join("Projects");
+    fs::write(root.join("top.txt"), "scoped phrase").unwrap();
+    fs::write(nested.join("deep.txt"), "scoped phrase").unwrap();
+    ok(&home, &["--reindex"]);
+    let names = |dir: &Path, args: &[&str]| {
+        let output = cli_in(dir, &home, args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut names = serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names
+    };
+    let content = ["--content", "scoped phrase", "--json"];
+    assert_eq!(names(&nested, &content), ["deep.txt"]);
+    assert_eq!(names(&root, &content), ["deep.txt", "top.txt"]);
+    let mut widened = content.to_vec();
+    widened.extend(["--folder", root.to_str().unwrap()]);
+    assert_eq!(names(&nested, &widened), ["deep.txt", "top.txt"]);
 }
 
 #[test]
@@ -745,11 +788,7 @@ fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
     );
     assert_eq!(
         String::from_utf8(plain.stdout).unwrap(),
-        format!(
-            "{}:2:ERROR 42\n{}:4:ERROR 7\n",
-            log.display(),
-            log.display()
-        )
+        format!("{}\n2:ERROR 42\n4:ERROR 7\n", log.display())
     );
     let insensitive = ok(
         &home,
@@ -777,6 +816,16 @@ fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
     assert_eq!(
         long[0]["matches"][0],
         json!({"line_number":2,"text":long_line})
+    );
+    let trimmed = cli(&home, &["--content", "ERROR 19$", "--rg", "--ext", "txt"]);
+    assert!(trimmed.status.success());
+    assert_eq!(
+        String::from_utf8(trimmed.stdout).unwrap(),
+        format!(
+            "{}\n2:...{} ERROR 19\n",
+            root.join("long.txt").display(),
+            "가".repeat(99)
+        )
     );
     for _ in 0..2 {
         let office = ok(
