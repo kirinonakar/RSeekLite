@@ -774,6 +774,75 @@ fn mcp_allow_root_bounds_search_and_status_even_with_an_indexed_junction() {
 }
 
 #[test]
+fn mcp_rg_defaults_to_case_insensitive_and_supports_fixed_strings() {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+
+    let (_temp, root, home) = fixture();
+    fs::write(root.join("literal.txt"), "a.b\naxb\nERROR 42\n").unwrap();
+    ok(&home, &["--reindex"]);
+    let mut process = Command::new(CLI_EXE)
+        .args(["--mcp", "--data-dir"])
+        .arg(&home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = process.stdin.take().unwrap();
+    let mut output = BufReader::new(process.stdout.take().unwrap());
+    input.write_all(MCP_INITIALIZE.as_bytes()).unwrap();
+    output.read_line(&mut String::new()).unwrap();
+    let mut call = |arguments: Value| {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"search_content","arguments":arguments}})
+        )
+        .unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        payload(&serde_json::from_str::<Value>(&line).unwrap()["result"])
+    };
+    let matches = |reply: Value| {
+        reply["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["name"] == "literal.txt")
+            .map(|hit| hit["matches"].clone())
+            .unwrap()
+    };
+    assert_eq!(
+        matches(call(json!({"text":"^error 42$","rg":true}))),
+        json!([{"line_number":3,"text":"ERROR 42"}])
+    );
+    assert_eq!(
+        matches(call(json!({"text":"a.b","rg":true}))),
+        json!([
+            {"line_number":1,"text":"a.b"},
+            {"line_number":2,"text":"axb"}
+        ])
+    );
+    assert_eq!(
+        matches(call(json!({"text":"a.b","rg":true,"fixed":true}))),
+        json!([{"line_number":1,"text":"a.b"}])
+    );
+    assert!(
+        call(json!({"text":"error 42","rg":true,"fixed":true,"case_sensitive":true}))["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hit| hit["name"] != "literal.txt")
+    );
+    drop(input);
+    assert!(process.wait().unwrap().success());
+}
+
+#[test]
 fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
     use serde_json::json;
 

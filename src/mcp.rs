@@ -28,7 +28,7 @@ const SEARCH_INSTRUCTIONS: &str = concat!(
     "The scope includes descendants and applies to every branch of the query. ",
     r#"For example, pass {"folder":"D:\\Projects\\My Workspace","query":"ext:pdf"} in raw JSON."#,
     "\nBoth search tools accept the same filters in query. ",
-    "For search_content, use text for a literal search, or set rg to true to search each line with a regular expression and include matching lines.\n",
+    "For search_content, use text for a literal search, or set rg to true to search each line with a regular expression and include matching lines. Set fixed to true with rg to match the text as a literal string.\n",
     "Omit types to search all supported file formats, including plain text, Office documents, and PDF text layers.\n",
     "Use dm: or date-modified: for modification dates, dc: or date-created: for creation dates, and da: for access dates. ",
     "For example, tip.txt dm:2026-01-01..2026-10-12 includes both local calendar dates. ",
@@ -102,7 +102,7 @@ fn definitions() -> Value {
         "cursor": {"type": "string", "description": "The previous page's next_cursor. Pass only cursor and an optional limit."},
         "sort": {"enum": ["name", "path", "size", "date", "relevance"]},
         "descending": {"type": "boolean"},
-        "case_sensitive": {"type": "boolean"},
+        "case_sensitive": {"type": "boolean", "description": "Use case-sensitive matching. Defaults to false."},
         "whole_word": {"type": "boolean"}
     });
     let tool = |name: &str, description: &str, properties: Value, required: Value| json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}});
@@ -113,7 +113,8 @@ fn definitions() -> Value {
         json!([]),
     );
     props["text"] = json!({"type":"string","description":"Literal text to find, or a regular expression with rg enabled"});
-    props["rg"] = json!({"type":"boolean","description":"Return matching lines with 1-based line numbers. Treat text as a case-sensitive regular expression unless case_sensitive is false."});
+    props["rg"] = json!({"type":"boolean","description":"Return matching lines with 1-based line numbers. Treat text as a case-insensitive regular expression unless case_sensitive is true."});
+    props["fixed"] = json!({"type":"boolean","description":"With rg, match text as a literal string instead of a regular expression (the -F option)."});
     props["types"] = json!({
         "enum": ["text", "office", "pdf", "all", "custom"],
         "default": default_content_types(),
@@ -137,6 +138,7 @@ struct Args {
     folder: Option<PathBuf>,
     text: Option<String>,
     rg: bool,
+    fixed: bool,
     #[serde(default = "default_content_types")]
     types: String,
     extensions: String,
@@ -235,10 +237,16 @@ struct Query {
     path: PathBuf,
     text: String,
     options: search::Options,
+    lines: bool,
 }
 
 impl Query {
-    fn open(c: &Config, text: String, options: search::Options) -> Result<(Self, Revision)> {
+    fn open(
+        c: &Config,
+        text: String,
+        options: search::Options,
+        lines: bool,
+    ) -> Result<(Self, Revision)> {
         if let (Some(root), Some(folder)) = (&options.allow_root, &options.folder) {
             root.resolve(folder)?;
         }
@@ -258,6 +266,7 @@ impl Query {
                 path,
                 text,
                 options,
+                lines,
             },
             revision,
         ))
@@ -271,8 +280,7 @@ impl Query {
         end: Option<u64>,
         mut emit: impl FnMut(i64, Option<LineMatches>) -> Result<()>,
     ) -> Result<u64> {
-        if matches!(&self.options.content, Some(search::ContentSearch::Preset(request)) if request.rg_case.is_some())
-        {
+        if self.lines {
             let plan = search::plan_cancellable(&self.db, &self.text, &self.options, end, &cancel)?;
             let limits = LineLimits {
                 count: 100,
@@ -390,12 +398,13 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
         .map(absolute_path)
         .transpose()
         .context("folder must be an absolute Windows path")?;
+    let case = a.case_sensitive.unwrap_or(false);
     let content = if name == "search_content" {
         Some(search::ContentSearch::Preset(Request {
             text: a.text.context("Enter content search text")?,
             types: a.types,
             extensions: a.extensions,
-            rg_case: a.rg.then(|| a.case_sensitive.unwrap_or(true)),
+            rg_case: (a.rg && !a.fixed).then_some(case),
         }))
     } else {
         ensure!(!a.rg, "rg is available with search_content");
@@ -406,7 +415,7 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
         None
     };
     let opts = search::Options {
-        case: a.case_sensitive.unwrap_or(false),
+        case,
         word: a.whole_word,
         sort: a.sort,
         desc: a.descending,
@@ -424,7 +433,7 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
         let _ = cache.wake.try_send(());
         let job = std::thread::Builder::new().spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                let (query, revision) = Query::open(&c, a.query, opts)?;
+                let (query, revision) = Query::open(&c, a.query, opts, a.rg)?;
                 writer.set_revision(revision);
                 let mut parents = HashMap::new();
                 query.stream(
@@ -454,7 +463,7 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
         }
         return page;
     }
-    let (query, revision) = Query::open(&c, a.query, opts)?;
+    let (query, revision) = Query::open(&c, a.query, opts, a.rg)?;
     let mut results = Vec::new();
     let mut n = 0;
     let mut bytes = 0;
