@@ -93,4 +93,8 @@ Reconnect the MCP client and use `index_status` to check index availability and 
 
 ## Documentation and license
 
+The interface is built with **Slint 1.19.0**, used under Slint's GPL option, so RSeekLite is distributed as **GPL-3.0-only** as a whole. Redistributing the app means complying with the GPL for Slint as well as for RSeekLite. Release builds embed the notices of the locked dependency graph, including Slint and the MIT notice for code adapted from rdocs2md. Extract them with `RSeekLite.exe --licenses notices.zip`. The rdocs2md notice is also in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). [Slint licensing](https://slint.dev/get-started)
+
+This product was developed with reference to Hancom's published documentation for the HWP document file format (.hwp).
+
 [Build and packaging](REFERENCE.md#build-test-and-distribute) · [Benchmarks](REFERENCE.md#measurements) · [GPL-3.0-only](LICENSE)
