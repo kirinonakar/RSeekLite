@@ -216,7 +216,7 @@ For long searches, start with `"paginate":true`. A cursor page waits up to about
 
 ## Measurements
 
-Measured on December 4, 2026 with the RSeekLite 1.0.0 x64 release build from commit `1ecd3ea`. The test machine ran Windows 11 Pro x64 (build 26300) with an Intel Core i5-13600K and 64 GiB of RAM. Both tests used temporary files on the Samsung SSD 980 NVMe system drive (NTFS).
+The December 4, 2026 measurements used the RSeekLite 1.0.0 x64 release build from commit `1ecd3ea`. The test machine ran Windows 11 Pro x64 (build 26300) with an Intel Core i5-13600K and 64 GiB of RAM. The December 4 test fixtures were on the Samsung SSD 980 NVMe system drive (NTFS).
 
 ### RSeekLite synthetic SQLite benchmark
 
@@ -282,6 +282,32 @@ Each tool ran five timed, case-sensitive literal searches per corpus and cache c
 | TXT, PDF, and DOCX | Reused | 2,304 | 46 | 109.8 | 1,526.9 |
 
 Across these fixtures, rga took 8.2 to 9.7 times as long as RSeekLite with an empty cache and 13.9 to 26.6 times as long when reusing the cache.
+
+### ripgrep CLI comparison
+
+Measured on December 10, 2026 with the RSeekLite 1.0.8 x64 release build from commit `d39b283` and ripgrep (`rg`) 16.0.0. The test machine ran Windows 11 x64 (build 26300) with an Intel Core i5-13600K. The fixtures were on an NTFS Samsung SSD 860 EVO SATA drive. They included 51 Rust source files from the RSeekLite checkout and two synthetic plain-text log sets of 2,000 files (26.6 MiB) and 20,000 files (266.0 MiB).
+
+RSeekLite built a separate folder index for each fixture before search timing began. `rg --files` with a filename glob handled filename searches, `rg -l -F` returned paths for literal content searches, and `rg --heading --line-number` returned matching lines for regex searches. RSeekLite used `--search`, `--content`, and `--content … --rg` for the corresponding workloads. Both tools matched content case-insensitively. The benchmark disabled ripgrep's configuration and ignore rules. Wall time includes launching each executable directly, searching, and writing results to a pipe. Each tool ran one warm-up and nine timed trials per workload with rotating tool order. Every run was checked against the expected paths and, for regex searches, line numbers and text. Comparisons allowed different result orderings.
+
+For the synthetic logs, each cell shows the median wall time in ms for RSeekLite / `rg` with default thread settings.
+
+| Workload | 2,000 log files | 20,000 log files |
+|---|---:|---:|
+| Filename search, 1% match | 10.4 / 12.1 | 16.3 / 20.5 |
+| List all file paths | 12.5 / 11.1 | 31.9 / 21.0 |
+| Literal content search, 1% match | 48.3 / 58.8 | 409.4 / 540.4 |
+| Literal content search, 50% match | 48.8 / 55.8 | 410.0 / 500.2 |
+| Literal content search, no matches | 48.7 / 57.6 | 393.5 / 511.0 |
+| Regex content search, one matching line in 1% of files | 50.5 / 59.6 | 386.4 / 510.7 |
+| Filename filter selects 1%, then literal content search | 12.4 / 12.1 | 25.1 / 24.1 |
+
+On 20,000 logs, RSeekLite's median was 21% lower for the selective filename search and 18% to 24% lower for the content searches across all files. With ripgrep set to four threads (`rg -j4`), the median was 338.6 ms for the literal search with 1% matches and 326.7 ms for the regex line search, 17% and 15% below the corresponding RSeekLite times. A single RSeekLite index build for the 20,000-log fixture took 271 ms and produced a 1.13 MiB profile.
+
+| Workload on 51 Rust files | Matches | RSeekLite median (ms) | `rg` median (ms) |
+|---|---:|---:|---:|
+| Filename contains `search` | 4 paths | 9.1 | 9.9 |
+| Literal `pub fn ` in content | 17 paths | 16.7 | 11.9 |
+| Regex for short `use` declarations | 66 lines in 32 files | 17.6 | 15.1 |
 
 ## Build, test and distribute
 
