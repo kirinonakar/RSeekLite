@@ -1156,6 +1156,47 @@ fn searches_chinese_legacy_encodings_and_windows_shift_jis() {
 }
 
 #[test]
+fn content_previews_split_cr_lf_and_crlf_at_read_boundaries() {
+    use serde_json::json;
+
+    let (_temp, root, home) = fixture();
+    let chinese = "搜索第一行\r其他内容\r搜索第三行\r搜索第四行\r";
+    let (encoded, _, errors) = encoding_rs::GBK.encode(chinese);
+    assert!(!errors);
+    fs::write(root.join("cr.txt"), encoded).unwrap();
+
+    let mut mixed = vec![b'x'; 65_535];
+    mixed.extend_from_slice("\r\n搜索第二行\r\r\n搜索第四行\n搜索第五行".as_bytes());
+    fs::write(root.join("mixed.txt"), mixed).unwrap();
+    ok(&home, &["--reindex"]);
+
+    let hits = ok(&home, &["--content", "^搜索.*$", "--rg", "--json"]);
+    let hits = hits.as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    for (file, matches) in [
+        (
+            "cr.txt",
+            json!([
+                {"line_number": 1, "text": "搜索第一行"},
+                {"line_number": 3, "text": "搜索第三行"},
+                {"line_number": 4, "text": "搜索第四行"},
+            ]),
+        ),
+        (
+            "mixed.txt",
+            json!([
+                {"line_number": 2, "text": "搜索第二行"},
+                {"line_number": 4, "text": "搜索第四行"},
+                {"line_number": 5, "text": "搜索第五行"},
+            ]),
+        ),
+    ] {
+        let hit = hits.iter().find(|hit| hit["name"] == file).unwrap();
+        assert_eq!(hit["matches"], matches, "{file}");
+    }
+}
+
+#[test]
 fn searches_rtf_and_probes_unknown_extensions_without_searching_binaries() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("files");

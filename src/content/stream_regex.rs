@@ -38,7 +38,7 @@ impl Pattern {
     }
 
     pub fn lookahead(&self) -> usize {
-        // Four bytes for Unicode word assertions and one in case EOF strips CR.
+        // Keep a full UTF-8 scalar for Unicode word assertions at a buffer boundary.
         self.prefix
             .as_ref()
             .map_or(0, Prefilter::max_needle_len)

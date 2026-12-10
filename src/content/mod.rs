@@ -245,6 +245,7 @@ struct Lines<'a> {
     matcher: Regex,
     alternatives: &'a [Filter],
     pending: Vec<u8>,
+    after_cr: bool,
     long_line: Option<LongLine>,
     streams: Vec<stream_regex::StreamMatch<'a>>,
     lookahead: usize,
@@ -257,7 +258,7 @@ struct LongLine {
 }
 
 const MAX_LINE_TEXT: usize = 256 << 10;
-// One extra byte lets a preview trim an incomplete UTF-8 character or a CR.
+// One extra byte lets a preview trim an incomplete UTF-8 character.
 const MAX_PENDING_LINE: usize = MAX_LINE_TEXT + 1;
 const LOOKBEHIND: usize = 4;
 
@@ -268,36 +269,55 @@ impl Lines<'_> {
         self.page = 1;
         self.bytes = 0;
         self.pending.clear();
+        self.after_cr = false;
         self.long_line = None;
         self.window_start = 0;
     }
 
     fn chunk(&mut self, mut bytes: &[u8], eof: bool) -> bool {
-        if !self.pages
+        // A CR ends its line immediately. Skip the LF if a CRLF pair spans two chunks.
+        if eof || !bytes.is_empty() {
+            let after_cr = std::mem::replace(&mut self.after_cr, !eof && bytes.ends_with(b"\r"));
+            if after_cr {
+                bytes = bytes.strip_prefix(b"\n").unwrap_or(bytes);
+            }
+        }
+        let mut breaks = memchr::memchr2_iter(b'\r', b'\n', bytes)
+            .filter(|&i| i == 0 || bytes[i] != b'\n' || bytes[i - 1] != b'\r');
+        let after_break = |i| {
+            let next = i + 1;
+            next + usize::from(bytes[i] == b'\r' && bytes.get(next) == Some(&b'\n'))
+        };
+
+        let start = if !self.pages
             && self
                 .streams
                 .iter()
                 .all(|stream| !stream.pattern.may_match(bytes))
-            && let Some(last) = memchr::memrchr(b'\n', bytes)
+            && let Some(last) = breaks.next_back()
         {
-            let mut complete = &bytes[..=last];
+            let mut skipped = 1;
             // The first line can match across this chunk's boundary.
             if !self.pending.is_empty() || self.long_line.is_some() {
-                let first = memchr::memchr(b'\n', complete).unwrap();
-                if self.line_part(&complete[..first], true) {
+                let first = breaks.next();
+                if self.line_part(&bytes[..first.unwrap_or(last)], true) {
                     return true;
                 }
-                complete = &complete[first + 1..];
+                skipped = usize::from(first.is_some());
             }
-            self.number += memchr::memchr_iter(b'\n', complete).count();
-            bytes = &bytes[last + 1..];
-        }
-        while let Some(end) = memchr::memchr(b'\n', bytes) {
-            if self.line_part(&bytes[..end], true) {
-                return true;
+            self.number += skipped + breaks.count();
+            after_break(last)
+        } else {
+            let mut start = 0;
+            for end in breaks {
+                if self.line_part(&bytes[start..end], true) {
+                    return true;
+                }
+                start = after_break(end);
             }
-            bytes = &bytes[end + 1..];
-        }
+            start
+        };
+        let bytes = &bytes[start..];
         if bytes.is_empty() && self.pending.is_empty() && self.long_line.is_none() {
             return false;
         }
@@ -335,9 +355,8 @@ impl Lines<'_> {
         let stop = if !end_of_line {
             false
         } else if self.long_line.is_some() {
-            let line = pending.strip_suffix(b"\r").unwrap_or(&pending);
             // Test the last byte boundary as well so end anchors see the true line ending.
-            self.scan_window(line, line.len() + 1);
+            self.scan_window(&pending, pending.len() + 1);
             let line = self.long_line.take().unwrap();
             self.window_start = 0;
             self.number += 1;
@@ -365,7 +384,6 @@ impl Lines<'_> {
         if self.cancel.check().is_err() {
             return true;
         }
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
         // PDF extractors separate pages with a form feed.
         if self.pages && line == b"\x0c" {
             self.page += 1;
@@ -486,6 +504,7 @@ impl Scanner {
             matcher: filter.matcher.clone(),
             alternatives,
             pending: Vec::new(),
+            after_cr: false,
             long_line: None,
             streams,
             lookahead,

@@ -721,6 +721,7 @@ export component MainWindow inherits Window {
                             for row[visual-index] in root.rows: Rectangle {
                                 width: max(view.visible-width, root.columns-width);
                                 height: root.row-height;
+                                clip: row.preview;
                                 private property <bool> selected: !row.preview && (root.plain-selection ? root.current == row.file-index : row.selected);
                                 accessible-role: list-item;
                                 accessible-label: row.preview ? row.preview-text : row.name;
