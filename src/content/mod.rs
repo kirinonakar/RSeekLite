@@ -273,6 +273,25 @@ impl Lines<'_> {
     }
 
     fn chunk(&mut self, mut bytes: &[u8], eof: bool) -> bool {
+        if !self.pages
+            && self
+                .streams
+                .iter()
+                .all(|stream| !stream.pattern.may_match(bytes))
+            && let Some(last) = memchr::memrchr(b'\n', bytes)
+        {
+            let mut complete = &bytes[..=last];
+            // The first line can match across this chunk's boundary.
+            if !self.pending.is_empty() || self.long_line.is_some() {
+                let first = memchr::memchr(b'\n', complete).unwrap();
+                if self.line_part(&complete[..first], true) {
+                    return true;
+                }
+                complete = &complete[first + 1..];
+            }
+            self.number += memchr::memchr_iter(b'\n', complete).count();
+            bytes = &bytes[last + 1..];
+        }
         while let Some(end) = memchr::memchr(b'\n', bytes) {
             if self.line_part(&bytes[..end], true) {
                 return true;

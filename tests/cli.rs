@@ -1029,6 +1029,26 @@ fn rg_streams_overlong_lines_and_preserves_regex_boundaries() {
 }
 
 #[test]
+fn rg_counts_skipped_lines_and_checks_matches_split_across_chunks() {
+    use serde_json::json;
+
+    let (_temp, root, home) = fixture();
+    let filler = " filler\n".repeat(8191);
+    let path = root.join("chunks.txt");
+    fs::write(&path, format!("{filler}Literal-boundary\r\n{filler}literal-boundary")).unwrap();
+    ok(&home, &["--reindex"]);
+
+    let hits = ok(&home, &["--content", "literal-boundary", "--rg", "-F", "--json"]);
+    assert_eq!(
+        hits[0]["matches"],
+        json!([
+            {"line_number":8192,"text":"Literal-boundary"},
+            {"line_number":16384,"text":"literal-boundary"},
+        ])
+    );
+}
+
+#[test]
 fn searches_cp949_after_ascii_across_read_boundaries() {
     let (_temp, root, home) = fixture();
     let korean = "한글 인코딩 문서 검색입니다. 뷁";

@@ -17,11 +17,12 @@ enum Codec {
     Utf32(bool),
     Johab,
 }
-fn johab(b: &[u8]) -> Option<String> {
+
+fn decode_johab<'a>(b: &[u8], out: &'a mut Vec<u16>) -> Option<&'a [u16]> {
     if b.is_empty() {
-        return Some(String::new());
+        return Some(&[]);
     }
-    let mut out = vec![0u16; b.len()];
+    out.resize(b.len(), 0);
     // Output capacity is the byte length; every decoded character occupies at most that many UTF-16 units.
     let n = unsafe {
         MultiByteToWideChar(
@@ -33,7 +34,11 @@ fn johab(b: &[u8]) -> Option<String> {
             out.len() as i32,
         )
     };
-    (n > 0).then(|| String::from_utf16_lossy(&out[..n as usize]))
+    (n > 0).then(|| &out[..n as usize])
+}
+
+fn johab(b: &[u8]) -> Option<String> {
+    decode_johab(b, &mut Vec::new()).map(String::from_utf16_lossy)
 }
 
 fn johab_complete_prefix(b: &[u8]) -> &[u8] {
@@ -100,13 +105,19 @@ fn detect_text(b: &[u8], whole: bool) -> Codec {
     if utf8.is_ok() || (!whole && utf8.is_err_and(|e| e.error_len().is_none())) {
         return Codec::Standard(UTF_8);
     }
+    // After allowing a multibyte sequence to finish, trailing ASCII scores the same for every candidate.
+    let end = b
+        .iter()
+        .rposition(|c| !c.is_ascii())
+        .map_or(b.len(), |i| (i + 4).min(b.len()));
+    let b = &b[..end];
     // Sample-level evidence from TxtAIEditor's East Asian candidates: pair validity,
     // kana and Hangul blocks, Johab-specific trails, and GB18030 four-byte sequences.
     if b.windows(4).any(|v| {
-        (0x81..=0xfe).contains(&v[0])
-            && v[1].is_ascii_digit()
-            && (0x81..=0xfe).contains(&v[2])
+        v[1].is_ascii_digit()
             && v[3].is_ascii_digit()
+            && (0x81..=0xfe).contains(&v[0])
+            && (0x81..=0xfe).contains(&v[2])
     }) {
         return Codec::Standard(GB18030);
     }
@@ -120,23 +131,42 @@ fn detect_text(b: &[u8], whole: bool) -> Codec {
     codec
 }
 
+// All characters with nonzero weights are in the BMP, so surrogate pairs also score zero.
+static LEGACY_WEIGHTS: [i8; 1 << 16] = {
+    let mut weights = [0; 1 << 16];
+    let mut i = 0;
+    while i < weights.len() {
+        weights[i] = match i as u16 {
+            0xfffd => -90,
+            0xac00..=0xd7a3 => 6, // Hangul syllables
+            0x3041..=0x30ff => 9, // Hiragana and katakana
+            0x4e00..=0x9fa5 => 3, // CJK ideographs
+            0xff61..=0xff9f => -2,
+            0x00c0..=0x00ff => 1,
+            0x09 | 0x0a | 0x0d => 0,
+            0x00..=0x1f | 0x7f..=0x9f => -16,
+            _ => 0,
+        };
+        i += 1;
+    }
+    let common = [
+        '的', '是', '中', '文', '件', '资', '料', '数', '据', '国', '发', '这', '为', '体', '个',
+        '们', '简', '汉', '字', '測', '試', '繁', '體', '國', '學', '語', '這', '為', '們', '檔',
+        '案', '검', '색', '문', '서', '인', '코', '딩', '파', '일', '한', '글', '테', '스', '트',
+        '입', '니', '다', '日', '本', '東', '京', '資', '検', '索',
+    ];
+    let mut i = 0;
+    while i < common.len() {
+        weights[common[i] as usize] += 7;
+        i += 1;
+    }
+    weights
+};
+
 fn score_candidates(b: &[u8], whole: bool) -> (Codec, i32) {
-    let score = |s: &str| {
-        s.chars()
-            .map(|c| {
-                let weight = match c {
-                    '\u{fffd}' => -90,
-                    '가'..='힣' => 6,
-                    'ぁ'..='ヿ' => 9,
-                    '一'..='龥' => 3,
-                    '\u{ff61}'..='\u{ff9f}' => -2,
-                    'À'..='ÿ' => 1,
-                    '\n' | '\r' | '\t' => 0,
-                    c if c.is_control() => -16,
-                    _ => 0,
-                };
-                weight + i32::from(!c.is_ascii() && "的是中文文件资料数据国发这为体个们简体汉字測試繁體國學語這為們檔案검색문서인코딩파일한글테스트입니다日本語東京資料検索".contains(c)) * 7
-            })
+    let score = |s: &[u16]| {
+        s.iter()
+            .map(|&c| i32::from(LEGACY_WEIGHTS[c as usize]))
             .sum::<i32>()
     };
     let mut best = (i32::MIN, Codec::Standard(EUC_KR));
@@ -149,15 +179,14 @@ fn score_candidates(b: &[u8], whole: bool) -> (Codec, i32) {
             runner_up = runner_up.max(n);
         }
     };
-    let mut decoded = String::new();
+    let mut decoded = Vec::new();
     for enc in [EUC_KR, SHIFT_JIS, GB18030, BIG5, WINDOWS_1252] {
         let mut decoder = enc.new_decoder_without_bom_handling();
-        decoded.clear();
-        decoded.reserve(decoder.max_utf8_buffer_length(b.len()).unwrap());
-        let (result, consumed, _) = decoder.decode_to_string(b, &mut decoded, whole);
+        decoded.resize(decoder.max_utf16_buffer_length(b.len()).unwrap(), 0);
+        let (result, consumed, written, _) = decoder.decode_to_utf16(b, &mut decoded, whole);
         debug_assert_eq!(result, CoderResult::InputEmpty);
         debug_assert_eq!(consumed, b.len());
-        let mut n = score(&decoded);
+        let mut n = score(&decoded[..written]);
         if enc == WINDOWS_1252 {
             n += b.iter().filter(|c| **c >= 128).count() as i32;
         }
@@ -166,10 +195,17 @@ fn score_candidates(b: &[u8], whole: bool) -> (Codec, i32) {
     let marker = b
         .windows(2)
         .any(|v| (0x84..=0xd3).contains(&v[0]) && matches!(v[1],0x5b..=0x60|0x7b..=0x7e));
-    if let Some(s) = johab(if whole { b } else { johab_complete_prefix(b) })
-        && (marker || s.chars().filter(|v| ('가'..='힣').contains(v)).count() >= 3)
+    if let Some(s) = decode_johab(
+        if whole { b } else { johab_complete_prefix(b) },
+        &mut decoded,
+    ) && (marker
+        || s.iter()
+            .filter(|v| (0xac00..=0xd7a3).contains(*v))
+            .take(3)
+            .count()
+            == 3)
     {
-        consider(score(&s) + if marker { 4 } else { -4 }, Codec::Johab);
+        consider(score(s) + if marker { 4 } else { -4 }, Codec::Johab);
     }
     (best.1, best.0 - runner_up)
 }
@@ -306,66 +342,69 @@ impl Buffers {
         if probe && !text_sample(&self.sample[skip..probe_len], codec, probe_whole) {
             return Ok(false);
         }
-        let mut input = (&self.sample[skip..]).chain(file);
         self.decoded.resize(BLOCK, 0);
-        match codec {
-            Codec::Standard(enc) => {
-                let mut reader = encoding_rs_io::DecodeReaderBytesBuilder::new()
-                    .encoding(Some(enc))
-                    .strip_bom(false)
-                    .build(input);
-                loop {
-                    cancel.check()?;
-                    let n = reader.read(&mut self.decoded)?;
-                    if chunk(&self.decoded[..n], n == 0) {
-                        return Ok(true);
-                    }
-                    if n == 0 {
-                        break;
-                    }
+        if let Codec::Standard(enc) = codec {
+            let mut decoder = enc.new_decoder_with_bom_removal();
+            let mut offset = skip;
+            loop {
+                cancel.check()?;
+                // Decode directly from the detection buffer, then reuse it for file reads.
+                let (result, consumed, written, _) =
+                    decoder.decode_to_utf8(&self.sample[offset..], &mut self.decoded, whole);
+                let done = whole && result == CoderResult::InputEmpty;
+                if chunk(&self.decoded[..written], done) {
+                    return Ok(true);
                 }
-            }
-            _ => {
-                let mut pending = vec![];
-                loop {
-                    cancel.check()?;
-                    let n = input.read(&mut self.decoded)?;
-                    pending.extend(&self.decoded[..n]);
-                    let (text, used) = match codec {
-                        Codec::Utf32(le) => {
-                            let mut s = String::new();
-                            for a in pending.chunks_exact(4) {
-                                let a = a.try_into().unwrap();
-                                s.push(
-                                    char::from_u32(if le {
-                                        u32::from_le_bytes(a)
-                                    } else {
-                                        u32::from_be_bytes(a)
-                                    })
-                                    .unwrap_or(char::REPLACEMENT_CHARACTER),
-                                );
-                            }
-                            (s, pending.len() / 4 * 4)
-                        }
-                        Codec::Johab => {
-                            let complete = johab_complete_prefix(&pending);
-                            (
-                                johab(complete).context("Johab conversion failed")?,
-                                complete.len(),
-                            )
-                        }
-                        _ => unreachable!(),
-                    };
-                    if chunk(text.as_bytes(), n == 0) {
-                        return Ok(true);
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                    pending.drain(..used);
+                if done {
+                    return Ok(false);
                 }
+                if result == CoderResult::OutputFull {
+                    offset += consumed;
+                    continue;
+                }
+                whole = read_block(&mut file, &mut self.sample)?;
+                offset = 0;
             }
         }
-        Ok(false)
+
+        let mut input = (&self.sample[skip..]).chain(file);
+        let mut pending = vec![];
+        loop {
+            cancel.check()?;
+            let n = input.read(&mut self.decoded)?;
+            pending.extend(&self.decoded[..n]);
+            let (text, used) = match codec {
+                Codec::Utf32(le) => {
+                    let mut s = String::new();
+                    for a in pending.chunks_exact(4) {
+                        let a = a.try_into().unwrap();
+                        s.push(
+                            char::from_u32(if le {
+                                u32::from_le_bytes(a)
+                            } else {
+                                u32::from_be_bytes(a)
+                            })
+                            .unwrap_or(char::REPLACEMENT_CHARACTER),
+                        );
+                    }
+                    (s, pending.len() / 4 * 4)
+                }
+                Codec::Johab => {
+                    let complete = johab_complete_prefix(&pending);
+                    (
+                        johab(complete).context("Johab conversion failed")?,
+                        complete.len(),
+                    )
+                }
+                Codec::Standard(_) => unreachable!(),
+            };
+            if chunk(text.as_bytes(), n == 0) {
+                return Ok(true);
+            }
+            if n == 0 {
+                return Ok(false);
+            }
+            pending.drain(..used);
+        }
     }
 }

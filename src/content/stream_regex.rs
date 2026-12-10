@@ -44,6 +44,12 @@ impl Pattern {
             .map_or(0, Prefilter::max_needle_len)
             .max(5)
     }
+
+    pub fn may_match(&self, bytes: &[u8]) -> bool {
+        self.prefix
+            .as_ref()
+            .is_none_or(|prefix| prefix.find(bytes, (0..bytes.len()).into()).is_some())
+    }
 }
 
 pub(super) struct StreamMatch<'a> {
