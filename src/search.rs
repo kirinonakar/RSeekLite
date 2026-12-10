@@ -1067,8 +1067,15 @@ pub fn plan_cancellable(
         .filter(|_| body.is_none() && !check_hidden_on_disk)
         .map(|n| format!(" LIMIT {}", n.min(i64::MAX as u64)))
         .unwrap_or_default();
+    let (columns, names_join) = if body.is_some() {
+        ("f.id,n.parent,n.raw", " CROSS JOIN lookup_names n ON n.id=f.id")
+    } else {
+        ("f.id", "")
+    };
     Ok(Plan {
-        sql: format!("{cte}SELECT f.id FROM {source} f{join} WHERE {cond} ORDER BY {order}{lim}"),
+        sql: format!(
+            "{cte}SELECT {columns} FROM {source} f{join}{names_join} WHERE {cond} ORDER BY {order}{lim}"
+        ),
         args: c.args,
         body,
         check_hidden_on_disk,

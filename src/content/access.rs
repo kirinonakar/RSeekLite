@@ -10,7 +10,7 @@ use std::{
         io::AsRawHandle,
     },
     path::{Component, Path, PathBuf, Prefix},
-    sync::{Arc, Mutex},
+    sync::{Arc, OnceLock, RwLock},
 };
 use windows_sys::Win32::Storage::{
     CloudFilters::{CF_SYNC_ROOT_BASIC_INFO, CF_SYNC_ROOT_INFO_BASIC, CfGetSyncRootInfoByPath},
@@ -20,6 +20,7 @@ use windows_sys::Win32::Storage::{
 const REMOTE_DATA: u32 =
     FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 const CLOUD_ATTRIBUTES: u32 = FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED;
+const DRIVE_FIXED: u32 = 3;
 // The four provider variant bits in IO_REPARSE_TAG_CLOUD through IO_REPARSE_TAG_CLOUD_F.
 const CLOUD_TAG: u32 = 0x9000_001a;
 const CLOUD_TAG_VARIANT: u32 = 0x0000_f000;
@@ -114,8 +115,15 @@ fn final_path(file: &File) -> io::Result<PathBuf> {
 #[derive(Clone, Default)]
 struct CloudLocations {
     one_drive: Vec<PathBuf>,
-    volumes: Arc<Mutex<HashMap<PathBuf, bool>>>,
-    directories: Arc<Mutex<HashMap<PathBuf, bool>>>,
+    volumes: Arc<[OnceLock<VolumeKind>; 26]>,
+    directories: Arc<RwLock<HashMap<PathBuf, bool>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VolumeKind {
+    GoogleDrive,
+    Local,
+    Other,
 }
 
 impl CloudLocations {
@@ -139,48 +147,56 @@ impl CloudLocations {
         {
             return true;
         }
-        let Some(Component::Prefix(prefix)) = path.components().next() else {
-            return false;
-        };
-        let drive = match prefix.kind() {
-            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
-                PathBuf::from(format!("{}:\\", char::from(letter)))
-            }
-            _ => return false,
-        };
-        self.is_google_volume(&drive)
-            || path.parent().is_some_and(|parent| self.is_sync_directory(parent))
+        self.volume(path).is_some_and(|volume| {
+            volume == VolumeKind::GoogleDrive
+                || path
+                    .parent()
+                    .is_some_and(|parent| self.is_sync_directory(parent))
+        })
     }
 
-    fn is_google_volume(&self, drive: &Path) -> bool {
-        if let Some(&google) = self.volumes.lock().unwrap().get(drive) {
-            return google;
-        }
-        // Drive for desktop exposes a virtual volume even when every file reports NORMAL.
-        let mut label = [0u16; 261];
-        let name = crate::tray::wide(drive);
-        let google = unsafe {
-            GetVolumeInformationW(
-                name.as_ptr(),
-                label.as_mut_ptr(),
-                label.len() as u32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-            )
-        } != 0
-            && label
-                .split(|&unit| unit == 0)
-                .next()
-                .is_some_and(|label| label.iter().copied().eq("Google Drive".encode_utf16()));
-        self.volumes.lock().unwrap().insert(drive.to_owned(), google);
-        google
+    fn volume(&self, path: &Path) -> Option<VolumeKind> {
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return None;
+        };
+        let letter = match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter.to_ascii_uppercase(),
+            _ => return None,
+        };
+        let entry = self.volumes.get(letter.checked_sub(b'A')? as usize)?;
+        Some(*entry.get_or_init(|| {
+            let drive = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+            let mut label = [0u16; 261];
+            let known = unsafe {
+                GetVolumeInformationW(
+                    drive.as_ptr(),
+                    label.as_mut_ptr(),
+                    label.len() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } != 0;
+            // Drive for desktop can report ordinary attributes on a virtual volume.
+            if known
+                && label
+                    .split(|&unit| unit == 0)
+                    .next()
+                    .is_some_and(|label| label.iter().copied().eq("Google Drive".encode_utf16()))
+            {
+                VolumeKind::GoogleDrive
+            } else if known && unsafe { GetDriveTypeW(drive.as_ptr()) } == DRIVE_FIXED {
+                VolumeKind::Local
+            } else {
+                VolumeKind::Other
+            }
+        }))
     }
 
     fn is_sync_directory(&self, directory: &Path) -> bool {
-        if let Some(&in_sync_root) = self.directories.lock().unwrap().get(directory) {
+        if let Some(&in_sync_root) = self.directories.read().unwrap().get(directory) {
             return in_sync_root;
         }
         let name = crate::tray::wide(directory);
@@ -195,7 +211,7 @@ impl CloudLocations {
                 std::ptr::null_mut(),
             )
         } == 0;
-        let mut directories = self.directories.lock().unwrap();
+        let mut directories = self.directories.write().unwrap();
         if directories.len() >= 4096 {
             directories.clear();
         }
@@ -204,27 +220,79 @@ impl CloudLocations {
     }
 }
 
-fn file_attributes(path: &Path, attributes: u32) -> Result<(u32, bool)> {
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 || attributes & REMOTE_DATA != 0 {
-        return Ok((attributes, false));
+fn ordinary_attributes(path: &Path) -> Option<u32> {
+    if !path.is_absolute()
+        || !matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(
+            prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)
+        ))
+    {
+        return None;
     }
-    let metadata = File::options()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
-        .open(path)?;
+    let wide = crate::tray::wide(path);
+    if wide.len() > 260 || wide[..wide.len() - 1].contains(&0) {
+        return None;
+    }
+    // This uses the path directly and avoids opening a separate metadata handle.
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    (attrs != INVALID_FILE_ATTRIBUTES
+        && attrs & (FILE_ATTRIBUTE_REPARSE_POINT | REMOTE_DATA | CLOUD_ATTRIBUTES) == 0)
+        .then_some(attrs)
+}
+
+fn attribute_tag(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-    // Opening the reparse point for attributes leaves the data stream untouched.
+    // The open handle and output buffer stay valid for the duration of the call.
     let ok = unsafe {
         GetFileInformationByHandleEx(
-            metadata.as_raw_handle(),
+            file.as_raw_handle(),
             FileAttributeTagInfo,
             (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
             size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
         )
     };
     if ok == 0 {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error());
     }
+    Ok(info)
+}
+
+fn handle_attributes(file: &File) -> io::Result<u32> {
+    match attribute_tag(file) {
+        Ok(info) => Ok(info.FileAttributes),
+        Err(_) => Ok(file.metadata()?.file_attributes()),
+    }
+}
+
+fn open_content(path: &Path, stable: bool, follow: bool) -> io::Result<File> {
+    let mut options = File::options();
+    let flags = if follow {
+        0
+    } else {
+        FILE_FLAG_OPEN_REPARSE_POINT
+    };
+    options
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_NO_RECALL | flags);
+    if stable {
+        options.share_mode(FILE_SHARE_READ);
+    }
+    options.open(path)
+}
+
+fn file_attributes(path: &Path) -> Result<(u32, bool)> {
+    if let Some(attributes) = ordinary_attributes(path) {
+        return Ok((attributes, false));
+    }
+    let attributes = std::fs::symlink_metadata(path)?.file_attributes();
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 || attributes & REMOTE_DATA != 0 {
+        return Ok((attributes, false));
+    }
+    // Open the reparse point for attributes without following it or reading its data.
+    let metadata = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
+        .open(path)?;
+    let info = attribute_tag(&metadata)?;
     Ok((
         info.FileAttributes,
         info.ReparseTag & !CLOUD_TAG_VARIANT == CLOUD_TAG,
@@ -271,8 +339,7 @@ impl ReadPolicy {
         if let Some(root) = &self.root {
             root.check_path(path)?;
         }
-        let metadata = std::fs::symlink_metadata(path)?;
-        let (attributes, cloud) = file_attributes(path, metadata.file_attributes())?;
+        let (attributes, cloud) = file_attributes(path)?;
         if attributes & REMOTE_DATA != 0
             || (exclude_hidden && attributes & FILE_ATTRIBUTE_HIDDEN != 0)
             || (!allow_cloud && (cloud || attributes & CLOUD_ATTRIBUTES != 0))
@@ -301,6 +368,24 @@ impl ReadPolicy {
         stable: bool,
         narrowed: bool,
     ) -> Result<Option<File>> {
+        if self.root.is_none()
+            && path.is_absolute()
+            && self.locations.volume(path) == Some(VolumeKind::Local)
+            && !self.locations.contains(path)
+            && let Ok(file) = open_content(path, stable, false)
+        {
+            // Validate the open handle before reading. Reparse points go through
+            // the full inspection before a provider can be followed.
+            let attributes = handle_attributes(&file)?;
+            if attributes & (REMOTE_DATA | FILE_ATTRIBUTE_DIRECTORY) != 0
+                || (exclude_hidden && attributes & FILE_ATTRIBUTE_HIDDEN != 0)
+            {
+                return Ok(None);
+            }
+            if attributes & (FILE_ATTRIBUTE_REPARSE_POINT | CLOUD_ATTRIBUTES) == 0 {
+                return Ok(Some(file));
+            }
+        }
         let Some((attributes, cloud)) = self.inspect(path, exclude_hidden, narrowed)? else {
             return Ok(None);
         };
@@ -308,24 +393,14 @@ impl ReadPolicy {
             attributes & FILE_ATTRIBUTE_DIRECTORY == 0,
             "Unavailable file"
         );
-        let mut options = File::options();
-        let flags = if cloud {
-            0
-        } else {
-            FILE_FLAG_OPEN_REPARSE_POINT
-        };
-        options
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_NO_RECALL | flags);
-        if stable {
-            options.share_mode(FILE_SHARE_READ);
-        }
-        let file = options.open(path)?;
+        let file = open_content(path, stable, cloud)?;
         if let Some(root) = &self.root {
             root.check(&final_path(&file)?)?;
         }
-        let attributes = file.metadata()?.file_attributes();
-        Ok((attributes & REMOTE_DATA == 0
+        let attributes = handle_attributes(&file)?;
+        Ok((attributes & (REMOTE_DATA | FILE_ATTRIBUTE_DIRECTORY) == 0
+            && (!exclude_hidden || attributes & FILE_ATTRIBUTE_HIDDEN == 0)
+            && (self.allow_cloud || narrowed || attributes & CLOUD_ATTRIBUTES == 0)
             && (cloud || attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0))
             .then_some(file))
     }

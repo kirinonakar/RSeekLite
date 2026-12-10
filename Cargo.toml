@@ -26,6 +26,7 @@ roxmltree = "0.21"
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crossbeam-channel = "0.5"
 memchr = "2"
 memmap2 = "0.9"
 bytemuck = { version = "1", features = ["derive"] }

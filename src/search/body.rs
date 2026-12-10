@@ -1,15 +1,16 @@
-use super::page_path;
+use super::{cached_parent, path_with_parent};
 use crate::content::{Cancellation, Filter, LineLimits, LineMatches};
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, Rows};
+use crossbeam_channel as channel;
+use rusqlite::{Connection, Rows};
 use std::{
     collections::{BTreeMap, HashMap},
+    ffi::OsString,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
         Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -21,6 +22,7 @@ static WORKERS: LazyLock<usize> = LazyLock::new(|| {
         .min(4)
 });
 static SCAN_SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+const JOBS_PER_SLOT: usize = 4;
 
 struct ScanSlot;
 
@@ -54,6 +56,22 @@ struct Job {
     sequence: i64,
 }
 
+struct Candidate {
+    id: i64,
+    parent: i64,
+    name: OsString,
+}
+
+impl Candidate {
+    fn from_row(row: &rusqlite::Row<'_>) -> Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            parent: row.get(1)?,
+            name: crate::index::unpack(row.get_ref(2)?.as_blob()?)?,
+        })
+    }
+}
+
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 
 struct Candidates<'a> {
@@ -74,17 +92,18 @@ impl<'a> Candidates<'a> {
         })
     }
 
-    fn next(&mut self) -> Result<Option<i64>> {
+    fn next(&mut self) -> Result<Option<Candidate>> {
         if let Some(rows) = &mut self.rows {
-            return Ok(rows.next()?.map(|row| row.get(0)).transpose()?);
+            return rows.next()?.map(Candidate::from_row).transpose();
         }
-        let id = self
-            .db
-            .prepare_cached("SELECT id FROM temp.content_order WHERE seq=?")?
-            .query_row([self.next_saved], |row| row.get(0))
-            .optional()?;
-        self.next_saved += i64::from(id.is_some());
-        Ok(id)
+        let mut stmt = self.db.prepare_cached(
+            "SELECT f.id,f.parent,f.raw FROM temp.content_order r
+             CROSS JOIN temp.content_files f ON f.id=r.id WHERE r.seq=?",
+        )?;
+        let mut rows = stmt.query([self.next_saved])?;
+        let candidate = rows.next()?.map(Candidate::from_row).transpose()?;
+        self.next_saved += i64::from(candidate.is_some());
+        Ok(candidate)
     }
 
     fn keep_result(&self, id: i64) -> Result<()> {
@@ -163,9 +182,9 @@ pub(super) fn stream(
         request: cancel,
         finished: &finished,
     };
-    let (send, jobs) = mpsc::channel::<Job>();
-    let (answer, results) = mpsc::channel();
-    let jobs = Mutex::new(jobs);
+    let in_flight = workers * 3;
+    let (send, jobs) = channel::bounded::<Job>(in_flight);
+    let (answer, results) = channel::bounded(in_flight);
     let mut candidates = Candidates::new(db, rows)?;
     if as_completed {
         db.execute_batch(
@@ -177,15 +196,17 @@ pub(super) fn stream(
     let mut parents = HashMap::new();
     let mut sequence = 0;
     let mut enqueue = |candidates: &mut Candidates<'_>,
-                       send: &mpsc::Sender<Job>,
+                       send: &channel::Sender<Job>,
                        pending: &mut BTreeMap<i64, i64>|
      -> Result<()> {
         cancellation.check()?;
-        if let Some(id) = candidates.next()? {
+        if let Some(Candidate { id, parent, name }) = candidates.next()? {
             if parents.len() >= 1024 {
                 parents.clear();
             }
-            let path = page_path(db, id, &mut parents)?;
+            let path = path_with_parent(parent, name, |parent| {
+                cached_parent(db, &mut parents, parent)
+            })?;
             sequence += 1;
             send.send(Job { path, sequence })
                 .context("Content search workers stopped")?;
@@ -193,7 +214,7 @@ pub(super) fn stream(
         }
         Ok(())
     };
-    for _ in 0..workers * 2 {
+    for _ in 0..in_flight {
         enqueue(&mut candidates, &send, &mut pending)?;
     }
     thread::scope(|scope| {
@@ -202,37 +223,43 @@ pub(super) fn stream(
             let (jobs, cancellation) = (&jobs, &cancellation);
             let answer = answer.clone();
             scope.spawn(move || {
-                loop {
-                    let job = jobs.lock().unwrap().recv();
-                    let Ok(Job { path, sequence }) = job else {
+                while let Ok(first) = jobs.recv() {
+                    let Ok(_slot) = ScanSlot::acquire(cancellation) else {
                         break;
                     };
-                    let result =
-                        ScanSlot::acquire(cancellation).and_then(|_slot| {
-                            match catch_unwind(AssertUnwindSafe(|| {
-                                if let Some(limits) = lines {
-                                    let lines = scanner.matching_lines(
-                                        &path,
-                                        exclude_hidden,
-                                        cancellation,
-                                        limits,
-                                        &[],
-                                    )?;
-                                    Ok((!lines.lines.is_empty()).then_some(lines))
-                                } else {
-                                    Ok(scanner
-                                        .matches(&path, exclude_hidden, cancellation)?
-                                        .then(LineMatches::default))
-                                }
-                            })) {
-                                Ok(result) => result,
-                                Err(_) => {
-                                    scanner = filter.scanner();
-                                    anyhow::bail!("File parser failed unexpectedly");
-                                }
+                    // Share one slot across queued files and release it before waiting for more.
+                    for Job { path, sequence } in
+                        std::iter::once(first).chain(jobs.try_iter().take(JOBS_PER_SLOT - 1))
+                    {
+                        if cancellation.check().is_err() {
+                            return;
+                        }
+                        let result = match catch_unwind(AssertUnwindSafe(|| {
+                            if let Some(limits) = lines {
+                                let lines = scanner.matching_lines(
+                                    &path,
+                                    exclude_hidden,
+                                    cancellation,
+                                    limits,
+                                    &[],
+                                )?;
+                                Ok((!lines.lines.is_empty()).then_some(lines))
+                            } else {
+                                Ok(scanner
+                                    .matches(&path, exclude_hidden, cancellation)?
+                                    .then(LineMatches::default))
                             }
-                        });
-                    let _ = answer.send((sequence, result));
+                        })) {
+                            Ok(result) => result,
+                            Err(_) => {
+                                scanner = filter.scanner();
+                                Err(anyhow::anyhow!("File parser failed unexpectedly"))
+                            }
+                        };
+                        if answer.send((sequence, result)).is_err() {
+                            return;
+                        }
+                    }
                 }
             });
         }
@@ -249,7 +276,7 @@ pub(super) fn stream(
                 } else {
                     match results.recv_timeout(Duration::from_millis(20)) {
                         Ok(result) => result,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                        Err(channel::RecvTimeoutError::Timeout) => {
                             if as_completed {
                                 visit(None)?;
                             }
@@ -337,11 +364,17 @@ fn detached_content_results_keep_their_paths_and_allow_wal_checkpointing() {
         .execute_batch("PRAGMA temp_store=FILE; BEGIN")
         .unwrap();
     let mut stmt = reader
-        .prepare("SELECT id FROM files WHERE parent=? ORDER BY id")
+        .prepare("SELECT id,parent,raw FROM files WHERE parent=? ORDER BY id")
         .unwrap();
     let mut candidates = Candidates::new(&reader, stmt.query([root]).unwrap()).unwrap();
-    assert_eq!(candidates.next().unwrap(), Some(ids[0]));
-    assert_eq!(candidates.next().unwrap(), Some(ids[1]));
+    assert_eq!(
+        candidates.next().unwrap().map(|entry| entry.id),
+        Some(ids[0])
+    );
+    assert_eq!(
+        candidates.next().unwrap().map(|entry| entry.id),
+        Some(ids[1])
+    );
     let mut parents = HashMap::new();
     assert_eq!(
         search::page_hit(&reader, ids[0], &mut parents)
@@ -361,8 +394,11 @@ fn detached_content_results_keep_their_paths_and_allow_wal_checkpointing() {
     candidates
         .detach(Some(std::iter::once(ids[1])), &cancel)
         .unwrap();
-    assert_eq!(candidates.next().unwrap(), Some(ids[2]));
-    assert_eq!(candidates.next().unwrap(), None);
+    let resumed = candidates.next().unwrap().unwrap();
+    assert_eq!(resumed.id, ids[2]);
+    assert_eq!(resumed.parent, root);
+    assert_eq!(resumed.name, "unread.txt");
+    assert!(candidates.next().unwrap().is_none());
     assert!(reader.is_autocommit());
     assert_eq!(checkpoint(), 0);
     assert_eq!(

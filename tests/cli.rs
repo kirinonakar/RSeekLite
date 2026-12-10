@@ -529,16 +529,18 @@ fn cloud_content_needs_a_folder_or_keyword_and_skips_offline_files() {
     fs::write(cloud.join("report.txt"), "cloud fixture phrase").unwrap();
     let offline = cloud.join("remote.txt");
     fs::write(&offline, "cloud fixture phrase").unwrap();
-    let wide = offline
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect::<Vec<_>>();
-    assert_ne!(
-        unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_OFFLINE) },
-        0
-    );
+    let stale = root.join("stale-local.txt");
+    fs::write(&stale, "cloud fixture phrase").unwrap();
+    let make_offline = |path: &Path| {
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        assert_ne!(
+            unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_OFFLINE) },
+            0
+        );
+    };
+    make_offline(&offline);
     ok(&home, &["--reindex"]);
+    make_offline(&stale);
     let names = |args: &[&str]| {
         let output = Command::new(CLI_EXE)
             .current_dir(&root)
@@ -559,6 +561,15 @@ fn cloud_content_needs_a_folder_or_keyword_and_skips_offline_files() {
             .collect::<Vec<_>>()
     };
     assert_eq!(names(&["--content", "cloud fixture phrase"]), ["local.txt"]);
+    assert_eq!(
+        names(&[
+            "--content",
+            "cloud fixture phrase",
+            "--folder",
+            root.to_str().unwrap()
+        ]),
+        ["local.txt", "report.txt"]
+    );
     assert_eq!(
         names(&[
             "--content",

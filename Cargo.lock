@@ -4026,6 +4026,7 @@ dependencies = [
  "cfb",
  "chrono",
  "clipboard-win",
+ "crossbeam-channel",
  "encoding_rs",
  "flate2",
  "lopdf",
