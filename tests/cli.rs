@@ -1109,6 +1109,53 @@ fn searches_cp949_after_ascii_across_read_boundaries() {
 }
 
 #[test]
+fn searches_chinese_legacy_encodings_and_windows_shift_jis() {
+    use encoding_rs::{BIG5, GB18030, GBK, SHIFT_JIS};
+
+    let (_temp, root, home) = fixture();
+    let cases = [
+        (
+            "big5.txt",
+            BIG5,
+            "天空飄著白雲，海風從遠方送來潮水的聲音。",
+            0,
+        ),
+        ("gbk.txt", GBK, "明天下午请把这份报告交给学校的老师。", 0),
+        ("gb18030.txt", GB18030, "𠀀😀", 65_535),
+        (
+            "shift-jis.txt",
+            SHIFT_JIS,
+            "日本語のテキストです。今日は漢1ｶ2を検索します。",
+            0,
+        ),
+    ];
+    for (file, encoding, text, offset) in cases {
+        let (encoded, _, errors) = encoding.encode(text);
+        assert!(!errors);
+        let mut bytes = vec![b'\n'; offset];
+        bytes.extend_from_slice(&encoded);
+        fs::write(root.join(file), bytes).unwrap();
+    }
+    fs::write(
+        root.join("cp932.html"),
+        b"<meta charset=windows-31j>\n\xa0\xfd\xfe\xff\x82",
+    )
+    .unwrap();
+    ok(&home, &["--reindex"]);
+
+    for (file, text) in cases
+        .into_iter()
+        .map(|(file, _, text, _)| (file, text))
+        .chain([("cp932.html", "\u{f8f0}\u{f8f1}\u{f8f2}\u{f8f3}\u{fffd}")])
+    {
+        let hits = ok(&home, &["--content", text, "--rg", "-F", "--json"]);
+        assert_eq!(hits.as_array().unwrap().len(), 1, "{file}: {hits}");
+        assert_eq!(hits[0]["name"], file);
+        assert_eq!(hits[0]["matches"][0]["text"], text);
+    }
+}
+
+#[test]
 fn searches_rtf_and_probes_unknown_extensions_without_searching_binaries() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("files");

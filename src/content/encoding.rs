@@ -1,12 +1,12 @@
 use super::Cancellation;
 use anyhow::{Context, Result};
 use encoding_rs::{
-    BIG5, CoderResult, EUC_KR, Encoding, GB18030, ISO_2022_JP, SHIFT_JIS, UTF_8, UTF_16BE,
-    UTF_16LE, WINDOWS_1252,
+    BIG5, CoderResult, Decoder, DecoderResult, EUC_KR, Encoding, GB18030, ISO_2022_JP, SHIFT_JIS,
+    UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252,
 };
 use memchr::{memchr, memchr_iter};
 use std::{fs::File, io::Read, sync::LazyLock};
-use windows_sys::Win32::Globalization::MultiByteToWideChar;
+use windows_sys::Win32::Globalization::{MB_ERR_INVALID_CHARS, MultiByteToWideChar};
 
 const BLOCK: usize = 64 * 1024;
 const LEGACY_SAMPLE: usize = 4 * 1024;
@@ -18,7 +18,7 @@ enum Codec {
     Johab,
 }
 
-fn decode_johab<'a>(b: &[u8], out: &'a mut Vec<u16>) -> Option<&'a [u16]> {
+fn decode_johab<'a>(b: &[u8], flags: u32, out: &'a mut Vec<u16>) -> Option<&'a [u16]> {
     if b.is_empty() {
         return Some(&[]);
     }
@@ -27,7 +27,7 @@ fn decode_johab<'a>(b: &[u8], out: &'a mut Vec<u16>) -> Option<&'a [u16]> {
     let n = unsafe {
         MultiByteToWideChar(
             1361,
-            0,
+            flags,
             b.as_ptr(),
             b.len() as i32,
             out.as_mut_ptr(),
@@ -38,7 +38,7 @@ fn decode_johab<'a>(b: &[u8], out: &'a mut Vec<u16>) -> Option<&'a [u16]> {
 }
 
 fn johab(b: &[u8]) -> Option<String> {
-    decode_johab(b, &mut Vec::new()).map(String::from_utf16_lossy)
+    decode_johab(b, 0, &mut Vec::new()).map(String::from_utf16_lossy)
 }
 
 fn johab_complete_prefix(b: &[u8]) -> &[u8] {
@@ -111,17 +111,6 @@ fn detect_text(b: &[u8], whole: bool) -> Codec {
         .rposition(|c| !c.is_ascii())
         .map_or(b.len(), |i| (i + 4).min(b.len()));
     let b = &b[..end];
-    // Sample-level evidence from TxtAIEditor's East Asian candidates: pair validity,
-    // kana and Hangul blocks, Johab-specific trails, and GB18030 four-byte sequences.
-    if b.windows(4).any(|v| {
-        v[1].is_ascii_digit()
-            && v[3].is_ascii_digit()
-            && (0x81..=0xfe).contains(&v[0])
-            && (0x81..=0xfe).contains(&v[2])
-    }) {
-        return Codec::Standard(GB18030);
-    }
-
     let (sample, rest) = b.split_at(b.len().min(LEGACY_SAMPLE));
     let (codec, margin) = score_candidates(sample, whole && rest.is_empty());
     // Compare the remaining evidence when the first sample is ambiguous.
@@ -138,9 +127,10 @@ static LEGACY_WEIGHTS: [i8; 1 << 16] = {
     while i < weights.len() {
         weights[i] = match i as u16 {
             0xfffd => -90,
-            0xac00..=0xd7a3 => 6, // Hangul syllables
+            0xac00..=0xd7a3 => 3, // Hangul syllables
             0x3041..=0x30ff => 9, // Hiragana and katakana
             0x4e00..=0x9fa5 => 3, // CJK ideographs
+            0x3001 | 0x3002 | 0x300c..=0x300f | 0xff01 | 0xff0c | 0xff1a | 0xff1f => 4,
             0xff61..=0xff9f => -2,
             0x00c0..=0x00ff => 1,
             0x09 | 0x0a | 0x0d => 0,
@@ -153,7 +143,13 @@ static LEGACY_WEIGHTS: [i8; 1 << 16] = {
         '的', '是', '中', '文', '件', '资', '料', '数', '据', '国', '发', '这', '为', '体', '个',
         '们', '简', '汉', '字', '測', '試', '繁', '體', '國', '學', '語', '這', '為', '們', '檔',
         '案', '검', '색', '문', '서', '인', '코', '딩', '파', '일', '한', '글', '테', '스', '트',
-        '입', '니', '다', '日', '本', '東', '京', '資', '検', '索',
+        '입', '니', '다', '日', '本', '東', '京', '資', '検', '索', '一', '了', '人', '不', '有',
+        '我', '他', '她', '在', '和', '就', '到', '也', '能', '會', '会', '來', '来', '時', '时',
+        '過', '过', '對', '对', '說', '说', '要', '下', '上', '想', '請', '请', '與', '与', '給',
+        '给', '報', '报', '学', '校', '老', '師', '师', '還', '还', '從', '从', '著', '着', '白',
+        '雲', '云', '風', '风', '聲', '声', '天', '空', '이', '는', '을', '를', '가', '에', '하',
+        '고', '들', '지', '었', '있', '은', '어', '로', '의', '도', '수', '기', '나', '며', '면',
+        '게', '되', '그', '것', '만', '해', '대',
     ];
     let mut i = 0;
     while i < common.len() {
@@ -162,6 +158,24 @@ static LEGACY_WEIGHTS: [i8; 1 << 16] = {
     }
     weights
 };
+
+fn gb18030_four_byte_count(mut bytes: &[u8]) -> i32 {
+    // The decoder has already validated the sample. Walk character boundaries
+    // so a trail byte followed by an ASCII digit cannot masquerade as a lead.
+    let mut count = 0;
+    while let [lead, rest @ ..] = bytes {
+        let width = match (*lead, rest) {
+            (0x81..=0xfe, [b'0'..=b'9', _, _, ..]) => {
+                count += 1;
+                4
+            }
+            (0x81..=0xfe, [0x40..=0x7e | 0x80..=0xfe, ..]) => 2,
+            _ => 1,
+        };
+        bytes = &bytes[width..];
+    }
+    count
+}
 
 fn score_candidates(b: &[u8], whole: bool) -> (Codec, i32) {
     let score = |s: &[u16]| {
@@ -183,12 +197,15 @@ fn score_candidates(b: &[u8], whole: bool) -> (Codec, i32) {
     for enc in [EUC_KR, SHIFT_JIS, GB18030, BIG5, WINDOWS_1252] {
         let mut decoder = enc.new_decoder_without_bom_handling();
         decoded.resize(decoder.max_utf16_buffer_length(b.len()).unwrap(), 0);
-        let (result, consumed, written, _) = decoder.decode_to_utf16(b, &mut decoded, whole);
+        let (result, consumed, written, malformed) =
+            decoder.decode_to_utf16(b, &mut decoded, whole);
         debug_assert_eq!(result, CoderResult::InputEmpty);
         debug_assert_eq!(consumed, b.len());
         let mut n = score(&decoded[..written]);
         if enc == WINDOWS_1252 {
             n += b.iter().filter(|c| **c >= 128).count() as i32;
+        } else if enc == GB18030 && !malformed {
+            n += 12 * gb18030_four_byte_count(b);
         }
         consider(n, Codec::Standard(enc));
     }
@@ -197,6 +214,9 @@ fn score_candidates(b: &[u8], whole: bool) -> (Codec, i32) {
         .any(|v| (0x84..=0xd3).contains(&v[0]) && matches!(v[1],0x5b..=0x60|0x7b..=0x7e));
     if let Some(s) = decode_johab(
         if whole { b } else { johab_complete_prefix(b) },
+        // The permissive Windows decoder turns invalid pairs into ordinary '?'
+        // and unrelated Hangul, which can outscore correctly decoded Chinese.
+        MB_ERR_INVALID_CHARS,
         &mut decoded,
     ) && (marker
         || s.iter()
@@ -232,6 +252,42 @@ fn binary_signature(b: &[u8]) -> bool {
         || (b.starts_with(b"RIFF") && matches!(b.get(8..12), Some(b"WAVE" | b"WEBP" | b"AVI ")))
 }
 
+fn decode_cp932(
+    decoder: &mut Decoder,
+    input: &[u8],
+    output: &mut [u8],
+    last: bool,
+) -> (CoderResult, usize, usize) {
+    let (mut consumed, mut written) = (0, 0);
+    loop {
+        let (result, read, produced) = decoder.decode_to_utf8_without_replacement(
+            &input[consumed..],
+            &mut output[written..],
+            last,
+        );
+        consumed += read;
+        written += produced;
+        match result {
+            DecoderResult::InputEmpty => return (CoderResult::InputEmpty, consumed, written),
+            DecoderResult::OutputFull => return (CoderResult::OutputFull, consumed, written),
+            DecoderResult::Malformed(len, after) => {
+                // Windows-31J maps these standalone bytes to private-use characters.
+                // A malformed lead buffered by a previous call still becomes U+FFFD.
+                let ch = match (len, after, read, input[..consumed].last()) {
+                    (1, 0, 1.., Some(0xa0)) => '\u{f8f0}',
+                    (1, 0, 1.., Some(0xfd)) => '\u{f8f1}',
+                    (1, 0, 1.., Some(0xfe)) => '\u{f8f2}',
+                    (1, 0, 1.., Some(0xff)) => '\u{f8f3}',
+                    _ => char::REPLACEMENT_CHARACTER,
+                };
+                // The Shift_JIS decoder reserves space for a three-byte replacement.
+                ch.encode_utf8(&mut output[written..]);
+                written += 3;
+            }
+        }
+    }
+}
+
 fn text_sample(b: &[u8], codec: Codec, whole: bool) -> bool {
     fn readable(chars: impl Iterator<Item = char>) -> bool {
         let (mut count, mut invalid) = (0, 0);
@@ -253,6 +309,13 @@ fn text_sample(b: &[u8], codec: Codec, whole: bool) -> bool {
             }
             Err(_) => false,
         },
+        Codec::Standard(enc) if enc == SHIFT_JIS => {
+            let mut decoder = enc.new_decoder_without_bom_handling();
+            let mut decoded = vec![0; decoder.max_utf8_buffer_length(b.len()).unwrap()];
+            let (result, _, written) = decode_cp932(&mut decoder, b, &mut decoded, whole);
+            debug_assert_eq!(result, CoderResult::InputEmpty);
+            readable(std::str::from_utf8(&decoded[..written]).unwrap().chars())
+        }
         Codec::Standard(enc) => readable(enc.decode_without_bom_handling(b).0.chars()),
         Codec::Johab => johab(b).is_some_and(|text| readable(text.chars())),
         Codec::Utf32(le) => readable(b.chunks_exact(4).map(|bytes| {
@@ -349,8 +412,14 @@ impl Buffers {
             loop {
                 cancel.check()?;
                 // Decode directly from the detection buffer, then reuse it for file reads.
-                let (result, consumed, written, _) =
-                    decoder.decode_to_utf8(&self.sample[offset..], &mut self.decoded, whole);
+                let input = &self.sample[offset..];
+                let (result, consumed, written) = if enc == SHIFT_JIS {
+                    decode_cp932(&mut decoder, input, &mut self.decoded, whole)
+                } else {
+                    let (result, consumed, written, _) =
+                        decoder.decode_to_utf8(input, &mut self.decoded, whole);
+                    (result, consumed, written)
+                };
                 let done = whole && result == CoderResult::InputEmpty;
                 if chunk(&self.decoded[..written], done) {
                     return Ok(true);
