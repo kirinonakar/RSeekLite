@@ -1,6 +1,6 @@
 [package]
 name = "rseeklite"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "A lightweight, high-speed Windows file search utility written in Rust and Slint, designed to minimize idle memory usage."
@@ -30,7 +30,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 memchr = "2"
 memmap2 = "0.9"
 bytemuck = { version = "1", features = ["derive"] }
-notify = { version = "8.2", default-features = false }
+notify = { version = "9.0", default-features = false }
 regex = "1"
 regex-automata = { version = "0.4", default-features = false, features = ["nfa-thompson", "syntax", "perf-literal", "unicode-word-boundary"] }
 regex-syntax = "0.8"

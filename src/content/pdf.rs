@@ -1,6 +1,7 @@
 use super::Cancellation;
 use anyhow::{Result, ensure};
-use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, content::Content};
+use encoding_rs::{EUC_KR, SHIFT_JIS, UTF_16BE};
+use lopdf::{Dictionary, Document, Encoding, LoadOptions, Object, ObjectId, content::Content};
 use std::{collections::HashMap, fs::File, io::Read};
 
 pub(super) const FILE_LIMIT: u64 = 1 << 30;
@@ -137,6 +138,59 @@ fn resolve<'a>(pdf: &'a Document, value: &'a Object) -> Option<&'a Object> {
     }
 }
 
+enum FontEncoding<'a> {
+    Pdf(Encoding<'a>),
+    Predefined(&'static encoding_rs::Encoding),
+}
+
+impl FontEncoding<'_> {
+    fn write_to_string(&self, bytes: &[u8], text: &mut String) -> lopdf::Result<()> {
+        match self {
+            Self::Pdf(encoding) => encoding.write_to_string(bytes, text),
+            Self::Predefined(encoding) => {
+                text.push_str(&encoding.decode_without_bom_handling(bytes).0);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn font_encoding<'a>(pdf: &'a Document, font: &'a Dictionary) -> lopdf::Result<FontEncoding<'a>> {
+    // lopdf 0.47 checks /Encoding first. Give it just the indirect /ToUnicode
+    // stream so it parses the map with the same decompression limit.
+    if let Ok(reference @ Object::Reference(_)) = font.get(b"ToUnicode") {
+        let map_font = lopdf::dictionary! {"Type" => "Font", "ToUnicode" => reference.clone()};
+        if let Encoding::UnicodeMapEncoding(map) =
+            map_font.get_font_encoding_with_limit(pdf, FONT_LIMIT)?
+        {
+            return Ok(FontEncoding::Pdf(Encoding::UnicodeMapEncoding(map)));
+        }
+    }
+    if font.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type0")
+        && let Some(name) = font
+            .get_deref(b"Encoding", pdf)
+            .and_then(Object::as_name)
+            .ok()
+        && let Some(name) = name
+            .strip_suffix(b"-H")
+            .or_else(|| name.strip_suffix(b"-V"))
+    {
+        let encoding = match name {
+            b"UniKS-UCS2" | b"UniKS-UTF16" | b"UniJIS-UCS2" | b"UniJIS-UCS2-HW"
+            | b"UniJIS-UTF16" | b"UniJIS2004-UTF16" | b"UniGB-UCS2" | b"UniGB-UTF16"
+            | b"UniCNS-UCS2" | b"UniCNS-UTF16" => Some(UTF_16BE),
+            b"KSC-EUC" | b"KSCms-UHC" | b"KSCms-UHC-HW" => Some(EUC_KR),
+            b"90ms-RKSJ" | b"90msp-RKSJ" => Some(SHIFT_JIS),
+            _ => None,
+        };
+        if let Some(encoding) = encoding {
+            return Ok(FontEncoding::Predefined(encoding));
+        }
+    }
+    font.get_font_encoding_with_limit(pdf, FONT_LIMIT)
+        .map(FontEncoding::Pdf)
+}
+
 impl Scanner<'_> {
     fn next_line(&self, text: &mut String) {
         if self.line_breaks {
@@ -182,9 +236,9 @@ impl Scanner<'_> {
         if let Some(fonts_dict) = resource(b"Font") {
             for (name, value) in fonts_dict.iter() {
                 if let Some(font) = resolve(pdf, value).and_then(|value| value.as_dict().ok())
-                    && let Ok(encoding) = font.get_font_encoding_with_limit(pdf, FONT_LIMIT)
+                    && font.has_type(b"Font")
                 {
-                    fonts.insert(name.as_slice(), encoding);
+                    fonts.insert(name.as_slice(), font_encoding(pdf, font));
                 }
             }
         }
@@ -236,6 +290,9 @@ impl Scanner<'_> {
                         self.next_line(text);
                     }
                     let Some(encoding) = font else { continue };
+                    let encoding = encoding
+                        .as_ref()
+                        .map_err(|error| anyhow::anyhow!("{error}"))?;
                     if let Some(operand) = args.last() {
                         let values = operand
                             .as_array()
@@ -284,5 +341,80 @@ impl Scanner<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{Stream, dictionary};
+    use std::sync::atomic::AtomicBool;
+
+    const TO_UNICODE: &[u8] = b"/CIDInit /ProcSet findresource begin\n12 dict begin\n\
+        begincmap\n/CMapName /Fixture def\n/CMapType 2 def\n\
+        1 begincodespacerange\n<0000> <ffff>\nendcodespacerange\n\
+        1 beginbfchar\n<0041> <D55CAE00>\nendbfchar\n\
+        endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend";
+
+    #[test]
+    fn cjk_font_maps_work_in_both_pdf_readers() {
+        for (encoding, text_hex, to_unicode, expected) in [
+            ("Identity-H", "0041", Some(TO_UNICODE), "한글"),
+            ("UniKS-UCS2-H", "0041", Some(TO_UNICODE), "한글"),
+            ("UniKS-UCS2-H", "D55CAE00", None, "한글"),
+            (
+                "UniKS-UCS2-H",
+                "D55CAE00",
+                Some(&b"invalid CMap"[..]),
+                "한글",
+            ),
+            ("UniJIS-UTF16-V", "65E5672C8A9ED842DFB7", None, "日本語𠮷"),
+            ("KSC-EUC-H", "C7D1B1DB", None, "한글"),
+            ("KSCms-UHC-H", "8C638141", None, "똠갂"),
+            ("90ms-RKSJ-H", "93FA967B8CEA", None, "日本語"),
+        ] {
+            let mut pdf = Document::with_version("1.5");
+            let pages = pdf.new_object_id();
+            let encoding_id = pdf.add_object(Object::Name(encoding.as_bytes().to_vec()));
+            let mut font = dictionary! {
+                "Type" => "Font", "Subtype" => "Type0", "Encoding" => encoding_id,
+            };
+            if let Some(map) = to_unicode {
+                let mut stream = Stream::new(dictionary! {}, map.to_vec());
+                stream.compress().unwrap();
+                font.set("ToUnicode", pdf.add_object(stream));
+            }
+            let font_id = pdf.add_object(font);
+            let content = format!("BT /F1 12 Tf 10 100 Td <{text_hex}> Tj ET");
+            let stream = pdf.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+            let page = pdf.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages, "Contents" => stream,
+                "Resources" => dictionary! {"Font" => dictionary! {"F1" => font_id}},
+            });
+            pdf.objects.insert(
+                pages,
+                dictionary! {"Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1}.into(),
+            );
+            let catalog = pdf.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
+            pdf.trailer.set("Root", catalog);
+            let fixture = tempfile::NamedTempFile::new().unwrap();
+            pdf.save(fixture.path()).unwrap();
+            let file = File::open(fixture.path()).unwrap();
+            let stop = AtomicBool::new(false);
+            let cancel = Cancellation {
+                request: &stop,
+                finished: &stop,
+            };
+            assert!(
+                matches(&file, false, &cancel, |page| page.trim() == expected).unwrap(),
+                "{encoding}"
+            );
+            assert!(
+                matches_mapped(&file, true, &cancel, |page| page
+                    == format!("{expected}\n\u{c}"))
+                .unwrap(),
+                "{encoding}"
+            );
+        }
     }
 }

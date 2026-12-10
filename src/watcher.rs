@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use notify::{
-    Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    Event, EventKind, RecommendedWatcher, RecursiveMode, WatchPathConfig, Watcher,
     event::{ModifyKind, RenameMode},
 };
 use rusqlite::{Connection, OptionalExtension};
@@ -260,6 +260,20 @@ struct Pending {
     rescan: HashSet<PathBuf>,
 }
 
+fn queue_rescan(pending: &mut Pending, targets: &[PathBuf], watch_id: Option<u64>, paths: &[PathBuf]) {
+    // Windows overflow events have no paths, but carry the watch registration's ID.
+    if let Some(root) = watch_id.and_then(|id| targets.get(id as usize)) {
+        pending.rescan.insert(root.clone());
+        return;
+    }
+    pending.rescan.extend(
+        targets
+            .iter()
+            .filter(|root| paths.is_empty() || paths.iter().any(|path| index::within(path, root)))
+            .cloned(),
+    );
+}
+
 fn apply_changes(
     db: &mut Connection,
     c: &Config,
@@ -435,6 +449,22 @@ fn automatic_offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) ->
     let result = offline(c, roots, pending);
     BACKGROUND_PAUSE.set(None);
     result
+}
+
+#[cfg(test)]
+#[test]
+fn rescan_uses_the_watch_id_when_the_event_has_no_paths() {
+    let targets = [PathBuf::from(r"C:\first"), PathBuf::from(r"D:\second")];
+    let mut pending = Pending::default();
+    queue_rescan(&mut pending, &targets, Some(1), &[]);
+    assert_eq!(pending.rescan, HashSet::from([targets[1].clone()]));
+
+    pending.rescan.clear();
+    queue_rescan(&mut pending, &targets, None, &[targets[0].join("changed")]);
+    assert_eq!(pending.rescan, HashSet::from([targets[0].clone()]));
+
+    queue_rescan(&mut pending, &targets, None, &[]);
+    assert_eq!(pending.rescan, HashSet::from(targets));
 }
 
 #[cfg(test)]
@@ -667,15 +697,11 @@ fn session(
                     }
                 }
                 other => {
-                    let affected = match &other {
-                        Ok(e) => &e.paths,
-                        Err(e) => &e.paths,
+                    let (watch_id, paths) = match &other {
+                        Ok(e) => (e.attrs.user_data(), &e.paths),
+                        Err(e) => (e.user_data(), &e.paths),
                     };
-                    for root in &exclusions.targets {
-                        if affected.is_empty() || affected.iter().any(|p| index::within(p, root)) {
-                            batch.rescan.insert(root.clone());
-                        }
-                    }
+                    queue_rescan(&mut batch, &exclusions.targets, watch_id, paths);
                 }
             }
             drop(batch);
@@ -684,8 +710,9 @@ fn session(
         notify::Config::default(),
     )?;
     let mut unsupported = Vec::new();
-    for p in &c.targets {
-        if w.watch(p, RecursiveMode::Recursive).is_err() {
+    for (id, p) in c.targets.iter().enumerate() {
+        let options = WatchPathConfig::new(RecursiveMode::Recursive).with_user_data(id as u64);
+        if w.watch_with(p, options).is_err() {
             unsupported.push(p.clone());
         }
     }

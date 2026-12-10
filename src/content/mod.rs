@@ -556,10 +556,10 @@ impl Scanner {
                 return scan(&mut |s| visit(&mut lines, s.as_bytes()));
             };
             let mut key = crate::index::raw(p.as_os_str());
-            if pdf_lines {
-                // Keep line-preserving PDF text separate from the phrase-search cache.
-                // Version 1 adds the page markers the line scanner reads.
-                key.extend_from_slice(&[0, 1]);
+            if ext == "pdf" {
+                // Version 2 decodes CJK fonts. The odd-length suffix also keeps
+                // both PDF text variants distinct from raw UTF-16 path keys.
+                key.extend_from_slice(&[0, 2, u8::from(pdf_lines)]);
             }
             if let Ok(Some(matched)) =
                 cache.lookup(&key, &stamp, cancel, |text| visit(&mut lines, text))
