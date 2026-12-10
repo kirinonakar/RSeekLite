@@ -1029,6 +1029,55 @@ fn rg_streams_overlong_lines_and_preserves_regex_boundaries() {
 }
 
 #[test]
+fn searches_cp949_after_ascii_across_read_boundaries() {
+    let (_temp, root, home) = fixture();
+    let korean = "한글 인코딩 문서 검색입니다. 뷁";
+    let (cp949, _, errors) = encoding_rs::EUC_KR.encode(korean);
+    assert!(!errors);
+    for (offset, ext, encoded) in [
+        (60_000, "txt", cp949.as_ref()),
+        (65_535, "txt", cp949.as_ref()),
+        (65_536, "txt", cp949.as_ref()),
+        (131_071, "unknown", cp949.as_ref()),
+        (196_608, "txt", cp949.as_ref()),
+        (131_071, "log", korean.as_bytes()),
+    ] {
+        let prefix = b"start\n";
+        let label = b"marker ";
+        let mut bytes = prefix.to_vec();
+        bytes.resize(offset - label.len() - 1, b'x');
+        bytes.push(b'\n');
+        bytes.extend_from_slice(label);
+        bytes.extend_from_slice(encoded);
+        bytes.extend_from_slice(b"\r\nend\n");
+        fs::write(root.join(format!("{offset}.{ext}")), bytes).unwrap();
+    }
+    let dense_line = [cp949.as_ref(), b"\n"].concat();
+    let path = root.join("dense.txt");
+    fs::write(&path, dense_line.repeat(3500)).unwrap();
+    ok(&home, &["--reindex"]);
+
+    let dense = ok(&home, &["--content", korean, "--ext", "txt", "--json"]);
+    assert!(
+        dense
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["name"] == "dense.txt")
+    );
+    let needle = format!("marker {korean}");
+    let files = ok(&home, &["--content", &needle, "--json"]);
+    assert_eq!(files.as_array().unwrap().len(), 6);
+    let files = ok(&home, &["--content", &needle, "--rg", "--json"]);
+    let files = files.as_array().unwrap();
+    assert_eq!(files.len(), 6);
+    for file in files {
+        assert_eq!(file["matches"][0]["line_number"], 3);
+        assert_eq!(file["matches"][0]["text"], needle);
+    }
+}
+
+#[test]
 fn searches_rtf_and_probes_unknown_extensions_without_searching_binaries() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("files");
