@@ -77,6 +77,18 @@ pub(super) fn show_context(s: &State, w: &MainWindow, i: i32) {
 
 pub(super) fn drag(s: &State, i: i32) {
     error(native(s, i as usize).and_then(|h| shell::context(&h.path, true)));
+    // The OLE drag loop swallows the button release, so Slint keeps the row's touch area
+    // grabbed, and a grabbed touch area eats wheel events instead of scrolling. Send the
+    // Exit once this dispatch unwinds: the Moved handler that started the drag would
+    // otherwise store its stale grab back over the reset state.
+    slint::Timer::single_shot(Duration::ZERO, || {
+        state(|s, w| {
+            if !s.hidden.get() {
+                w.window()
+                    .dispatch_event(slint::platform::WindowEvent::PointerExited);
+            }
+        });
+    });
 }
 
 fn native(s: &State, i: usize) -> Result<Hit> {
