@@ -9,6 +9,7 @@ pub(crate) use access::{ReadPolicy, SearchRoot, absolute_path};
 use anyhow::{Result, ensure};
 use regex::bytes::{Regex, RegexBuilder};
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{
         Arc, OnceLock,
@@ -231,6 +232,7 @@ pub(crate) struct LineLimits {
     pub count: usize,
     pub line_bytes: usize,
     pub total_bytes: usize,
+    pub context: usize,
 }
 
 impl LineLimits {
@@ -238,12 +240,14 @@ impl LineLimits {
         count: usize::MAX,
         line_bytes: usize::MAX,
         total_bytes: usize::MAX,
+        context: 0,
     };
     /// Stop at the first matching line and keep no line text.
     pub const FIRST_MATCH: Self = Self {
         count: 0,
         line_bytes: 0,
         total_bytes: 0,
+        context: 0,
     };
 }
 
@@ -254,6 +258,8 @@ pub(crate) struct MatchLine {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<usize>,
     pub text: String,
+    #[serde(rename = "context", skip_serializing_if = "std::ops::Not::not")]
+    pub is_context: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }
@@ -280,6 +286,8 @@ struct Lines<'a> {
     streams: Vec<stream_regex::StreamMatch<'a>>,
     lookahead: usize,
     window_start: usize,
+    before: VecDeque<MatchLine>,
+    after: usize,
 }
 
 struct LongLine {
@@ -302,6 +310,8 @@ impl Lines<'_> {
         self.after_cr = false;
         self.long_line = None;
         self.window_start = 0;
+        self.before.clear();
+        self.after = 0;
     }
 
     fn chunk(&mut self, mut bytes: &[u8], eof: bool) -> bool {
@@ -319,7 +329,8 @@ impl Lines<'_> {
             next + usize::from(bytes[i] == b'\r' && bytes.get(next) == Some(&b'\n'))
         };
 
-        let start = if !self.pages
+        let start = if self.limits.context == 0
+            && !self.pages
             && self
                 .streams
                 .iter()
@@ -390,7 +401,7 @@ impl Lines<'_> {
             let line = self.long_line.take().unwrap();
             self.window_start = 0;
             self.number += 1;
-            line.matched && self.record(line.preview, true)
+            self.collect(line.matched, line.preview, true)
         } else {
             self.visit(&pending)
         };
@@ -420,16 +431,16 @@ impl Lines<'_> {
             return false;
         }
         self.number += 1;
-        if !self.matcher.is_match(line)
-            && !self
+        let matched = self.matcher.is_match(line)
+            || self
                 .alternatives
                 .iter()
-                .any(|filter| filter.matcher.is_match(line))
-        {
+                .any(|filter| filter.matcher.is_match(line));
+        if !matched && self.limits.context == 0 {
             return false;
         }
         let (text, truncated) = self.preview(line);
-        self.record(text, truncated)
+        self.collect(matched, text, truncated)
     }
 
     fn preview(&self, line: &[u8]) -> (String, bool) {
@@ -449,21 +460,46 @@ impl Lines<'_> {
         )
     }
 
-    fn record(&mut self, text: String, truncated: bool) -> bool {
+    fn collect(&mut self, matched: bool, text: String, truncated: bool) -> bool {
+        let line = MatchLine {
+            line_number: self.number,
+            page: self.pages.then_some(self.page),
+            text,
+            is_context: !matched,
+            truncated,
+        };
+        if matched {
+            while let Some(line) = self.before.pop_front() {
+                if self.record(line) {
+                    return true;
+                }
+            }
+            self.after = self.limits.context;
+            self.record(line)
+        } else if self.after > 0 {
+            self.after -= 1;
+            self.record(line)
+        } else {
+            if self.limits.context > 0 {
+                if self.before.len() == self.limits.context {
+                    self.before.pop_front();
+                }
+                self.before.push_back(line);
+            }
+            false
+        }
+    }
+
+    fn record(&mut self, line: MatchLine) -> bool {
         if self.matches.lines.len() == self.limits.count || self.bytes == self.limits.total_bytes {
             self.matches.truncated = true;
             return true;
         }
         self.bytes = self
             .bytes
-            .saturating_add(text.len())
+            .saturating_add(line.text.len())
             .min(self.limits.total_bytes);
-        self.matches.lines.push(MatchLine {
-            line_number: self.number,
-            page: self.pages.then_some(self.page),
-            text,
-            truncated,
-        });
+        self.matches.lines.push(line);
         false
     }
 }
@@ -539,6 +575,8 @@ impl Scanner {
             streams,
             lookahead,
             window_start: 0,
+            before: VecDeque::new(),
+            after: 0,
         };
         let result = self.scan(p, exclude_hidden, cancel, Some(&mut lines), narrowed);
         cancel.check()?;

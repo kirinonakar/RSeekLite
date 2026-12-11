@@ -350,6 +350,7 @@ impl Query {
             count: 100,
             line_bytes: 4096,
             total_bytes: 48 << 10,
+            context: 0,
         });
         let order = if as_completed {
             search::BodyOrder::Completion

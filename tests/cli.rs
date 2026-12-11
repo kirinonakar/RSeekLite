@@ -906,6 +906,237 @@ fn mcp_rg_defaults_to_case_insensitive_and_supports_fixed_strings() {
 }
 
 #[test]
+fn rg_walks_unindexed_folders_and_leaves_the_saved_index_unchanged() {
+    let (temp, root, home) = fixture();
+    fs::write(root.join("indexed.txt"), "needle").unwrap();
+    ok(&home, &["--reindex"]);
+    let source = temp.path().join("outside");
+    fs::create_dir_all(source.join("nested")).unwrap();
+    fs::write(source.join("live.txt"), "needle").unwrap();
+    fs::write(source.join("ignore.log"), "needle").unwrap();
+    fs::write(source.join(".gitignore"), "*.log\n").unwrap();
+    fs::write(
+        source.join("nested").join("meeting.rtf"),
+        br"{\rtf1 needle}",
+    )
+    .unwrap();
+    let unindexed_home = temp.path().join("no-index");
+    let find = |dir: &Path, profile: &Path, args: &[&str], engine| {
+        let output = cli_in(dir, profile, args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let diagnostics: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diagnostics["search_engine"], engine);
+        let files: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        files
+            .into_iter()
+            .map(|file| file["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let args = ["needle", "--json", "--diagnostics"];
+    assert_eq!(
+        find(&source, &unindexed_home, &args, "filesystem"),
+        ["live.txt", "meeting.rtf"]
+    );
+    assert_eq!(
+        find(&source, &home, &args, "filesystem"),
+        ["live.txt", "meeting.rtf"]
+    );
+    assert_eq!(
+        find(temp.path(), &home, &args, "filesystem"),
+        ["indexed.txt", "live.txt", "meeting.rtf"]
+    );
+    let flags = [
+        "--search",
+        "ext:rtf",
+        "--content",
+        "needle",
+        "--rg",
+        "--folder",
+        "..\\outside",
+        "--limit",
+        "1",
+        "--json",
+        "--diagnostics",
+    ];
+    assert_eq!(find(&root, &home, &flags, "filesystem"), ["meeting.rtf"]);
+    assert_eq!(
+        find(
+            &source,
+            &home,
+            &["needle", "--global", "--json", "--diagnostics"],
+            "sqlite"
+        ),
+        ["indexed.txt"]
+    );
+    assert!(
+        !cli_in(&source, &unindexed_home, &["--status"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        ok(&home, &["--search", "live.txt", "--json"]),
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn rg_applies_live_gitignore_and_a_sequence_of_globs_on_both_search_paths() {
+    let (temp, root, home) = fixture();
+    let no_index = temp.path().join("no-index");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join("generated")).unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    for name in [
+        "keep.txt",
+        "drop.txt",
+        "drop.log",
+        "root-only.txt",
+        "generated/under.txt",
+        "sub/root-only.txt",
+        "sub/keep.log",
+        "sub/drop.log",
+        ".git/private.txt",
+    ] {
+        fs::write(root.join(name), "needle").unwrap();
+    }
+    ok(&home, &["--reindex"]);
+    // Ignore rules are read when searching, even when using the saved index.
+    fs::write(
+        root.join(".gitignore"),
+        "*.log\n/drop.txt\n/root-only.txt\ngenerated/\n",
+    )
+    .unwrap();
+    fs::write(root.join("sub/.gitignore"), "!keep.log\n").unwrap();
+    fs::write(root.join("generated/.gitignore"), "!under.txt\n").unwrap();
+    let names = |dir: &Path, profile: &Path, flags: &[&str]| {
+        let output = cli_in(dir, profile, &[&["needle", "--json"][..], flags].concat());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout)
+            .unwrap()
+            .into_iter()
+            .map(|file| file["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for profile in [&home, &no_index] {
+        let shorthand = cli_in(&root, profile, &["needle"]);
+        assert!(
+            shorthand.status.success(),
+            "{}",
+            String::from_utf8_lossy(&shorthand.stderr)
+        );
+        for args in [
+            &["--content", "needle", "--rg"][..],
+            &["--content", "needle", "--rg", "--folder", "."],
+        ] {
+            let explicit = cli_in(&root, profile, args);
+            assert!(
+                explicit.status.success(),
+                "{}",
+                String::from_utf8_lossy(&explicit.stderr)
+            );
+            assert_eq!(shorthand.stdout, explicit.stdout);
+        }
+        let plain = String::from_utf8(shorthand.stdout).unwrap();
+        assert!(plain.contains(&*root.join("keep.txt").to_string_lossy()));
+        assert!(!plain.contains(&*root.join("drop.txt").to_string_lossy()));
+        assert_eq!(
+            names(&root, profile, &[]),
+            ["keep.log", "keep.txt", "root-only.txt"]
+        );
+        assert_eq!(
+            names(&root, profile, &["-g", "*.txt", "-g", "!drop.txt"]),
+            ["keep.txt", "root-only.txt", "root-only.txt"]
+        );
+        assert_eq!(
+            names(
+                &root,
+                profile,
+                &["--glob", "sub/**", "-g", "!*.log", "-g", "keep.log"]
+            ),
+            ["keep.log", "root-only.txt"]
+        );
+        assert_eq!(names(&root, profile, &["-g", "!sub"]), ["keep.txt"]);
+        assert_eq!(
+            names(&root.join("sub"), profile, &[]),
+            ["keep.log", "root-only.txt"]
+        );
+    }
+    assert_eq!(
+        names(&root.join("sub"), &home, &["--global", "-g", "sub/*.txt"]),
+        ["root-only.txt"]
+    );
+}
+
+#[test]
+fn rg_context_merges_overlapping_windows_and_distinguishes_nonmatching_lines() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let home = temp.path().join("data");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("lines.txt");
+    fs::write(
+        &file,
+        "first\r\nneedle A\r\nbetween\r\nneedle B\rafter\nfar\naway\nbefore\nneedle C",
+    )
+    .unwrap();
+    fs::write(root.join("nonmatch.txt"), "nothing").unwrap();
+    let args = ["-C", "1", "-g", "*.txt", "needle", "-F"];
+    let expected = format!(
+        "{}\n1-first\n2:needle A\n3-between\n4:needle B\n5-after\n--\n8-before\n9:needle C\n",
+        file.display()
+    );
+    for indexed in [false, true] {
+        if indexed {
+            ok(&home, &["--reindex", "--root", root.to_str().unwrap()]);
+        }
+        let output = cli(&home, &args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        let hits = ok(&home, &["needle", "--context", "1", "--json"]);
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(
+            hits[0]["matches"],
+            json!([
+                {"line_number":1,"text":"first","context":true},
+                {"line_number":2,"text":"needle A"},
+                {"line_number":3,"text":"between","context":true},
+                {"line_number":4,"text":"needle B"},
+                {"line_number":5,"text":"after","context":true},
+                {"line_number":8,"text":"before","context":true},
+                {"line_number":9,"text":"needle C"}
+            ])
+        );
+        let zero = ok(&home, &["needle", "-C", "0", "--json"]);
+        assert_eq!(zero, ok(&home, &["needle", "--json"]));
+    }
+    assert!(
+        !cli(&home, &["--content", "needle", "-C", "1"])
+            .status
+            .success()
+    );
+    assert!(
+        !cli(&home, &["--content", "needle", "-g", "*.txt"])
+            .status
+            .success()
+    );
+    assert!(!cli(&home, &["needle", "-C", "-1"]).status.success());
+    assert!(!cli(&home, &["needle", "-g", "["]).status.success());
+}
+
+#[test]
 fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
     use serde_json::json;
 

@@ -97,6 +97,7 @@ Run `rsl.exe` from CMD or PowerShell. It starts the copy of `RSeekLite.exe` alon
 .\rsl.exe --content '^(ERROR|WARN)\b' --rg --folder 'D:\Projects' --ext log
 .\rsl.exe --content 'ERROR [0-9]+' --rg -F --folder 'D:\Projects' --ext log
 .\rsl.exe 'ERROR [0-9]+' --ext log
+.\rsl.exe 'timeout' --folder 'D:\Projects' -C 2 -g '*.log' -g '!debug.log'
 .\rsl.exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
 .\rsl.exe --status
 .\rsl.exe --reindex
@@ -108,15 +109,21 @@ Run `rsl.exe` from CMD or PowerShell. It starts the copy of `RSeekLite.exe` alon
 .\rsl.exe --quit
 ```
 
-Pass `--diagnostics` to write a JSON object to stderr with `search_engine` (`mmap` or `sqlite`), `first_match_ms` (null for no matches), `elapsed_ms`, `skipped_files` and `timed_out_files`. The time includes opening the index and writing results. Standard output retains the requested format.
+Pass `--diagnostics` to write a JSON object to stderr with `search_engine` (`mmap`, `sqlite` or `filesystem`), `first_match_ms` (null for no matches), `elapsed_ms`, `skipped_files`, `timed_out_files` and `skipped_directories`. The time includes opening the index or walking the folder, and writing results. Standard output retains the requested format.
 
-CLI search reads a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types all`. Use `--types text`, `office`, or `pdf` to select a preset, or `--ext 'toml;json'` to choose extensions.
+Indexed CLI searches read a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types all`. Use `--types text`, `office`, or `pdf` to select a preset, or `--ext 'toml;json'` to choose extensions.
 
-Pass `--folder DIRECTORY` with `--search` or `--content` to search only the directory's indexed descendants. The scope applies to every branch of an `OR` expression. A `--content` search without `--folder` searches the current directory; add `--global` to search the whole index, or pass `--folder` with an indexed directory.
+Pass `--folder DIRECTORY` with `--search` or `--content` to restrict the search to a directory's descendants. The scope applies to every branch of an `OR` expression. A `--content` search without `--folder` searches the current directory. Add `--global` to search the whole index.
 
 Add `--rg` to a `--content` search to match a regular expression against each line. Matching ignores case by default like `--content`, and `--case` makes it case-sensitive; `--word` applies word boundaries. Add `-F` or `--fixed-strings` to treat the pattern as a literal string while keeping the same line output. Plain output prints each path once above its matching `line:text` rows and keeps 100 characters on either side of the match, marking omitted text with `...`. On a terminal it colors the path, line numbers, and matched text; `NO_COLOR` disables colors. `--json` adds `matches` with 1-based `line_number` and `text` to each file record. The matcher searches the full line and returns up to 256 KiB of its text; such lines end in `…` in plain output when the match window reaches their end and have `"truncated":true` in JSON. PDF matches carry a `page` number, and plain output labels them `page N:` instead of a line number, while Office line numbers refer to the extracted text. `--limit` counts files.
 
-A bare first argument is shorthand for a line search: `rsl 'ERROR [0-9]+'` matches the same lines as `rsl --content 'ERROR [0-9]+' --rg`, including `-F`, `--case`, `--word`, `--folder`, `--ext`, and `--json`.
+For `--rg`, the search starts in the current directory or the directory passed to `--folder`. If that directory has no record in the active index, the CLI walks it directly, even on a profile with no index yet. Direct searches leave the saved index unchanged, and their JSON IDs are local to the command. Covered folders use the saved snapshot. `--global` searches only the index.
+
+Line searches honor live `.gitignore` rules, including nested rules and negations. Pass `-g GLOB` or `--glob GLOB` to include matching paths and quote `-g '!GLOB'` to exclude them. Repeat the option as needed. The last matching glob wins, and explicit globs take precedence over `.gitignore` for entries the search reaches. Use forward slashes in path globs. Path globs are relative to the search folder, or to each indexed root with `--global`.
+
+Pass `-C NUM` or `--context NUM` to include that many lines before and after each match. Overlapping groups are merged. Plain output uses `line-text` for context, `line:text` for matches, and `--` between groups separated by omitted lines. In JSON, context lines appear in the same `matches` array with `"context":true`.
+
+A bare pattern such as `rsl keyword` is shorthand for `rsl --content keyword --rg` and searches the current directory by default.
 
 Choose **Search → Sort by filename relevance** in the search window, pass `--sort relevance` on the CLI, or send `"sort":"relevance"` in MCP. The best positive literal filename term determines the rank. Exact names and stems come first, followed by prefixes, whole words, and other substrings. Ties use filename order.
 

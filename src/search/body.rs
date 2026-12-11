@@ -174,6 +174,7 @@ pub(super) fn stream(
     cancel: &AtomicBool,
     order: BodyOrder,
     lines: Option<LineLimits>,
+    accept_path: &mut dyn FnMut(&std::path::Path) -> bool,
     mut visit: impl FnMut(Option<(i64, Result<Option<LineMatches>>)>) -> Result<bool>,
 ) -> Result<()> {
     let workers = *WORKERS;
@@ -197,17 +198,22 @@ pub(super) fn stream(
                        pending: &mut BTreeMap<i64, i64>|
      -> Result<()> {
         cancellation.check()?;
-        if let Some(Candidate { id, parent, name }) = candidates.next()? {
+        while let Some(Candidate { id, parent, name }) = candidates.next()? {
+            cancellation.check()?;
             if parents.len() >= 1024 {
                 parents.clear();
             }
             let path = path_with_parent(parent, name, |parent| {
                 cached_parent(db, &mut parents, parent)
             })?;
+            if !accept_path(&path) {
+                continue;
+            }
             sequence += 1;
             send.send(Job { path, sequence })
                 .context("Content search workers stopped")?;
             pending.insert(sequence, id);
+            break;
         }
         Ok(())
     };

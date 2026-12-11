@@ -64,9 +64,12 @@ Keep **rsl.exe** next to **RSeekLite.exe**. The CLI uses the same index and sett
 .\rsl.exe --content 'release notes' --folder 'D:\Projects' --ext 'txt;md'
 .\rsl.exe --content '^(ERROR|WARN)\b' --rg --ext log
 .\rsl.exe 'ERROR [0-9]+' --ext log
+.\rsl.exe 'timeout' --folder 'D:\Projects' -C 2 -g '*.log' -g '!debug.log'
 ```
 
 Add `--rg` to a `--content` search for ripgrep-style line output. The pattern is a regular expression by default; use `-F` or `--fixed-strings` to match a literal string. A bare pattern is shorthand, so `rsl 'ERROR [0-9]+' --ext log` is the same as `rsl --content 'ERROR [0-9]+' --rg --ext log`.
+
+Line searches honor `.gitignore` and walk the selected folder directly when it is outside the index. This also applies to `rsl keyword`, which searches the current folder. Use `-C NUM` for surrounding lines and repeat `-g GLOB` to include or exclude paths.
 
 [CLI options, shell pipelines, and output formats](REFERENCE.md#command-line)
 

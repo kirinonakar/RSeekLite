@@ -4,6 +4,7 @@ mod content;
 mod index;
 mod mcp;
 mod ntfs;
+mod rg_cli;
 mod search;
 mod search_cache;
 mod shell;
@@ -29,7 +30,7 @@ rsl [--tray | --ui] [--data-dir DIRECTORY]
 rsl --search-folder DIRECTORY  Open the search window scoped to a folder
 rsl --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--diagnostics] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
 rsl --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
-rsl --content TEXT [--rg [-F]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json] [--diagnostics]
+rsl --content TEXT [--rg [-F] [-C NUM] [-g GLOB ...]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json] [--diagnostics]
 rsl TEXT                             Same as --content TEXT --rg
 rsl --install-service | --uninstall-service
 rsl --indexer                  One-shot elevated NTFS indexing
@@ -68,7 +69,10 @@ Use --content TEXT for a literal search inside files.
 Content searches use --types all by default and stay inside the current directory.
 Add --global to search the whole index, or pass --folder DIRECTORY to search another directory.
 Add --rg to search each line with a regular expression and print each path above its numbered matching lines.
+Scoped --rg searches walk the folder directly when it is outside the index. Both use .gitignore.
 Pass -F or --fixed-strings with --rg to match the pattern as a literal string.
+Pass -C NUM or --context NUM for lines before and after each match.
+Pass -g GLOB or --glob GLOB to include paths, or -g '!GLOB' to exclude them. Repeat as needed.
 Long lines keep 100 characters on either side of the match; omitted text appears as ...
 PDF matches show page numbers instead of line numbers.
 On a terminal, rg output colors the path, line numbers, and matched text.
@@ -83,7 +87,26 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
         }
         args.drain(i..i + 2);
     }
-    // A bare first argument runs the rg-style content search:
+    // Accept rg options before the pattern as well as after it.
+    let mut leading = 0;
+    while leading < args.len() {
+        leading += match args[leading].to_str() {
+            Some("-C" | "--context" | "-g" | "--glob") if leading + 1 < args.len() => 2,
+            Some("-F" | "--fixed-strings" | "--rg") => 1,
+            _ => break,
+        };
+    }
+    if leading > 0
+        && args
+            .get(leading)
+            .and_then(|arg| arg.to_str())
+            .is_some_and(|arg| {
+                matches!(arg, "--content" | "--search")
+                    || (!arg.is_empty() && !arg.starts_with('-'))
+            })
+    {
+        args.rotate_left(leading);
+    }
     // `rsl TEXT` is the same as `rsl --content TEXT --rg`.
     if let Some(first) = args.first().and_then(|value| value.to_str())
         && !first.is_empty()
@@ -284,6 +307,8 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             };
             let mut has_content = cmd == "--content";
             let mut rg = false;
+            let mut rg_context = None;
+            let mut rg_globs = Vec::new();
             let mut fixed = false;
             let mut body_case = None;
             if cmd == "--content" {
@@ -332,6 +357,24 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     "--diagnostics" => diagnostics = true,
                     "--global" => global = true,
                     "--rg" => rg = true,
+                    "-C" | "--context" => {
+                        rg_context = Some(
+                            rest.next()
+                                .and_then(|value| value.to_str())
+                                .context("-C requires a nonnegative line count")?
+                                .parse::<usize>()
+                                .context("-C requires a nonnegative line count")?,
+                        );
+                    }
+                    "-g" | "--glob" => {
+                        rg_globs.push(
+                            rest.next()
+                                .and_then(|value| value.to_str())
+                                .filter(|value| !value.is_empty())
+                                .context("-g requires a glob")?
+                                .to_owned(),
+                        );
+                    }
                     "-F" | "--fixed-strings" => fixed = true,
                     "--case" => {
                         opt.case = true;
@@ -362,6 +405,10 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             }
             ensure!(!rg || has_content, "--rg requires --content PATTERN");
             ensure!(
+                rg || (rg_context.is_none() && rg_globs.is_empty()),
+                "-C and -g require --rg"
+            );
+            ensure!(
                 !global || opt.folder.is_none(),
                 "--folder and --global cannot be combined"
             );
@@ -390,9 +437,41 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             let started = std::time::Instant::now();
             opt.document_timeout_seconds = Some(c.document_timeout_seconds);
             opt.document_cache_mib = Some(c.document_cache_mib());
-            let (path, db) = index::active_reader(&c)?;
-            db.execute_batch("BEGIN")?;
-            if opt.folder_implicit
+            let mut rg_paths = rg
+                .then(|| rg_cli::Paths::new(&rg_globs, opt.folder.as_deref()))
+                .transpose()?;
+            let indexed = index::active_reader(&c);
+            let (path, db, skipped_dirs) =
+                if let Some((paths, folder)) = rg_paths.as_mut().zip(opt.folder.as_deref()) {
+                    let covered = match &indexed {
+                        Ok((_, db)) => {
+                            db.execute_batch("BEGIN")?;
+                            index::scope_roots(db, folder)?
+                                .iter()
+                                .any(|&(_, nested)| !nested)
+                        }
+                        Err(_) => false,
+                    };
+                    if covered {
+                        let (path, db) = indexed?;
+                        (Some(path), db, 0)
+                    } else {
+                        drop(indexed);
+                        let (db, skipped_dirs) = rg_cli::walk(folder, paths, &c)?;
+                        (None, db, skipped_dirs)
+                    }
+                } else {
+                    let (path, db) = indexed?;
+                    (Some(path), db, 0)
+                };
+            if db.is_autocommit() {
+                db.execute_batch("BEGIN")?;
+            }
+            if global && let Some(paths) = &mut rg_paths {
+                paths.set_index_roots(&db)?;
+            }
+            if !rg
+                && opt.folder_implicit
                 && let Some(folder) = &opt.folder
                 && index::scope_roots(&db, folder)?.is_empty()
             {
@@ -403,7 +482,9 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             }
             let mut w = io::BufWriter::new(io::stdout().lock());
             let mut first = true;
-            let view = search_cache::Names::query(q, &opt).and_then(|query| {
+            let on_disk = path.is_none();
+            let view = path.and_then(|path| {
+                let query = search_cache::Names::query(q, &opt)?;
                 Some((search_cache::Cache::new(path).saved_view(&db, &c)?, query))
             });
             let cancel = Arc::default();
@@ -442,7 +523,14 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                             } else {
                                 w.write_all(b"\n")?;
                             }
-                            write_matches(&mut w, &path, lines, matcher.as_ref(), color)?;
+                            write_matches(
+                                &mut w,
+                                &path,
+                                lines,
+                                matcher.as_ref(),
+                                color,
+                                rg_context.unwrap_or(0) > 0,
+                            )?;
                         }
                         Some(_) => {}
                         None => writeln!(w, "{}", path.display())?,
@@ -465,12 +553,16 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     Some(plan) => plan,
                     None => search::plan_cancellable(&db, q, &opt, limit, &cancel)?,
                 };
-                if rg {
+                if let Some(paths) = &mut rg_paths {
                     search::stream_lines(
                         &db,
                         &plan,
                         cancel,
-                        content::LineLimits::UNLIMITED,
+                        content::LineLimits {
+                            context: rg_context.unwrap_or(0),
+                            ..content::LineLimits::UNLIMITED
+                        },
+                        &mut |path| on_disk || paths.accepts_indexed(path),
                         |id, lines| emit(id, Some(lines)),
                     )?
                 } else {
@@ -485,11 +577,12 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 eprintln!(
                     "{}",
                     serde_json::json!({
-                        "search_engine": stats.engine(),
+                        "search_engine": if on_disk { "filesystem" } else { stats.engine() },
                         "first_match_ms": first_match,
                         "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                         "skipped_files": stats.skipped,
                         "timed_out_files": stats.timed_out,
+                        "skipped_directories": skipped_dirs,
                     })
                 );
             } else {
@@ -499,6 +592,9 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 }
                 if stats.timed_out > 0 {
                     eprintln!("Skipped {} files after parser timeout", stats.timed_out);
+                }
+                if skipped_dirs > 0 {
+                    eprintln!("Skipped {skipped_dirs} unreadable directories");
                 }
             }
         }
@@ -525,13 +621,29 @@ fn write_matches(
     lines: &content::LineMatches,
     matcher: Option<&content::Filter>,
     color: bool,
+    context: bool,
 ) -> io::Result<()> {
     if color {
         writeln!(out, "\x1b[96m{}\x1b[0m", path.display())?;
     } else {
         writeln!(out, "{}", path.display())?;
     }
+    let mut previous = None;
     for line in &lines.lines {
+        if context && previous.is_some_and(|n| line.line_number > n + 1) {
+            writeln!(out, "--")?;
+        }
+        previous = Some(line.line_number);
+        if line.is_context {
+            let suffix = if line.truncated { "…" } else { "" };
+            let label = match_location(line);
+            if color {
+                writeln!(out, "\x1b[32m{label}\x1b[0m-{}{suffix}", line.text)?;
+            } else {
+                writeln!(out, "{label}-{}{suffix}", line.text)?;
+            }
+            continue;
+        }
         let Some(matcher) = matcher else {
             let suffix = if line.truncated { "…" } else { "" };
             writeln!(out, "{}:{}{suffix}", match_location(line), line.text)?;

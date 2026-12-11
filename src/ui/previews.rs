@@ -179,6 +179,7 @@ fn spawn_preview(s: &State, w: &MainWindow, hit: Hit, cancel: Arc<AtomicBool>) {
             count: 50,
             line_bytes: 4096,
             total_bytes: 32 << 10,
+            context: 0,
         };
         let result = std::panic::catch_unwind(|| {
             search::preview_lines(&hit.path, &filters, limits, &task_cancel)

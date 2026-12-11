@@ -1141,16 +1141,18 @@ pub(crate) fn stream_lines(
     plan: &Plan,
     cancel: Arc<AtomicBool>,
     limits: content::LineLimits,
+    accept_path: &mut dyn FnMut(&std::path::Path) -> bool,
     mut emit: impl FnMut(i64, content::LineMatches) -> Result<()>,
 ) -> Result<SearchStats> {
     ensure!(plan.body.is_some(), "rg search requires a content pattern");
-    let result = stream_results(
+    let result = stream_results_filtered(
         db,
         plan,
         cancel,
         None,
         BodyOrder::Sorted,
         Some(limits),
+        accept_path,
         |id, lines| {
             if let Some(id) = id {
                 emit(id, lines)?;
@@ -1175,6 +1177,19 @@ pub(crate) fn stream_results(
     ready: Option<Box<dyn Fn() -> bool + Send>>,
     order: BodyOrder,
     lines: Option<content::LineLimits>,
+    emit: impl FnMut(Option<i64>, content::LineMatches) -> Result<()>,
+) -> Result<(u64, Option<Span>, Span, SearchStats)> {
+    stream_results_filtered(db, plan, cancel, ready, order, lines, &mut |_| true, emit)
+}
+
+fn stream_results_filtered(
+    db: &Connection,
+    plan: &Plan,
+    cancel: Arc<AtomicBool>,
+    ready: Option<Box<dyn Fn() -> bool + Send>>,
+    order: BodyOrder,
+    lines: Option<content::LineLimits>,
+    accept_path: &mut dyn FnMut(&std::path::Path) -> bool,
     mut emit: impl FnMut(Option<i64>, content::LineMatches) -> Result<()>,
 ) -> Result<(u64, Option<Span>, Span, SearchStats)> {
     let start = Instant::now();
@@ -1244,6 +1259,7 @@ pub(crate) fn stream_results(
                 &cancel,
                 order,
                 lines,
+                accept_path,
                 &mut visit,
             )?;
         } else {
