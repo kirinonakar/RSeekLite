@@ -1425,6 +1425,154 @@ fn rg_fixed_strings_searches_literally() {
     assert_eq!(String::from_utf8(bracket.stdout).unwrap().trim(), "[]");
 }
 #[test]
+fn rg_positional_paths_share_limits_and_resolve_globs_per_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let home = temp.path().join("data");
+    for directory in ["src", "test cases"] {
+        fs::create_dir_all(root.join(directory).join("nested")).unwrap();
+    }
+    for file in [
+        "src/nested/z.rs",
+        "test cases/nested/a.rs",
+        "src/b.txt",
+        "other.rs",
+        "-test.txt",
+    ] {
+        fs::write(root.join(file), "Foo").unwrap();
+    }
+    let names = |args: &[&str]| {
+        let mut files = ok(&home, args)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    };
+    for indexed in [false, true] {
+        if indexed {
+            ok(&home, &["--reindex", "--root", "."]);
+        }
+        assert_eq!(
+            names(&["foo", "src/", "--json"]),
+            names(&["--content", "foo", "--rg", "--folder", "src", "--json"])
+        );
+        assert_eq!(
+            names(&[
+                "-i",
+                "foo",
+                "src",
+                "-g",
+                "nested/*.rs",
+                "test cases",
+                "--json"
+            ]),
+            ["a.rs", "z.rs"]
+        );
+        assert_eq!(
+            names(&[
+                "--content",
+                "foo",
+                "src",
+                "src/nested",
+                "src",
+                "--rg",
+                "--json"
+            ]),
+            ["b.txt", "z.rs"]
+        );
+        assert_eq!(
+            names(&["foo", "src/b.txt", "test cases", "--json"]),
+            ["a.rs", "b.txt"]
+        );
+        assert_eq!(names(&["foo", "--json", "--", "-test.txt"]), ["-test.txt"]);
+        assert_eq!(
+            names(&[
+                "foo",
+                "test cases",
+                "src",
+                "--sort",
+                "name",
+                "--limit",
+                "1",
+                "--json"
+            ]),
+            ["a.rs"]
+        );
+        assert_eq!(
+            names(&[
+                "--search",
+                "ext:rs",
+                "--content",
+                "Foo",
+                "--rg",
+                "src/nested/z.rs",
+                "src/b.txt",
+                "--json"
+            ]),
+            ["z.rs"]
+        );
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("more.txt"), "Foo").unwrap();
+        assert_eq!(
+            names(&["foo", "src", "../outside", "--json"]),
+            ["b.txt", "more.txt", "z.rs"]
+        );
+        assert_eq!(
+            names(&["foo", "src", "../outside", "--limit", "1", "--json"]).len(),
+            1
+        );
+        assert!(!cli(&home, &["foo", "src", "--global"]).status.success());
+        assert!(!cli(&home, &["foo", "missing-folder"]).status.success());
+        assert!(!cli(&home, &["--content", "foo", "src"]).status.success());
+    }
+}
+
+#[test]
+fn rg_smart_case_uses_pattern_literals_and_the_last_case_flag() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let home = temp.path().join("data");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/case.txt"),
+        "fooA\nFooA\nFOOA\nfooa\nÄbc\näbc\n",
+    )
+    .unwrap();
+    let lines = |args: &[&str]| {
+        let hits = ok(&home, &[args, &["src", "--json"]].concat());
+        hits[0]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["line_number"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    for indexed in [false, true] {
+        if indexed {
+            ok(&home, &["--reindex", "--root", "."]);
+        }
+        assert_eq!(lines(&["Foo"]), [1, 2, 3, 4]);
+        assert_eq!(lines(&["-s", "foo"]), [1, 4]);
+        assert_eq!(lines(&["Foo", "--case-sensitive"]), [2]);
+        assert_eq!(lines(&["-S", "Foo"]), [2]);
+        assert_eq!(lines(&["foo", "--smart-case"]), [1, 2, 3, 4]);
+        assert_eq!(lines(&["-s", "foo", "-S", "-F"]), [1, 2, 3, 4]);
+        assert_eq!(lines(&["-S", "Foo", "-i"]), [1, 2, 3, 4]);
+        assert_eq!(lines(&["-i", "Foo", "-s"]), [2]);
+        assert_eq!(lines(&["äbc", "-F", "-S"]), [5, 6]);
+        assert_eq!(lines(&["Äbc", "-S", "-F"]), [5]);
+        assert_eq!(lines(&[r"foo\D", "-S"]), [1, 2, 3, 4]);
+        assert_eq!(lines(&[r"foo\pL", "-S"]), [1, 2, 3, 4]);
+        assert_eq!(lines(&["foo[A-Z]", "-S"]), [1]);
+        assert_eq!(lines(&[r"foo\x41", "-S"]), [1]);
+    }
+}
+
+#[test]
 fn rg_defaults_to_the_same_case_rules_as_content_search() {
     let (_temp, root, home) = fixture();
     fs::write(root.join("case.txt"), "Samsung\nsamsung\nSAMSUNG\n").unwrap();

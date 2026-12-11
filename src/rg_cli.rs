@@ -14,6 +14,78 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
+pub(crate) fn resolve_inputs(inputs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    let mut roots = Vec::<PathBuf>::new();
+    for input in inputs {
+        ensure!(!input.as_os_str().is_empty(), "Expected a search path");
+        let path = std::path::absolute(input)?;
+        if roots
+            .iter()
+            .any(|other| index::same_directory(other, &path))
+        {
+            continue;
+        }
+        let meta = fs::metadata(&path).with_context(|| format!("Open {}", path.display()))?;
+        ensure!(
+            meta.is_dir() || meta.is_file(),
+            "Expected a file or directory: {}",
+            path.display()
+        );
+        roots.push(path);
+    }
+    Ok(roots)
+}
+
+/// Inspect regex literals, including class ranges and escapes, so syntax such
+/// as a named capture or a Unicode property does not force case sensitivity.
+pub(crate) fn smart_case(pattern: &str, fixed: bool) -> Result<bool> {
+    use regex_syntax::ast::{self, Ast, ClassSetItem, Visitor};
+    if fixed {
+        return Ok(pattern.chars().any(char::is_uppercase));
+    }
+    ensure!(pattern.len() <= 16384, "Content search pattern too long");
+    #[derive(Default)]
+    struct Literals {
+        any: bool,
+        uppercase: bool,
+    }
+    impl Literals {
+        fn add(&mut self, ch: char) {
+            self.any = true;
+            self.uppercase |= ch.is_uppercase();
+        }
+    }
+    impl Visitor for Literals {
+        type Output = bool;
+        type Err = anyhow::Error;
+
+        fn finish(self) -> Result<bool> {
+            Ok(!self.any || self.uppercase)
+        }
+        fn visit_pre(&mut self, node: &Ast) -> Result<()> {
+            if let Ast::Literal(literal) = node {
+                self.add(literal.c);
+            }
+            Ok(())
+        }
+        fn visit_class_set_item_pre(&mut self, item: &ClassSetItem) -> Result<()> {
+            match item {
+                ClassSetItem::Literal(literal) => self.add(literal.c),
+                ClassSetItem::Range(range) => {
+                    self.add(range.start.c);
+                    self.add(range.end.c);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+    ast::visit(
+        &ast::parse::Parser::new().parse(pattern)?,
+        Literals::default(),
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct Flags {
     pub globs: Vec<String>,
@@ -109,26 +181,46 @@ impl Flags {
         Ok(walker)
     }
 
-    fn traversal(&self, folder: &Path, config: &Config) -> Result<WalkBuilder> {
-        ensure!(
-            fs::metadata(folder)
-                .with_context(|| format!("Open {}", folder.display()))?
-                .is_dir(),
-            "{} is not a directory",
-            folder.display()
-        );
+    fn traversals(&self, inputs: &[PathBuf], config: &Config) -> Result<Vec<WalkBuilder>> {
         let scratch = index::scratch()?;
-        let config = config.clone();
-        let mut walker = self.walker(folder)?;
-        walker.filter_entry(move |entry| {
-            entry.depth() == 0
-                || (!index::scope_within(entry.path(), &scratch)
-                    && !index::runtime_artifact(&config, entry.path())
-                    && entry.metadata().is_ok_and(|m| {
-                        !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                    }))
-        });
-        Ok(walker)
+        let mut walkers: Vec<WalkBuilder> = Vec::new();
+        for input in inputs {
+            // Path globs are relative to each input. Without globs all roots
+            // can share the same traversal and worker pool.
+            if self.globs.is_empty()
+                && let Some(walker) = walkers.first_mut()
+            {
+                walker.add(input);
+            } else {
+                walkers.push(self.walker(input)?);
+            }
+        }
+        let nested = inputs
+            .iter()
+            .filter(|path| {
+                inputs
+                    .iter()
+                    .any(|parent| parent != *path && index::scope_within(path, parent))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for walker in &mut walkers {
+            let scratch = scratch.clone();
+            let config = config.clone();
+            let nested = nested.clone();
+            walker.filter_entry(move |entry| {
+                entry.depth() == 0
+                    || (!index::scope_within(entry.path(), &scratch)
+                        && !index::runtime_artifact(&config, entry.path())
+                        && !nested
+                            .iter()
+                            .any(|root| index::same_directory(entry.path(), root))
+                        && entry.metadata().is_ok_and(|m| {
+                            !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                        }))
+            });
+        }
+        Ok(walkers)
     }
 }
 
@@ -140,7 +232,7 @@ pub(crate) struct IndexPaths {
 impl IndexPaths {
     /// Follow directory rows only. A rejected directory's children never enter
     /// the candidate set, even if millions of files are indexed below it.
-    pub(crate) fn prepare(db: &Connection, folder: Option<&Path>, flags: &Flags) -> Result<Self> {
+    pub(crate) fn prepare(db: &Connection, inputs: &[PathBuf], flags: &Flags) -> Result<Self> {
         let mut roots = Vec::new();
         let mut matchers = Vec::new();
         // IncrementalIgnore would stat each path on Windows. Prefer stored
@@ -153,10 +245,13 @@ impl IndexPaths {
             }
             Ok(walker.build_matchers())
         };
-        if let Some(folder) = folder {
-            matchers.extend(build(folder)?);
-            for (id, _) in index::scope_roots(db, folder)? {
-                roots.push((id, index::path(db, id)?, 0));
+        if !inputs.is_empty() {
+            for folder in inputs {
+                let root = matchers.len();
+                matchers.extend(build(folder)?);
+                for (id, _) in index::scope_roots(db, folder)? {
+                    roots.push((id, index::path(db, id)?, root));
+                }
             }
         } else {
             let mut stmt = db.prepare(
@@ -233,7 +328,7 @@ fn relative<'a>(path: &'a Path, root: &Path) -> &'a Path {
 }
 
 pub(crate) fn stream(
-    folder: &Path,
+    inputs: &[PathBuf],
     flags: &Flags,
     config: &Config,
     options: &search::Options,
@@ -248,7 +343,7 @@ pub(crate) fn stream(
         .filter(options.case, options.word, config.document_cache_mib())?
         .with_access(search::read_policy(options));
     let limits = flags.limits();
-    let mut walker = flags.traversal(folder, config)?;
+    let walkers = flags.traversals(inputs, config)?;
     if limit == Some(0) {
         return Ok((search::SearchStats::default(), 0));
     }
@@ -268,51 +363,56 @@ pub(crate) fn stream(
             (&stopped, &filter, &skipped, &timed_out, &walk_errors);
         let types = &types;
         let walk = scope.spawn(move || {
-            walker.threads(threads).build_parallel().run(|| {
-                let mut scanner = filter.scanner();
-                let send = &send;
-                Box::new(move |entry| {
-                    if stopped.load(Relaxed) {
-                        return WalkState::Quit;
-                    }
-                    let entry = match entry {
-                        Ok(entry) => entry,
-                        Err(_) => {
-                            walk_errors.fetch_add(1, Relaxed);
+            for mut walker in walkers {
+                if stopped.load(Relaxed) {
+                    break;
+                }
+                walker.threads(threads).build_parallel().run(|| {
+                    let mut scanner = filter.scanner();
+                    let send = &send;
+                    Box::new(move |entry| {
+                        if stopped.load(Relaxed) {
+                            return WalkState::Quit;
+                        }
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(_) => {
+                                walk_errors.fetch_add(1, Relaxed);
+                                return WalkState::Continue;
+                            }
+                        };
+                        if !entry.file_type().is_some_and(|ty| ty.is_file())
+                            || !types.accepts(entry.path())
+                        {
                             return WalkState::Continue;
                         }
-                    };
-                    if !entry.file_type().is_some_and(|ty| ty.is_file())
-                        || !types.accepts(entry.path())
-                    {
-                        return WalkState::Continue;
-                    }
-                    let result = catch_unwind(AssertUnwindSafe(|| {
-                        scanner.matching_lines(entry.path(), false, &cancel, limits, &[])
-                    }))
-                    .unwrap_or_else(|_| {
-                        scanner = filter.scanner();
-                        Err(anyhow::anyhow!("File parser failed unexpectedly"))
-                    });
-                    match result {
-                        Ok(lines) if lines.count > 0 => {
-                            if send.send((entry, lines)).is_err() {
-                                return WalkState::Quit;
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            scanner.matching_lines(entry.path(), false, &cancel, limits, &[])
+                        }))
+                        .unwrap_or_else(|_| {
+                            scanner = filter.scanner();
+                            Err(anyhow::anyhow!("File parser failed unexpectedly"))
+                        });
+                        match result {
+                            Ok(lines) if lines.count > 0 => {
+                                if send.send((entry, lines)).is_err() {
+                                    return WalkState::Quit;
+                                }
                             }
+                            Ok(_) => {}
+                            Err(error) if !stopped.load(Relaxed) => {
+                                skipped.fetch_add(1, Relaxed);
+                                timed_out.fetch_add(
+                                    u64::from(error.is::<content::DocumentTimeout>()),
+                                    Relaxed,
+                                );
+                            }
+                            Err(_) => return WalkState::Quit,
                         }
-                        Ok(_) => {}
-                        Err(error) if !stopped.load(Relaxed) => {
-                            skipped.fetch_add(1, Relaxed);
-                            timed_out.fetch_add(
-                                u64::from(error.is::<content::DocumentTimeout>()),
-                                Relaxed,
-                            );
-                        }
-                        Err(_) => return WalkState::Quit,
-                    }
-                    WalkState::Continue
-                })
-            });
+                        WalkState::Continue
+                    })
+                });
+            }
         });
         let result: Result<()> = (|| {
             for (sequence, (entry, lines)) in receive.iter().enumerate() {
@@ -351,14 +451,18 @@ pub(crate) fn stream(
 
 /// Explicit sorting and queries that use the index grammar need metadata for
 /// the selected tree. Collect the filtered entries in a disposable database.
-pub(crate) fn snapshot(folder: &Path, flags: &Flags, config: &Config) -> Result<(Connection, u64)> {
-    let walker = flags.traversal(folder, config)?;
+pub(crate) fn snapshot(
+    inputs: &[PathBuf],
+    flags: &Flags,
+    config: &Config,
+) -> Result<(Connection, u64)> {
+    let walkers = flags.traversals(inputs, config)?;
     let mut db = Connection::open("")?;
     index::schema(&db)?;
     let tx = db.transaction()?;
     let mut parents = Vec::new();
     let mut skipped = 0;
-    for entry in walker.build() {
+    for entry in walkers.into_iter().flat_map(|walker| walker.build()) {
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => {
@@ -367,19 +471,25 @@ pub(crate) fn snapshot(folder: &Path, flags: &Flags, config: &Config) -> Result<
             }
         };
         let depth = entry.depth();
-        let parent = if depth == 0 { 0 } else { parents[depth - 1] };
-        let name = if depth == 0 {
-            folder.as_os_str()
+        let metadata = entry.metadata()?;
+        let (parent, name) = if depth > 0 {
+            (parents[depth - 1], entry.file_name())
+        } else if metadata.is_dir() {
+            (0, entry.path().as_os_str())
         } else {
-            entry.file_name()
+            // Keep the filename separate from the full path for --search and --sort name.
+            let dir = entry.path().parent().context("Expected a file parent")?;
+            let id = index::put(&tx, 0, dir.as_os_str(), 16, None, None, None)?;
+            (id, entry.file_name())
         };
-        let id = index::metadata_entry(&tx, config, parent, name, &entry.metadata()?)?;
-        if entry.file_type().is_some_and(|ty| ty.is_dir()) {
+        let id = index::metadata_entry(&tx, config, parent, name, &metadata)?;
+        if metadata.is_dir() {
             parents.truncate(depth);
             parents.push(id);
         }
     }
     index::finish(&tx, false)?;
     tx.commit()?;
+    db.execute_batch("CREATE TEMP VIEW rg_dirs AS SELECT id FROM main.files WHERE (attr&16)!=0")?;
     Ok((db, skipped))
 }

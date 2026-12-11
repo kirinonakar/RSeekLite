@@ -606,7 +606,7 @@ fn app_artifact(c: &Config, p: &Path) -> bool {
         || (name.starts_with("files-") && generation_file(name).is_some()))
         && same_directory(parent, &c.index_store)
 }
-fn same_directory(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_directory(a: &Path, b: &Path) -> bool {
     let a = a.components();
     let b = b.components();
     a.clone().count() == b.clone().count() && a.zip(b).all(|(a, b)| same_component(a, b))

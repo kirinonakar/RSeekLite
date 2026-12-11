@@ -98,6 +98,8 @@ Run `rsl.exe` from CMD or PowerShell. It starts the copy of `RSeekLite.exe` alon
 .\rsl.exe --content 'ERROR [0-9]+' --rg -F --folder 'D:\Projects' --ext log
 .\rsl.exe 'ERROR [0-9]+' --ext log
 .\rsl.exe 'timeout' --folder 'D:\Projects' -C 2 -g '*.log' -g '!debug.log'
+.\rsl.exe -s 'Foo' src tests -g '*.rs'
+.\rsl.exe -S 'timeout' 'src\main.rs' 'test data'
 .\rsl.exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
 .\rsl.exe --status
 .\rsl.exe --reindex
@@ -113,11 +115,15 @@ Pass `--diagnostics` to write a JSON object to stderr with `search_engine` (`mma
 
 Indexed CLI searches read a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types all`. Use `--types text`, `office`, or `pdf` to select a preset, or `--ext 'toml;json'` to choose extensions.
 
-Pass `--folder DIRECTORY` with `--search` or `--content` to restrict the search to a directory's descendants. The scope applies to every branch of an `OR` expression. A `--content` search without `--folder` searches the current directory. Add `--global` to search the whole index.
+Pass `--folder DIRECTORY` with `--search` or `--content` to restrict the search to a directory's descendants. The scope applies to every branch of an `OR` expression. Content searches default to the current directory. Use `--global` to search the whole index.
 
 Add `--rg` to a `--content` search to match a regular expression against each line. Matching ignores case by default like `--content`, and `--case` makes it case-sensitive; `--word` applies word boundaries. Add `-F` or `--fixed-strings` to treat the pattern as a literal string while keeping the same line output. Plain output prints each path once above its matching `line:text` rows and keeps 100 characters on either side of the match, marking omitted text with `...`. On a terminal it colors the path, line numbers, and matched text; `NO_COLOR` disables colors. `--json` adds `matches` with 1-based `line_number` and `text` to each file record. The matcher searches the full line and returns up to 256 KiB of its text; such lines end in `…` in plain output when the match window reaches their end and have `"truncated":true` in JSON. PDF matches carry a `page` number, and plain output labels them `page N:` instead of a line number, while Office line numbers refer to the extracted text. `--limit` counts files.
 
-For `--rg`, the search starts in the current directory or the directory passed to `--folder`. Covered folders use the saved snapshot. `--global` searches the whole index. Outside the index, up to four workers walk the folder and search files in parallel. File blocks arrive in completion order, and JSON IDs are local to the command. An explicit `--sort`, `--desc`, or a combined filename query with `--search` uses a temporary metadata snapshot for the requested ordering or query.
+Use `rsl PATTERN [PATH ...]` or `rsl --content PATTERN --rg [PATH ...]` to search one or more files or directories. For example, `rsl foo src/` searches the same directory as `rsl foo --folder src`. Quote paths containing spaces and put paths starting with a dash after `--`. The file limit and sort order apply across all inputs. Choose either explicit paths or `--global`.
+
+The default is case-insensitive. Use `-s` (`--case-sensitive` or `--case`) to match case, `-i` (`--ignore-case`) to ignore case, or `-S` (`--smart-case`) to ignore case only when the pattern contains at least one literal and none of its literals are uppercase. For example, `foo\D` ignores case with `-S`, while `Foo` matches case. The last case flag wins.
+
+When all input folders are indexed, searches use the saved snapshot. If any input is a file or an unindexed folder, up to four workers search the supplied paths directly. File blocks arrive in completion order, and JSON IDs are local to the command. For direct searches, an explicit `--sort`, `--desc`, or a combined filename query with `--search` uses a temporary metadata snapshot for the requested ordering or query.
 
 Both search paths read `.ignore` and `.rgignore` rules. In Git repositories they also apply `.gitignore`, `.git/info/exclude` and Git's global excludes file (`core.excludesFile`). Use `--no-ignore` to disable ignore files. By default, searches skip dotfiles, dot directories and entries with the Windows hidden attribute. Use `--hidden` to include them.
 
@@ -126,8 +132,6 @@ Pass `-g GLOB` or `--glob GLOB` to include matching paths and quote `-g '!GLOB'`
 Use `-w` for whole words and `-v` to select nonmatching lines. Use `-l` to print each matching file's path once, `-c` to print the number of selected lines per file, or `-o` to print each matched substring on its own row. Combining `-c` and `-o` counts occurrences. In JSON, `-l` returns file metadata and `-c` adds `match_count`.
 
 Pass `-C NUM` or `--context NUM` to include that many lines before and after each match. Use `-B NUM` or `--before-context NUM` and `-A NUM` or `--after-context NUM` to set each side independently. Overlapping groups are merged. Plain output uses `line-text` for context, `line:text` for matches, and `--` between groups separated by omitted lines. In JSON, context lines appear in the same `matches` array with `"context":true`.
-
-A bare pattern such as `rsl keyword` is shorthand for `rsl --content keyword --rg` and searches the current directory by default.
 
 Choose **Search → Sort by filename relevance** in the search window, pass `--sort relevance` on the CLI, or send `"sort":"relevance"` in MCP. The best positive literal filename term determines the rank. Exact names and stems come first, followed by prefixes, whole words, and other substrings. Ties use filename order.
 

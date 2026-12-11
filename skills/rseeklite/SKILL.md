@@ -67,6 +67,8 @@ After resolving `$exe`, run the needed command.
 & $exe --content '^(ERROR|WARN)\b' --rg --ext log --folder 'D:\Projects'
 & $exe --content 'ERROR [0-9]+' --rg -F --ext log --folder 'D:\Projects'
 & $exe 'timeout' --folder 'D:\Projects' -C 2 -g '*.log' -g '!debug.log'
+& $exe -s 'Foo' src tests -g '*.rs' --json
+& $exe -S 'timeout' 'src\main.rs' --json
 & $exe 'ERROR [0-9]+' --ext log
 & $exe --search 'file:' --folder 'D:\Projects' --content 'timeout' --ext 'toml;json' --json
 & $exe --status
@@ -76,7 +78,11 @@ Use `--data-dir` with the same absolute profile directory as the tray host when 
 
 Use `["--mcp", "--allow-root", "D:\\Projects"]` with `RSeekLite.exe` to restrict the server to an existing directory and its descendants.
 
-Omit `--types` to search all supported file formats. Content searches without `--folder` stay inside the current directory; add `--global` to search the whole index. With `--rg`, plain output prints each path above its `line:text` matches, keeps 100 characters around the match with `...` for omitted text, and colors the output on a terminal. Add `--json` for one record per file with `matches`, or `--case` for a case-sensitive match. `--rg` patterns are regular expressions by default; add `-F` or `--fixed-strings` to match a literal string, and `--word` to apply word boundaries. PDF matches show page numbers, and Office line numbers refer to extracted text. A bare pattern as the first argument, as in `& $exe 'ERROR [0-9]+'`, runs the same search as `--content PATTERN --rg`.
+**Case sensitivity differs from ripgrep.** `rsl` ignores case by default. When translating a default case-sensitive `rg` command, pass `-s` (`--case-sensitive` or `--case`). Use `-i` to ignore case explicitly or `-S` (`--smart-case`) to match case for uppercase literals. The last case flag wins.
+
+Use `rsl PATTERN [PATH ...]` as shorthand for `rsl --content PATTERN --rg [PATH ...]`. Pass one or more files or directories after the pattern, or use `--folder DIRECTORY`. Omit paths to search the current directory. Use `--global` alone to search the whole index. Omit `--types` to search all supported file formats.
+
+With `--rg`, plain output prints each path above its `line:text` matches, keeps 100 characters around the match with `...` for omitted text, and colors the output on a terminal. Add `--json` for one record per file with `matches`. Patterns are regular expressions by default. Add `-F` or `--fixed-strings` to match a literal string. PDF matches show page numbers, and Office line numbers refer to extracted text.
 
 In `--rg` mode, folders outside the index are searched in parallel. Use `--sort name` for a stable filename order. Both search paths honor `.ignore`, `.rgignore` and Git repository ignore rules. Use `--hidden` to include hidden entries and `--no-ignore` to disable ignore files. Repeat `-g GLOB` or `-g '!GLOB'` to filter paths. Use `-w` for whole words, `-l` for paths, `-c` for counts, `-v` for nonmatching lines, `-o` for individual matches and `-A NUM`, `-B NUM` or `-C NUM` for context lines, marked with `"context":true` in JSON.
 

@@ -31,7 +31,7 @@ rsl --search-folder DIRECTORY  Open the search window scoped to a folder
 rsl --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--diagnostics] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
 rsl --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
 rsl --content TEXT [--rg [-F] [-w] [-l|-c] [-v] [-o] [-C NUM] [-A NUM] [-B NUM] [-g GLOB ...] [--hidden] [--no-ignore]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json] [--diagnostics]
-rsl TEXT                             Same as --content TEXT --rg
+rsl TEXT [PATH ...] [-i|-s|-S]       Same as --content TEXT --rg [PATH ...]
 rsl --install-service | --uninstall-service
 rsl --indexer                  One-shot elevated NTFS indexing
 rsl --service                  Service Control Manager entry point
@@ -69,6 +69,7 @@ Use --content TEXT for a literal search inside files.
 Content searches use --types all by default and stay inside the current directory.
 Add --global to search the whole index, or pass --folder DIRECTORY to search another directory.
 Add --rg to search each line with a regular expression and print each path above its numbered matching lines.
+Pass one or more directories or files after the pattern. Without a path, search the current folder.
 Scoped --rg searches walk folders outside the index in parallel.
 Pass --hidden to include hidden entries and --no-ignore to disable ignore files.
 Pass -w for whole words, -v for nonmatching lines, or -o for individual matches.
@@ -79,7 +80,8 @@ Pass -g GLOB or --glob GLOB to include paths, or -g '!GLOB' to exclude them. Rep
 Long lines keep 100 characters on either side of the match; omitted text appears as ...
 PDF matches show page numbers instead of line numbers.
 On a terminal, rg output colors the path, line numbers, and matched text.
-rg mode ignores case by default like --content. Use --case for a case-sensitive match.";
+rg mode ignores case by default like --content. Use -s or --case-sensitive to match case.
+Use -S or --smart-case to match case when the pattern contains uppercase literals.";
 fn run(mut args: Vec<OsString>) -> Result<()> {
     // Set the portable data root before starting any threads.
     if let Some(i) = args.iter().position(|v| v == "--data-dir") {
@@ -105,6 +107,10 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 | "-i"
                 | "--ignore-case"
                 | "--case"
+                | "-s"
+                | "--case-sensitive"
+                | "-S"
+                | "--smart-case"
                 | "-w"
                 | "--word"
                 | "--word-regexp"
@@ -146,12 +152,12 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
         }
     }
     // `rsl TEXT` is the same as `rsl --content TEXT --rg`.
-    if let Some(first) = args.first().and_then(|value| value.to_str())
-        && !first.is_empty()
-        && !first.starts_with('-')
-    {
+    let shorthand = args
+        .first()
+        .and_then(|value| value.to_str())
+        .is_some_and(|first| !first.is_empty() && !first.starts_with('-'));
+    if shorthand {
         args.insert(0, "--content".into());
-        args.push("--rg".into());
     }
     let cmd = args.first().and_then(|a| a.to_str()).unwrap_or("");
     if !matches!(
@@ -344,10 +350,11 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 ..Default::default()
             };
             let mut has_content = cmd == "--content";
-            let mut rg = false;
+            let mut rg = shorthand;
             let mut flags = rg_cli::Flags::default();
+            let mut inputs = Vec::new();
             let mut fixed = false;
-            let mut body_case = None;
+            let mut smart_case = false;
             if cmd == "--content" {
                 body.text = first_arg.to_string();
             }
@@ -412,14 +419,15 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     "--no-ignore" => flags.no_ignore = true,
                     "--hidden" => flags.hidden = true,
                     "-F" | "--fixed-strings" => fixed = true,
-                    "--case" => {
+                    "--case" | "-s" | "--case-sensitive" => {
                         opt.case = true;
-                        body_case = Some(true);
+                        smart_case = false;
                     }
                     "--ignore-case" | "-i" => {
                         opt.case = false;
-                        body_case = Some(false);
+                        smart_case = false;
                     }
+                    "-S" | "--smart-case" => smart_case = true,
                     "--word" | "-w" | "--word-regexp" => opt.word = true,
                     "--regex" => opt.regex = true,
                     "--path" => opt.path = true,
@@ -436,22 +444,49 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                             .to_string_lossy()
                             .into_owned()
                     }
+                    "--" => {
+                        inputs.extend(rest.map(PathBuf::from));
+                        break;
+                    }
+                    _ if !k.as_encoded_bytes().starts_with(b"-") => inputs.push(PathBuf::from(k)),
                     _ => bail!("Unknown search option: {k:?}"),
                 }
             }
             ensure!(!rg || has_content, "--rg requires --content PATTERN");
-            ensure!(rg || !flags.active(), "These search options require --rg");
             ensure!(
-                !global || opt.folder.is_none(),
-                "--folder and --global cannot be combined"
+                rg || (!flags.active() && !smart_case && inputs.is_empty()),
+                "These search options and positional paths require --rg"
             );
+            ensure!(
+                !global || (opt.folder.is_none() && inputs.is_empty()),
+                "--global cannot be combined with --folder or positional paths"
+            );
+            if rg && let Some(folder) = &opt.folder {
+                ensure!(folder.is_dir(), "{} is not a directory", folder.display());
+            }
+            if !inputs.is_empty() {
+                if let Some(folder) = &opt.folder {
+                    inputs.insert(0, folder.clone());
+                }
+                inputs = rg_cli::resolve_inputs(inputs)?;
+                opt.folder = inputs.first().cloned();
+            }
             if has_content && !global && opt.folder.is_none() {
                 // Stay inside the current directory like rg unless --folder widens the scope.
                 opt.folder = Some(std::env::current_dir()?);
                 opt.folder_implicit = true;
             }
+            if rg
+                && inputs.is_empty()
+                && let Some(folder) = &opt.folder
+            {
+                inputs.push(folder.clone());
+            }
             // Rg mode shares --content's case default so both modes return the same files.
-            let rg_case = body_case.unwrap_or(opt.case);
+            if smart_case {
+                opt.case = rg_cli::smart_case(&body.text, fixed)?;
+            }
+            let rg_case = opt.case;
             let matcher = (rg && !json)
                 .then(|| {
                     if fixed {
@@ -471,13 +506,21 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             opt.document_timeout_seconds = Some(c.document_timeout_seconds);
             opt.document_cache_mib = Some(c.document_cache_mib());
             let indexed = index::active_reader(&c);
-            let direct = if let Some(folder) = opt.folder.as_deref().filter(|_| rg) {
+            let direct = if !inputs.is_empty() {
                 match &indexed {
                     Ok((_, db)) => {
                         db.execute_batch("BEGIN")?;
-                        !index::scope_roots(db, folder)?
-                            .iter()
-                            .any(|&(_, nested)| !nested)
+                        let mut covered = true;
+                        for input in &inputs {
+                            if !index::scope_roots(db, input)?
+                                .iter()
+                                .any(|&(_, nested)| !nested)
+                            {
+                                covered = false;
+                                break;
+                            }
+                        }
+                        !covered
                     }
                     Err(_) => true,
                 }
@@ -531,15 +574,13 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             let (stats, skipped_dirs) =
                 if direct && q.is_empty() && opt.sort.is_empty() && !opt.desc {
                     drop(indexed);
-                    let folder = opt.folder.as_deref().unwrap();
-                    rg_cli::stream(folder, &flags, &c, &opt, limit, |hit, lines| {
+                    rg_cli::stream(&inputs, &flags, &c, &opt, limit, |hit, lines| {
                         emit(&hit.path, Some(&hit), Some(lines))
                     })?
                 } else {
                     let (path, db, skipped_dirs) = if direct {
                         drop(indexed);
-                        let (db, skipped) =
-                            rg_cli::snapshot(opt.folder.as_deref().unwrap(), &flags, &c)?;
+                        let (db, skipped) = rg_cli::snapshot(&inputs, &flags, &c)?;
                         (None, db, skipped)
                     } else {
                         let (path, db) = indexed?;
@@ -548,13 +589,9 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     if db.is_autocommit() {
                         db.execute_batch("BEGIN")?;
                     }
+                    opt.rg_directories = rg;
                     let mut paths = if rg && !direct {
-                        opt.rg_directories = true;
-                        Some(rg_cli::IndexPaths::prepare(
-                            &db,
-                            opt.folder.as_deref(),
-                            &flags,
-                        )?)
+                        Some(rg_cli::IndexPaths::prepare(&db, &inputs, &flags)?)
                     } else {
                         None
                     };
