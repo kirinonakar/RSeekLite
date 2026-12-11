@@ -12,6 +12,9 @@ use std::{
     time::Duration,
 };
 
+mod roots;
+pub(crate) use roots::{drive_changed, update_roots};
+
 pub const VERSION: i32 = 4;
 const MMAP_BYTES: usize = 256 * 1024 * 1024;
 pub fn raw(s: &OsStr) -> Vec<u8> {
@@ -104,6 +107,7 @@ fn active_reader_reopens_a_replaced_generation() {
 #[derive(Debug, PartialEq, Eq)]
 pub enum GenerationPlan {
     Keep,
+    UpdateRoots,
     MigrateOrRebuild,
     Rebuild,
 }
@@ -125,7 +129,11 @@ pub fn generation_plan(c: &Config) -> Result<GenerationPlan> {
         let signature: Option<String> = db
             .query_row("SELECT value FROM meta WHERE key='signature'", [], |r| r.get(0))
             .optional()?;
-        if signature != Some(self::signature(c)?) {
+        let desired = self::signature(c)?;
+        if signature.as_deref() != Some(&desired) {
+            if c.all_drives && roots::compatible_roots(signature.as_deref(), &desired).is_some() {
+                return Ok(UpdateRoots);
+            }
             return Ok(MigrateOrRebuild);
         }
         ensure_dev_index(&db)?;
@@ -988,6 +996,52 @@ fn migrate(c: &Config, tx: &Connection, progress: &mut impl FnMut(u64)) -> Resul
     }
     Ok(Some(n))
 }
+
+fn scan_root(
+    tx: &Connection,
+    c: &Config,
+    p: &Path,
+    method: crate::ntfs::ScanMethod,
+    mut progress: impl FnMut(u64),
+) -> Result<(u64, bool)> {
+    tx.execute_batch("SAVEPOINT mft")?;
+    let result = crate::ntfs::build(tx, c, p, method, &mut progress);
+    use crate::ntfs::InitialScan;
+    let (n, source, mft) = match result {
+        Ok(Some(InitialScan::Mft(n))) => {
+            tx.execute_batch("RELEASE mft")?;
+            (n, "MFT + USN".to_owned(), true)
+        }
+        Ok(Some(InitialScan::Directory { count, mft_error })) => {
+            tx.execute_batch("RELEASE mft")?;
+            let source = match mft_error {
+                Some(e) => format!("Directory scan + USN (MFT fallback: {e:#})"),
+                None => "Directory scan + USN".to_owned(),
+            };
+            (count, source, false)
+        }
+        fallback => {
+            tx.execute_batch("ROLLBACK TO mft; RELEASE mft")?;
+            crate::watcher::check_stop()?;
+            let source = match fallback {
+                Err(e) => format!("Directory fallback: {e:#}"),
+                _ if !crate::ntfs::storage::can_watch(p) => "Periodic directory scan".to_owned(),
+                _ => "Directory notifications".to_owned(),
+            };
+            (
+                walk(tx, c, p, 0, &mut progress)?,
+                source,
+                false,
+            )
+        }
+    };
+    tx.execute(
+        "INSERT OR REPLACE INTO meta VALUES(?,?)",
+        params![format!("source:{}", p.display()), source],
+    )?;
+    Ok((n, mft))
+}
+
 pub fn build_generation(
     c: &Config,
     allow_migration: bool,
@@ -1054,41 +1108,7 @@ pub fn build_generation(
             if !p.is_dir() {
                 continue;
             }
-            tx.execute_batch("SAVEPOINT mft")?;
-            let result = crate::ntfs::build(&tx, c, p, method, |n| progress(total + n));
-            use crate::ntfs::InitialScan;
-            let (n, source, mft) = match result {
-                Ok(Some(InitialScan::Mft(n))) => {
-                    tx.execute_batch("RELEASE mft")?;
-                    (n, "MFT + USN".to_owned(), true)
-                }
-                Ok(Some(InitialScan::Directory { count, mft_error })) => {
-                    tx.execute_batch("RELEASE mft")?;
-                    let source = match mft_error {
-                        Some(e) => format!("Directory scan + USN (MFT fallback: {e:#})"),
-                        None => "Directory scan + USN".to_owned(),
-                    };
-                    (count, source, false)
-                }
-                fallback => {
-                    tx.execute_batch("ROLLBACK TO mft; RELEASE mft")?;
-                    crate::watcher::check_stop()?;
-                    let source = match fallback {
-                        Err(e) => format!("Directory fallback: {e:#}"),
-                        _ if !crate::ntfs::storage::can_watch(p) => "Periodic directory scan".to_owned(),
-                        _ => "Directory notifications".to_owned(),
-                    };
-                    (
-                        walk(&tx, c, p, 0, &mut |n| progress(total + n))?,
-                        source,
-                        false,
-                    )
-                }
-            };
-            tx.execute(
-                "INSERT OR REPLACE INTO meta VALUES(?,?)",
-                params![format!("source:{}", p.display()), source],
-            )?;
+            let (n, mft) = scan_root(&tx, c, p, method, |n| progress(total + n))?;
             total += n;
             done.push((p, mft.then_some(n)));
         }

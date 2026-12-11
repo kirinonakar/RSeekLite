@@ -182,7 +182,9 @@ First-run indexing and **Tools → Rebuild index** use the directory scan. A pla
 
 With a usable USN checkpoint, RSeekLite replays changes made during indexing and while the tray was closed. If startup replay encounters a stale journal cursor, RSeekLite rolls back the partial replay and reconciles the existing index against the directory tree. The running tray follows Windows directory notifications and applies queued live updates during longer reconciliations. After an immediate retry, paths that still have I/O errors are retried after 1, 5 and 30 seconds.
 
-**USB and removable drives** stay searchable. The tray checks them every five minutes so it can leave their folders closed between scans. This includes USB disks that Windows lists as fixed drives. The same schedule applies when RSeekLite cannot identify the local storage device or register a directory watch. If Windows reports that a drive is in use during indexing or a content search, wait for the operation to finish and try ejecting again.
+**USB and removable drives** stay searchable. With **Index connected drives** enabled, the tray pauses background checks when a drive arrives. It adds the drive to the current index first, then publishes files and folders as it scans. Unfinished background checks resume afterward. Disconnecting a drive removes its entries and leaves the other drives indexed. Reconnecting a drive scans it again, including when another device takes the same drive letter.
+
+The tray checks removable drives every five minutes so it can leave their folders closed between scans. This includes USB disks that Windows lists as fixed drives. The same schedule applies when RSeekLite cannot identify the local storage device or register a directory watch. If Windows reports that a drive is in use during indexing or a content search, wait for the operation to finish and try ejecting again.
 
 ## Storage and memory
 

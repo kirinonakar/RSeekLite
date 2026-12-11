@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     time::{Duration, Instant},
@@ -267,7 +267,7 @@ const MAX_PATHS: usize = 32768;
 
 impl Pending {
     fn next_wake(&self, periodic: Option<Instant>) -> Option<Instant> {
-        if !self.rescan.is_empty() {
+        if !self.rescan.is_empty() || !self.paths.is_empty() || !self.moves.is_empty() {
             return Some(Instant::now());
         }
         self.retries
@@ -463,13 +463,29 @@ fn flush_changes(db: &mut Connection, c: &Config, pending: &Mutex<Pending>) -> R
             std::mem::take(&mut batch.moves),
         )
     };
-    if !paths.is_empty() && apply_changes(db, c, paths, moves, pending)? {
-        index_changed();
+    if !paths.is_empty() {
+        // Finish the live batch we just took. A drive event may interrupt
+        // background reconciliation, but must not discard pending file changes.
+        let pause = BACKGROUND_PAUSE.take();
+        let changed = apply_changes(db, c, paths, moves, pending);
+        BACKGROUND_PAUSE.set(pause);
+        if changed? {
+            index_changed();
+        }
     }
     Ok(())
 }
 
 fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<bool> {
+    scan_changes(c, roots, pending, None)
+}
+
+fn scan_changes(
+    c: &Config,
+    roots: &[PathBuf],
+    pending: &Mutex<Pending>,
+    publish: Option<fn()>,
+) -> Result<bool> {
     let _lock = index::lock(c)?;
     let mut db = index::writer(c)?;
     let revision = index::search_revision(&db)?;
@@ -507,7 +523,7 @@ fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<bo
             }
             Ok(false) => {
                 replay.commit()?;
-                None
+                if publish.is_some() { ntfs::checkpoint(root).ok().flatten() } else { None }
             }
             Err(_) => {
                 // An incomplete replay may already have changed rows. Compare the
@@ -531,6 +547,10 @@ fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<bo
             return Err(e).with_context(|| format!("Checking {}", root.display()));
         }
         tx.commit()?;
+        if let Some(publish) = publish {
+            publish();
+        }
+        let mut next_publish = Instant::now() + Duration::from_millis(500);
         loop {
             check_stop()?;
             // The watch queue can fill during a volume-wide scan. Apply changes
@@ -554,11 +574,19 @@ fn offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) -> Result<bo
                     let p = index::path(&tx, id)?;
                     reconcile(&tx, c, &p, id)?;
                 }
-                if Instant::now() >= next_flush && !pending.lock().unwrap().paths.is_empty() {
+                if Instant::now() >= next_flush
+                    && (publish.is_some() || !pending.lock().unwrap().paths.is_empty())
+                {
                     break;
                 }
             }
             tx.commit()?;
+            if let Some(publish) = publish
+                && Instant::now() >= next_publish
+            {
+                publish();
+                next_publish = Instant::now() + Duration::from_millis(500);
+            }
         }
         if let Some(checkpoint) = checkpoint
             && let Some(id) = index::find(&db, c, root)?
@@ -575,9 +603,68 @@ fn automatic_offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) ->
     // Let small journal replays finish immediately. Longer maintenance yields
     // between short work slices while the existing index serves searches.
     BACKGROUND_PAUSE.set(Some(Instant::now() + Duration::from_millis(100)));
-    let result = offline(c, roots, pending);
+    let mut result = Ok(false);
+    for (i, root) in roots.iter().enumerate() {
+        match offline(c, std::slice::from_ref(root), pending) {
+            Ok(true) => result = Ok(true),
+            Ok(false) => {}
+            Err(e) if e.is::<DrivePending>() => {
+                // The open transaction rolled back. Resume this root and the
+                // unvisited ones after the drive change, keeping completed work.
+                pending.lock().unwrap().rescan.extend(roots[i..].iter().cloned());
+                result = Ok(true);
+                break;
+            }
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
     BACKGROUND_PAUSE.set(None);
     result
+}
+
+#[cfg(test)]
+#[test]
+fn drive_arrival_preempts_background_work_and_keeps_unfinished_roots() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let local = fixture.path().join("local");
+    let usb = fixture.path().join("usb");
+    fs::create_dir(&local)?;
+    fs::create_dir_all(usb.join("photos"))?;
+    let file = usb.join("photos/sample.txt");
+    fs::write(&file, "usb")?;
+    let mut c = Config {
+        targets: vec![local.clone()],
+        index_dir: Some(fixture.path().join("index")),
+        ..Config::default()
+    };
+    index::rebuild(&c, ntfs::ScanMethod::Directory, |_| {})?;
+    let db = index::reader(&c)?;
+    let waiting = local.join("offline.txt");
+    fs::write(&waiting, "local")?;
+    let pending = Mutex::<Pending>::default();
+    let controls = Arc::new(Controls::default());
+    controls.drives.store(1 << 7, Ordering::Release);
+    CONTROL.with(|v| *v.borrow_mut() = Some(controls.clone()));
+    let interrupted = automatic_offline(&c, &c.targets, &pending);
+    CONTROL.with(|v| *v.borrow_mut() = None);
+    interrupted?;
+    assert!(pending.lock().unwrap().rescan.contains(&local));
+    assert!(index::find(&db, &c, &waiting)?.is_none());
+    c.targets.push(usb.clone());
+    let update = index::update_roots(&c, 0, std::slice::from_ref(&usb), |_, _| {})?.unwrap();
+    assert_eq!(update.attached, [usb.clone()]);
+    assert!(index::find(&db, &c, &usb)?.is_some());
+    assert!(index::find(&db, &c, &file)?.is_none());
+    assert!(scan_changes(&c, &update.attached, &pending, Some(|| {}))?);
+    assert!(index::find(&db, &c, &file)?.is_some());
+    assert!(index::find(&db, &c, &waiting)?.is_none());
+    let resume = std::mem::take(&mut pending.lock().unwrap().rescan);
+    assert!(automatic_offline(&c, &resume.into_iter().collect::<Vec<_>>(), &pending)?);
+    assert!(index::find(&db, &c, &waiting)?.is_some());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -722,10 +809,29 @@ pub enum Command {
 #[derive(Default)]
 struct Controls {
     pending: AtomicU8,
+    drives: AtomicU32,
+    not_ready: AtomicU32,
     building: AtomicBool,
 }
 thread_local! {static CONTROL:std::cell::RefCell<Option<Arc<Controls>>>=const{std::cell::RefCell::new(None)};}
 thread_local! {static BACKGROUND_PAUSE: Cell<Option<Instant>> = const { Cell::new(None) };}
+const DRIVE_BITS: u32 = (1 << 26) - 1;
+#[derive(Debug)]
+struct DrivePending;
+impl std::fmt::Display for DrivePending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Drive change pending")
+    }
+}
+impl std::error::Error for DrivePending {}
+
+fn drive_pending() -> bool {
+    CONTROL.with(|v| {
+        v.borrow()
+            .as_ref()
+            .is_some_and(|c| c.drives.load(Ordering::Acquire) & DRIVE_BITS != 0)
+    })
+}
 pub fn stopping() -> bool {
     CONTROL.with(|v| {
         v.borrow()
@@ -735,6 +841,9 @@ pub fn stopping() -> bool {
 }
 pub fn check_stop() -> Result<()> {
     anyhow::ensure!(!stopping(), "Index operation superseded");
+    if BACKGROUND_PAUSE.get().is_some() && drive_pending() {
+        return Err(DrivePending.into());
+    }
     if let Some(pause) = BACKGROUND_PAUSE.get()
         && Instant::now() >= pause
     {
@@ -753,6 +862,19 @@ pub struct Engine {
     pub join: std::thread::JoinHandle<()>,
 }
 impl Engine {
+    pub fn retry_mounts(&self, current: u32) -> u32 {
+        self.controls.not_ready.swap(0, Ordering::AcqRel) & current
+    }
+
+    pub fn drives_changed(&self, mask: u32) {
+        // Coalesce device broadcasts without losing a removal followed by a
+        // different device arriving on the same drive letter.
+        // Re-resolve on later broadcasts too: a drive may acquire a letter
+        // before its filesystem becomes available.
+        self.controls.drives.fetch_or(mask | (1 << 31), Ordering::AcqRel);
+        let _ = self.tx.try_send(Msg::Wake);
+    }
+
     pub fn request(&self, cmd: Command) {
         if matches!(cmd, Command::Rebuild) && self.controls.building.load(Ordering::Acquire) {
             return;
@@ -802,14 +924,11 @@ pub fn start() -> Engine {
     });
     Engine { controls, tx, join }
 }
-fn session(
-    rx: &Receiver<Msg>,
+fn watch(
+    c: &Config,
     tx: &SyncSender<Msg>,
-    controls: &Controls,
-    commands: u8,
-) -> Result<bool> {
-    let c = Config::load()?;
-    let pending = Arc::new(Mutex::new(Pending::default()));
+    pending: &Arc<Mutex<Pending>>,
+) -> Result<(RecommendedWatcher, Vec<PathBuf>)> {
     let batch = pending.clone();
     let send = tx.clone();
     let exclusions = c.clone();
@@ -868,6 +987,90 @@ fn session(
         let options = WatchPathConfig::new(RecursiveMode::Recursive).with_user_data(id);
         w.watch_with(path, options).is_ok()
     });
+    Ok((w, periodic))
+}
+
+fn root_progress(root: &Path, n: u64) {
+    status(&format!("Indexing {} {n}", root.display()));
+}
+
+fn update_drives(
+    c: &Config,
+    drives: u32,
+    periodic: &[PathBuf],
+    controls: &Controls,
+    pending: &Mutex<Pending>,
+) -> Result<Option<Vec<PathBuf>>> {
+    let Some(update) = index::update_roots(c, drives, periodic, root_progress)? else {
+        return Ok(None);
+    };
+    controls.not_ready.fetch_or(update.not_ready, Ordering::AcqRel);
+    index_changed();
+    if !update.attached.is_empty()
+        && scan_changes(c, &update.attached, pending, Some(index_changed))?
+    {
+        index_changed();
+    }
+    Ok(Some(update.retained))
+}
+
+// USB changes normally affect only the timer list. Preserve every live
+// registration, including its overflow ID and any queued notifications.
+fn changed_periodic_roots(
+    old: &[PathBuf],
+    new: &[PathBuf],
+    periodic: &[PathBuf],
+    mask: u32,
+    can_watch: impl Fn(&Path) -> bool,
+) -> Option<Vec<PathBuf>> {
+    let retained = |p: &PathBuf| !index::drive_changed(p, mask) && old.contains(p) && new.contains(p);
+    if old.iter().any(|p| !retained(p) && !periodic.contains(p)) {
+        return None;
+    }
+    let mut updated = Vec::new();
+    for root in new {
+        if retained(root) {
+            if periodic.contains(root) {
+                updated.push(root.clone());
+            }
+        } else if can_watch(root) {
+            return None;
+        } else {
+            updated.push(root.clone());
+        }
+    }
+    Some(updated)
+}
+
+#[cfg(test)]
+#[test]
+fn usb_changes_keep_the_existing_live_watches() {
+    let local = [PathBuf::from(r"C:\"), PathBuf::from(r"Z:\work")];
+    let usb = PathBuf::from(r"F:\");
+    let connected = [local[0].clone(), usb.clone(), local[1].clone()];
+    let mask = 1 << (b'F' - b'A');
+    let periodic = changed_periodic_roots(&local, &connected, &[], mask, |p| {
+        assert_eq!(p, usb);
+        false
+    })
+    .unwrap();
+    assert_eq!(periodic, [usb]);
+    let removed = changed_periodic_roots(&connected, &local, &periodic, mask, |_| {
+        panic!("removal must not probe retained drives")
+    });
+    assert_eq!(removed, Some(vec![]));
+    assert!(changed_periodic_roots(&local, &connected, &[], mask, |_| true).is_none());
+}
+
+fn session(
+    rx: &Receiver<Msg>,
+    tx: &SyncSender<Msg>,
+    controls: &Controls,
+    commands: u8,
+) -> Result<bool> {
+    let mut c = Config::load()?;
+    let pending = Arc::new(Mutex::new(Pending::default()));
+    let (mut _watcher, mut periodic) = watch(&c, tx, &pending)?;
     index::reap(&c);
     let fast = commands & Command::Fast as u8 != 0;
     let force = fast || commands & Command::Rebuild as u8 != 0;
@@ -883,7 +1086,13 @@ fn session(
         index::generation_plan(&c)?
     };
     let catch_up = if plan == index::GenerationPlan::Keep {
-        true
+        c.targets.clone()
+    } else if plan == index::GenerationPlan::UpdateRoots {
+        // The tray was offline. Only previously indexed roots need catch-up.
+        let Some(retained) = update_drives(&c, 0, &periodic, controls, &pending)? else {
+            return Ok(true);
+        };
+        retained
     } else {
         controls.building.store(true, Ordering::Release);
         status("Indexing");
@@ -899,18 +1108,57 @@ fn session(
         )?;
         controls.building.store(false, Ordering::Release);
         index_changed();
-        migrated
+        if migrated { c.targets.clone() } else { Vec::new() }
     };
     status("Ready");
-    if catch_up && automatic_offline(&c, &c.targets, &pending)? {
+    if !catch_up.is_empty() && automatic_offline(&c, &catch_up, &pending)? {
         index_changed();
     }
     drop(_broker);
-    let _preheat = crate::search_cache::preheat(c.clone());
+    let mut _preheat = if drive_pending() { None } else { crate::search_cache::preheat(c.clone()) };
     let mut next = (!periodic.is_empty()).then(|| Instant::now() + REFRESH_PERIOD);
     loop {
         if stopping() {
             return Ok(true);
+        }
+        let drives = controls.drives.swap(0, Ordering::AcqRel);
+        if drives != 0 {
+            let mut new = c.clone();
+            new.resolve()?;
+            if c.targets != new.targets
+                || new.targets.iter().any(|p| index::drive_changed(p, drives))
+            {
+                if let Some(updated) = changed_periodic_roots(
+                    &c.targets,
+                    &new.targets,
+                    &periodic,
+                    drives,
+                    ntfs::storage::can_watch,
+                ) {
+                    periodic = updated;
+                } else {
+                    // When live roots change, overlap both watchers on one queue.
+                    (_watcher, periodic) = watch(&new, tx, &pending)?;
+                }
+                match update_drives(&new, drives, &periodic, controls, &pending) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Ok(true),
+                    Err(_) if controls.drives.load(Ordering::Acquire) != 0 => {
+                        // A device disappeared during enumeration. The transaction
+                        // rolled back, so retry from the last committed root set.
+                        controls.drives.fetch_or(drives, Ordering::AcqRel);
+                        c = new;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+                c = new;
+                status("Ready");
+                _preheat = crate::search_cache::preheat(c.clone());
+                next = (!periodic.is_empty())
+                    .then(|| next.unwrap_or_else(|| Instant::now() + REFRESH_PERIOD));
+            }
+            continue;
         }
         let wake = pending.lock().unwrap().next_wake(next);
         let first = if let Some(at) = wake {
@@ -927,6 +1175,7 @@ fn session(
                     next = Some(Instant::now() + REFRESH_PERIOD);
                 }
             }
+            Ok(Msg::Wake) if controls.drives.load(Ordering::Acquire) != 0 => continue,
             Ok(Msg::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(false),
         }
@@ -934,11 +1183,14 @@ fn session(
             return Ok(true);
         }
         // A continuously nonempty channel may never return Timeout.
-        if periodic_due(next, Instant::now()) {
+        if periodic_due(next, Instant::now()) && controls.drives.load(Ordering::Acquire) == 0 {
             if automatic_offline(&c, &periodic, &pending)? {
                 index_changed();
             }
             next = Some(Instant::now() + REFRESH_PERIOD);
+        }
+        if controls.drives.load(Ordering::Acquire) != 0 {
+            continue;
         }
         std::thread::sleep(Duration::from_millis(70));
         if stopping() {
@@ -946,7 +1198,8 @@ fn session(
         }
         let (mut paths, moves, rescan) = {
             let mut batch = pending.lock().unwrap();
-            let rescan = std::mem::take(&mut batch.rescan);
+            let mut rescan = std::mem::take(&mut batch.rescan);
+            rescan.retain(|root| c.targets.contains(root));
             if !rescan.is_empty() {
                 batch
                     .retries

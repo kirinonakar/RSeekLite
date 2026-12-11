@@ -21,6 +21,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::*, *},
+    Storage::FileSystem::GetLogicalDrives,
     System::{JobObjects::*, LibraryLoader::GetModuleHandleW, Registry::*, Threading::*},
     UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
@@ -470,6 +471,7 @@ fn menu(hwnd: HWND, ko: bool) -> u32 {
     }
 }
 pub fn run(open: bool) -> Result<()> {
+    let mut drives = unsafe { GetLogicalDrives() };
     let mut c = Config::load()?;
     fs::create_dir_all(config::home()?)?;
     let lock = fs::OpenOptions::new()
@@ -536,19 +538,38 @@ pub fn run(open: bool) -> Result<()> {
         };
         register(&c.hotkey);
         let engine = watcher::start();
+        // Device broadcasts can arrive before a drive letter has been mounted.
+        // Poll just the letter bitmap as a fallback, without opening any volume.
+        let mut probe_at = Instant::now() + Duration::from_secs(1);
+        let mut settling_until = Instant::now() + Duration::from_secs(10);
         let mut child = None;
         if open {
             show(&mut child)?;
         }
         'host: loop {
+            let now = Instant::now();
+            if now >= probe_at {
+                let current = GetLogicalDrives();
+                if current != 0 {
+                    if current != drives {
+                        settling_until = now + Duration::from_secs(10);
+                    }
+                    if current != drives || now < settling_until {
+                        engine.drives_changed((drives ^ current) | engine.retry_mounts(current));
+                        drives = current;
+                    }
+                }
+                probe_at = now + Duration::from_secs(1);
+            }
             let wait = MsgWaitForMultipleObjects(
                 handles.len() as u32,
                 handles.as_ptr(),
                 0,
-                INFINITE,
+                probe_at.saturating_duration_since(now).as_millis() as u32 + 1,
                 QS_ALLINPUT,
             );
             let cmd = match wait {
+                WAIT_TIMEOUT => continue,
                 0 => "open",
                 1 => "quit",
                 2 => "rebuild",
@@ -578,10 +599,11 @@ pub fn run(open: bool) -> Result<()> {
                             },
                             RECREATE => icon(hwnd, NIM_ADD),
                             RESUME => {
-                                let new = Config::load()?;
-                                if new.targets != c.targets {
-                                    c = new;
-                                    engine.request(EngineCommand::Reload);
+                                settling_until = Instant::now() + Duration::from_secs(10);
+                                let current = GetLogicalDrives();
+                                if current != 0 {
+                                    engine.drives_changed(drives ^ current);
+                                    drives = current;
                                 }
                             }
                             _ => {

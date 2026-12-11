@@ -252,6 +252,18 @@ pub fn checkpoint(p: &Path) -> Result<Option<Checkpoint>> {
     let Some(letter) = drive_letter(p) else {
         return Ok(None);
     };
+    // FAT/exFAT devices do not have an NTFS journal. Do not wait for an
+    // elevated service (possibly still busy replaying another drive) on attach.
+    let mut fs_name = [0u16; 32];
+    if unsafe {
+        GetVolumeInformationW(
+            crate::tray::wide(p).as_ptr(),
+            ptr::null_mut(), 0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(),
+            fs_name.as_mut_ptr(), fs_name.len() as u32,
+        )
+    } != 0 && !fs_name.split(|&c| c == 0).next().unwrap_or_default().iter().copied().eq("NTFS".encode_utf16()) {
+        return Ok(None);
+    }
     let local = VOLUMES
         .with(|v| v.borrow().get(&letter).and_then(|f| f.try_clone().ok()))
         .or_else(|| volume(letter).ok());
