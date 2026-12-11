@@ -1075,6 +1075,7 @@ pub fn build_generation(
                     crate::watcher::check_stop()?;
                     let source = match fallback {
                         Err(e) => format!("Directory fallback: {e:#}"),
+                        _ if !crate::ntfs::storage::can_watch(p) => "Periodic directory scan".to_owned(),
                         _ => "Directory notifications".to_owned(),
                     };
                     (

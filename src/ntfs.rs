@@ -28,6 +28,7 @@ use windows_sys::Win32::{
 };
 
 pub mod service;
+pub(crate) mod storage;
 thread_local! {static VOLUMES:RefCell<HashMap<u8,File>>=RefCell::new(HashMap::new());}
 fn volume(letter: u8) -> io::Result<File> {
     OpenOptions::new()
@@ -480,7 +481,10 @@ pub fn restricted_helper() -> Result<()> {
         let linked = OwnedHandle::from_raw_handle(linked.LinkedToken);
         VOLUMES.with(|v| {
             for ch in b'A'..=b'Z' {
-                if let Ok(f) = volume(ch) {
+                // Never pin an unrelated USB disk for the entire elevated scan.
+                if let Ok(f) = volume(ch)
+                    && storage::can_keep_device_open(&f)
+                {
                     v.borrow_mut().insert(ch, f);
                 }
             }

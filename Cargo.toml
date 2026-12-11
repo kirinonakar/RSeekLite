@@ -45,7 +45,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Globaliz
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 clipboard-win = "5"
 zstd = { version = "0.14.5", default-features = false }
-ignore = "0.4"
+ignore = "0.4.35"
 
 [build-dependencies]
 slint-build = "=1.19.0"

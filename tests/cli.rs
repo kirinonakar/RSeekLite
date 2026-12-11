@@ -912,6 +912,7 @@ fn rg_walks_unindexed_folders_and_leaves_the_saved_index_unchanged() {
     ok(&home, &["--reindex"]);
     let source = temp.path().join("outside");
     fs::create_dir_all(source.join("nested")).unwrap();
+    fs::create_dir(source.join(".git")).unwrap();
     fs::write(source.join("live.txt"), "needle").unwrap();
     fs::write(source.join("ignore.log"), "needle").unwrap();
     fs::write(source.join(".gitignore"), "*.log\n").unwrap();
@@ -931,10 +932,12 @@ fn rg_walks_unindexed_folders_and_leaves_the_saved_index_unchanged() {
         let diagnostics: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(diagnostics["search_engine"], engine);
         let files: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
-        files
+        let mut names = files
             .into_iter()
             .map(|file| file["name"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names
     };
     let args = ["needle", "--json", "--diagnostics"];
     assert_eq!(
@@ -1019,11 +1022,13 @@ fn rg_applies_live_gitignore_and_a_sequence_of_globs_on_both_search_paths() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout)
+        let mut names = serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout)
             .unwrap()
             .into_iter()
             .map(|file| file["name"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names
     };
     for profile in [&home, &no_index] {
         let shorthand = cli_in(&root, profile, &["needle"]);
@@ -1042,7 +1047,17 @@ fn rg_applies_live_gitignore_and_a_sequence_of_globs_on_both_search_paths() {
                 "{}",
                 String::from_utf8_lossy(&explicit.stderr)
             );
-            assert_eq!(shorthand.stdout, explicit.stdout);
+            // Parallel searches return completed file blocks in arrival order.
+            let blocks = |out: &Output| {
+                let mut blocks = String::from_utf8_lossy(&out.stdout)
+                    .trim_end()
+                    .split("\n\n")
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                blocks.sort_unstable();
+                blocks
+            };
+            assert_eq!(blocks(&shorthand), blocks(&explicit));
         }
         let plain = String::from_utf8(shorthand.stdout).unwrap();
         assert!(plain.contains(&*root.join("keep.txt").to_string_lossy()));
@@ -1073,6 +1088,151 @@ fn rg_applies_live_gitignore_and_a_sequence_of_globs_on_both_search_paths() {
         names(&root.join("sub"), &home, &["--global", "-g", "sub/*.txt"]),
         ["root-only.txt"]
     );
+}
+
+#[test]
+fn rg_filters_repository_and_non_repository_entries_identically_on_both_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git/info")).unwrap();
+    fs::create_dir_all(repo.join(".hidden")).unwrap();
+    fs::write(root.join(".gitignore"), "outside.txt\n").unwrap();
+    fs::write(root.join("outside.txt"), "needle").unwrap();
+    fs::write(repo.join(".gitignore"), "git.txt\n").unwrap();
+    fs::write(repo.join(".git/info/exclude"), "local.txt\n").unwrap();
+    fs::write(repo.join(".ignore"), "ignore.txt\n").unwrap();
+    fs::write(repo.join(".rgignore"), "rg.txt\n").unwrap();
+    for name in [
+        "git.txt",
+        "local.txt",
+        "ignore.txt",
+        "rg.txt",
+        ".dot.txt",
+        ".hidden/sub.txt",
+    ] {
+        fs::write(repo.join(name), "needle").unwrap();
+    }
+    let home = temp.path().join("data");
+    let names = |flags: &[&str]| {
+        let mut values = ok(
+            &home,
+            &[&["needle", "--ext", "txt", "--json"][..], flags].concat(),
+        )
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+        values.sort_unstable();
+        values
+    };
+    for indexed in [false, true] {
+        if indexed {
+            ok(&home, &["--reindex", "--root", root.to_str().unwrap()]);
+        }
+        assert_eq!(names(&[]), ["outside.txt"]);
+        assert_eq!(names(&["--hidden"]), [".dot.txt", "outside.txt", "sub.txt"]);
+        assert_eq!(
+            names(&["--no-ignore"]),
+            [
+                "git.txt",
+                "ignore.txt",
+                "local.txt",
+                "outside.txt",
+                "rg.txt"
+            ]
+        );
+        assert_eq!(
+            names(&["--hidden", "--no-ignore", "-g", "!repo/.hidden"]),
+            [
+                ".dot.txt",
+                "git.txt",
+                "ignore.txt",
+                "local.txt",
+                "outside.txt",
+                "rg.txt"
+            ]
+        );
+        assert_eq!(names(&["--sort", "path"]), ["outside.txt"]);
+    }
+}
+
+#[test]
+fn rg_word_paths_counts_inversion_only_matching_and_asymmetric_context() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let home = temp.path().join("data");
+    fs::create_dir_all(&root).unwrap();
+    let file = root.join("data.txt");
+    fs::write(&file, "preface\r\nfoobar\nfoo foo\rnext\nend\n").unwrap();
+    let plain = |args: &[&str]| {
+        let out = cli(&home, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for indexed in [false, true] {
+        if indexed {
+            ok(&home, &["--reindex", "--root", root.to_str().unwrap()]);
+        }
+        assert_eq!(plain(&["-w", "-l", "foo"]), format!("{}\n", file.display()));
+        assert_eq!(
+            plain(&["foo", "-w", "-c"]),
+            format!("{}:1\n", file.display())
+        );
+        assert_eq!(
+            plain(&["foo", "-w", "-c", "-o"]),
+            format!("{}:2\n", file.display())
+        );
+        assert_eq!(
+            plain(&["-o", "foo", "-w", "-B1", "-A", "2"]),
+            format!(
+                "{}\n2-foobar\n3:foo\n3:foo\n4-next\n5-end\n",
+                file.display()
+            )
+        );
+        assert_eq!(
+            plain(&["--content", "foo", "--rg", "-v", "-F"]),
+            format!("{}\n1:preface\n4:next\n5:end\n", file.display())
+        );
+        let hits = ok(&home, &["foo", "--count", "--json"]);
+        assert_eq!(hits[0]["match_count"], 2);
+        assert!(hits[0].get("matches").is_none());
+        assert_eq!(
+            ok(&home, &["foo", "-v", "-l", "--json"])[0]["name"],
+            "data.txt"
+        );
+        assert_eq!(plain(&["foo", "-l", "--limit", "0"]), "");
+    }
+}
+
+#[test]
+fn rg_keeps_context_across_match_free_chunks_and_long_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let home = temp.path().join("data");
+    fs::create_dir_all(&root).unwrap();
+    let text = format!(
+        "{}{}\r\nlast\r\nneedle\n{}\nend",
+        "x\r\n".repeat(90_000),
+        "y".repeat(330_000),
+        "z".repeat(330_000)
+    );
+    fs::write(root.join("big.txt"), text).unwrap();
+    let hits = ok(&home, &["needle", "-C2", "--json"]);
+    let lines = hits[0]["matches"].as_array().unwrap();
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[0]["truncated"], true);
+    assert_eq!(lines[1]["text"], "last");
+    assert_eq!(lines[2]["line_number"], 90_003);
+    assert_eq!(lines[3]["truncated"], true);
+    assert_eq!(lines[4]["text"], "end");
+    let hits = ok(&home, &["y{3}$", "-o", "--json"]);
+    assert_eq!(hits[0]["matches"][0]["text"], "yyy");
 }
 
 #[test]

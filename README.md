@@ -69,7 +69,7 @@ Keep **rsl.exe** next to **RSeekLite.exe**. The CLI uses the same index and sett
 
 Add `--rg` to a `--content` search for ripgrep-style line output. The pattern is a regular expression by default; use `-F` or `--fixed-strings` to match a literal string. A bare pattern is shorthand, so `rsl 'ERROR [0-9]+' --ext log` is the same as `rsl --content 'ERROR [0-9]+' --rg --ext log`.
 
-Line searches honor `.gitignore` and walk the selected folder directly when it is outside the index. This also applies to `rsl keyword`, which searches the current folder. Use `-C NUM` for surrounding lines and repeat `-g GLOB` to include or exclude paths.
+Line searches such as `rsl keyword` use the current folder by default. Outside the index, workers walk the folder in parallel and print each file's results as they finish. Use `-w` for whole words, `-l` for file paths, `-c` for counts, `-v` for nonmatching lines, and `-o` for individual matches. Choose surrounding lines with `-A`, `-B`, or `-C` and filter paths with `-g`. Use `--hidden` to include hidden entries and `--no-ignore` to disable ignore files.
 
 [CLI options, shell pipelines, and output formats](REFERENCE.md#command-line)
 

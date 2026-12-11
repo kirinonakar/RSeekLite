@@ -124,6 +124,7 @@ pub struct Options {
     pub content: Option<ContentSearch>,
     pub document_cache_mib: Option<u32>,
     pub document_timeout_seconds: Option<u32>,
+    pub(crate) rg_directories: bool,
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SearchStats {
@@ -224,7 +225,7 @@ fn cloud_selector(expr: &Expr, opt: &Options) -> Option<Expr> {
     }
 }
 
-fn read_policy(opt: &Options) -> content::ReadPolicy {
+pub(crate) fn read_policy(opt: &Options) -> content::ReadPolicy {
     let mut policy = content::ReadPolicy::new(
         (opt.folder.is_some() && !opt.folder_implicit) || opt.allow_root.is_some(),
         opt.allow_root.clone(),
@@ -929,12 +930,7 @@ pub fn plan_cancellable(
                     content::Scope::Custom(extensions) => c.file_extensions(extensions),
                 };
                 cond = format!("({filter}) AND ({cond})");
-                let filter = if let Some(case) = req.rg_case {
-                    content::Filter::rg(&req.text, case, opt.word, document_cache_mib)?
-                } else {
-                    content::Filter::new(&req.text, opt.case, opt.word, document_cache_mib)?
-                };
-                Some(filter)
+                Some(req.filter(opt.case, opt.word, document_cache_mib)?)
             } else {
                 None
             }
@@ -979,7 +975,9 @@ pub fn plan_cancellable(
         ));
     }
     ctes.append(&mut c.ctes);
-    if let Some(folder) = &opt.folder {
+    if opt.rg_directories {
+        cond = format!("({cond}) AND f.parent IN (SELECT id FROM temp.rg_dirs)");
+    } else if let Some(folder) = &opt.folder {
         let mut ids = Vec::new();
         let mut nested = Vec::new();
         for (id, include_root) in index::scope_roots(db, folder)? {
@@ -1056,8 +1054,8 @@ pub fn plan_cancellable(
     } else if opt.sort == "path" {
         // Reconstruct paths only after filtering when paths are used solely for sorting.
         ctes.push(format!(
-            "matched(id,parent,name) AS MATERIALIZED (
-                SELECT f.id,f.parent,f.name FROM files f WHERE {cond}
+            "matched(id,parent,name,attr) AS MATERIALIZED (
+                SELECT f.id,f.parent,f.name,f.attr FROM files f WHERE {cond}
             )"
         ));
         ctes.push(MATCHED_DIRECTORY_PATHS.into());
@@ -1091,7 +1089,10 @@ pub fn plan_cancellable(
         .map(|n| format!(" LIMIT {}", n.min(i64::MAX as u64)))
         .unwrap_or_default();
     let (columns, names_join) = if body.is_some() {
-        ("f.id,n.parent,n.raw", " CROSS JOIN lookup_names n ON n.id=f.id")
+        (
+            "f.id,n.parent,n.raw,f.attr",
+            " CROSS JOIN lookup_names n ON n.id=f.id",
+        )
     } else {
         ("f.id", "")
     };
@@ -1141,7 +1142,7 @@ pub(crate) fn stream_lines(
     plan: &Plan,
     cancel: Arc<AtomicBool>,
     limits: content::LineLimits,
-    accept_path: &mut dyn FnMut(&std::path::Path) -> bool,
+    accept_path: &mut dyn FnMut(&std::path::Path, u32) -> bool,
     mut emit: impl FnMut(i64, content::LineMatches) -> Result<()>,
 ) -> Result<SearchStats> {
     ensure!(plan.body.is_some(), "rg search requires a content pattern");
@@ -1179,7 +1180,16 @@ pub(crate) fn stream_results(
     lines: Option<content::LineLimits>,
     emit: impl FnMut(Option<i64>, content::LineMatches) -> Result<()>,
 ) -> Result<(u64, Option<Span>, Span, SearchStats)> {
-    stream_results_filtered(db, plan, cancel, ready, order, lines, &mut |_| true, emit)
+    stream_results_filtered(
+        db,
+        plan,
+        cancel,
+        ready,
+        order,
+        lines,
+        &mut |_, _| true,
+        emit,
+    )
 }
 
 fn stream_results_filtered(
@@ -1189,7 +1199,7 @@ fn stream_results_filtered(
     ready: Option<Box<dyn Fn() -> bool + Send>>,
     order: BodyOrder,
     lines: Option<content::LineLimits>,
-    accept_path: &mut dyn FnMut(&std::path::Path) -> bool,
+    accept_path: &mut dyn FnMut(&std::path::Path, u32) -> bool,
     mut emit: impl FnMut(Option<i64>, content::LineMatches) -> Result<()>,
 ) -> Result<(u64, Option<Span>, Span, SearchStats)> {
     let start = Instant::now();

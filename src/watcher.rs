@@ -304,6 +304,75 @@ fn periodic_due(next: Option<Instant>, now: Instant) -> bool {
     next.is_some_and(|at| now >= at)
 }
 
+fn register_watches(
+    targets: &[PathBuf],
+    can_watch: impl Fn(&Path) -> bool,
+    mut watch: impl FnMut(&Path, u64) -> bool,
+) -> Vec<PathBuf> {
+    let mut periodic = Vec::new();
+    for (id, root) in targets.iter().enumerate() {
+        // A recursive watch holds a directory handle until the session ends.
+        // Keep IDs relative to all targets so overflow events still map correctly.
+        if !can_watch(root) || !watch(root, id as u64) {
+            periodic.push(root.clone());
+        }
+    }
+    periodic
+}
+
+#[cfg(test)]
+#[test]
+fn usb_roots_skip_registration_and_keep_other_watch_ids_stable() {
+    let targets = [r"E:\", r"F:\photos", r"C:\", r"D:\"].map(PathBuf::from);
+    let mut registered = Vec::new();
+    let periodic = register_watches(
+        &targets,
+        |p| p != targets[0] && p != targets[1],
+        |p, id| {
+            registered.push((p.to_owned(), id));
+            p == targets[2]
+        },
+    );
+    assert_eq!(
+        registered,
+        [(targets[2].clone(), 2), (targets[3].clone(), 3)]
+    );
+    assert_eq!(
+        periodic,
+        [targets[0].clone(), targets[1].clone(), targets[3].clone()]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn periodic_scan_refreshes_files_and_releases_the_directory() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("removable");
+    fs::create_dir(&root).unwrap();
+    let c = Config {
+        targets: vec![root.clone()],
+        index_dir: Some(dir.path().join("index")),
+        ..Config::default()
+    };
+    let periodic = register_watches(&c.targets, |_| false, |_, _| panic!("unexpected watch"));
+    index::rebuild(&c, ntfs::ScanMethod::Directory, |_| {}).unwrap();
+    let added = root.join("new.txt");
+    fs::write(&added, b"new").unwrap();
+    assert!(automatic_offline(&c, &periodic, &Mutex::default()).unwrap());
+    let db = index::reader(&c).unwrap();
+    assert!(index::find(&db, &c, &added).unwrap().is_some());
+    // An outstanding ReadDirectoryChangesW handle would prevent exclusive access.
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&root)
+        .unwrap();
+}
+
 fn queue_rescan(pending: &mut Pending, targets: &[PathBuf], watch_id: Option<u64>, paths: &[PathBuf]) {
     // Windows overflow events have no paths, but carry the watch registration's ID.
     if let Some(root) = watch_id.and_then(|id| targets.get(id as usize)) {
@@ -795,13 +864,10 @@ fn session(
         },
         notify::Config::default(),
     )?;
-    let mut unsupported = Vec::new();
-    for (id, p) in c.targets.iter().enumerate() {
-        let options = WatchPathConfig::new(RecursiveMode::Recursive).with_user_data(id as u64);
-        if w.watch_with(p, options).is_err() {
-            unsupported.push(p.clone());
-        }
-    }
+    let periodic = register_watches(&c.targets, ntfs::storage::can_watch, |path, id| {
+        let options = WatchPathConfig::new(RecursiveMode::Recursive).with_user_data(id);
+        w.watch_with(path, options).is_ok()
+    });
     index::reap(&c);
     let fast = commands & Command::Fast as u8 != 0;
     let force = fast || commands & Command::Rebuild as u8 != 0;
@@ -841,7 +907,7 @@ fn session(
     }
     drop(_broker);
     let _preheat = crate::search_cache::preheat(c.clone());
-    let mut next = (!unsupported.is_empty()).then(|| Instant::now() + REFRESH_PERIOD);
+    let mut next = (!periodic.is_empty()).then(|| Instant::now() + REFRESH_PERIOD);
     loop {
         if stopping() {
             return Ok(true);
@@ -869,7 +935,7 @@ fn session(
         }
         // A continuously nonempty channel may never return Timeout.
         if periodic_due(next, Instant::now()) {
-            if automatic_offline(&c, &unsupported, &pending)? {
+            if automatic_offline(&c, &periodic, &pending)? {
                 index_changed();
             }
             next = Some(Instant::now() + REFRESH_PERIOD);

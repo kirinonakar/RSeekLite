@@ -30,7 +30,7 @@ rsl [--tray | --ui] [--data-dir DIRECTORY]
 rsl --search-folder DIRECTORY  Open the search window scoped to a folder
 rsl --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--diagnostics] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
 rsl --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
-rsl --content TEXT [--rg [-F] [-C NUM] [-g GLOB ...]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json] [--diagnostics]
+rsl --content TEXT [--rg [-F] [-w] [-l|-c] [-v] [-o] [-C NUM] [-A NUM] [-B NUM] [-g GLOB ...] [--hidden] [--no-ignore]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json] [--diagnostics]
 rsl TEXT                             Same as --content TEXT --rg
 rsl --install-service | --uninstall-service
 rsl --indexer                  One-shot elevated NTFS indexing
@@ -69,9 +69,12 @@ Use --content TEXT for a literal search inside files.
 Content searches use --types all by default and stay inside the current directory.
 Add --global to search the whole index, or pass --folder DIRECTORY to search another directory.
 Add --rg to search each line with a regular expression and print each path above its numbered matching lines.
-Scoped --rg searches walk the folder directly when it is outside the index. Both use .gitignore.
+Scoped --rg searches walk folders outside the index in parallel.
+Pass --hidden to include hidden entries and --no-ignore to disable ignore files.
+Pass -w for whole words, -v for nonmatching lines, or -o for individual matches.
+Pass -l for paths only or -c for per-file counts.
 Pass -F or --fixed-strings with --rg to match the pattern as a literal string.
-Pass -C NUM or --context NUM for lines before and after each match.
+Pass -C NUM for surrounding lines, -B NUM for lines before, or -A NUM for lines after.
 Pass -g GLOB or --glob GLOB to include paths, or -g '!GLOB' to exclude them. Repeat as needed.
 Long lines keep 100 characters on either side of the match; omitted text appears as ...
 PDF matches show page numbers instead of line numbers.
@@ -91,8 +94,36 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
     let mut leading = 0;
     while leading < args.len() {
         leading += match args[leading].to_str() {
-            Some("-C" | "--context" | "-g" | "--glob") if leading + 1 < args.len() => 2,
-            Some("-F" | "--fixed-strings" | "--rg") => 1,
+            Some(
+                "-C" | "--context" | "-A" | "--after-context" | "-B" | "--before-context" | "-g"
+                | "--glob" | "--folder" | "--limit" | "--sort" | "--types" | "--ext",
+            ) if leading + 1 < args.len() => 2,
+            Some(
+                "-F"
+                | "--fixed-strings"
+                | "--rg"
+                | "-i"
+                | "--ignore-case"
+                | "--case"
+                | "-w"
+                | "--word"
+                | "--word-regexp"
+                | "-v"
+                | "--invert-match"
+                | "-l"
+                | "--files-with-matches"
+                | "-c"
+                | "--count"
+                | "-o"
+                | "--only-matching"
+                | "--hidden"
+                | "--no-ignore"
+                | "--json"
+                | "--diagnostics"
+                | "--global"
+                | "--desc",
+            ) => 1,
+            Some(value) if rg_cli::attached_option(value).is_some() => 1,
             _ => break,
         };
     }
@@ -105,7 +136,14 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     || (!arg.is_empty() && !arg.starts_with('-'))
             })
     {
-        args.rotate_left(leading);
+        let command_len = if args[leading] == "--content" || args[leading] == "--search" {
+            2
+        } else {
+            1
+        };
+        if args.len() >= leading + command_len {
+            args[..leading + command_len].rotate_left(leading);
+        }
     }
     // `rsl TEXT` is the same as `rsl --content TEXT --rg`.
     if let Some(first) = args.first().and_then(|value| value.to_str())
@@ -307,8 +345,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             };
             let mut has_content = cmd == "--content";
             let mut rg = false;
-            let mut rg_context = None;
-            let mut rg_globs = Vec::new();
+            let mut flags = rg_cli::Flags::default();
             let mut fixed = false;
             let mut body_case = None;
             if cmd == "--content" {
@@ -357,24 +394,23 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     "--diagnostics" => diagnostics = true,
                     "--global" => global = true,
                     "--rg" => rg = true,
-                    "-C" | "--context" => {
-                        rg_context = Some(
-                            rest.next()
-                                .and_then(|value| value.to_str())
-                                .context("-C requires a nonnegative line count")?
-                                .parse::<usize>()
-                                .context("-C requires a nonnegative line count")?,
-                        );
+                    flag @ ("-C" | "--context" | "-A" | "--after-context" | "-B"
+                    | "--before-context" | "-g" | "--glob") => {
+                        let value = rest
+                            .next()
+                            .and_then(|v| v.to_str())
+                            .with_context(|| format!("{flag} requires a value"))?;
+                        flags.set_value(flag, value)?;
                     }
-                    "-g" | "--glob" => {
-                        rg_globs.push(
-                            rest.next()
-                                .and_then(|value| value.to_str())
-                                .filter(|value| !value.is_empty())
-                                .context("-g requires a glob")?
-                                .to_owned(),
-                        );
+                    value if let Some((flag, value)) = rg_cli::attached_option(value) => {
+                        flags.set_value(flag, value)?;
                     }
+                    "-l" | "--files-with-matches" => flags.output = rg_cli::Output::Paths,
+                    "-c" | "--count" => flags.output = rg_cli::Output::Count,
+                    "-v" | "--invert-match" => flags.invert = true,
+                    "-o" | "--only-matching" => flags.only_matching = true,
+                    "--no-ignore" => flags.no_ignore = true,
+                    "--hidden" => flags.hidden = true,
                     "-F" | "--fixed-strings" => fixed = true,
                     "--case" => {
                         opt.case = true;
@@ -384,7 +420,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                         opt.case = false;
                         body_case = Some(false);
                     }
-                    "--word" => opt.word = true,
+                    "--word" | "-w" | "--word-regexp" => opt.word = true,
                     "--regex" => opt.regex = true,
                     "--path" => opt.path = true,
                     "--folder" => {
@@ -404,10 +440,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 }
             }
             ensure!(!rg || has_content, "--rg requires --content PATTERN");
-            ensure!(
-                rg || (rg_context.is_none() && rg_globs.is_empty()),
-                "-C and -g require --rg"
-            );
+            ensure!(rg || !flags.active(), "These search options require --rg");
             ensure!(
                 !global || opt.folder.is_none(),
                 "--folder and --global cannot be combined"
@@ -437,147 +470,161 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             let started = std::time::Instant::now();
             opt.document_timeout_seconds = Some(c.document_timeout_seconds);
             opt.document_cache_mib = Some(c.document_cache_mib());
-            let mut rg_paths = rg
-                .then(|| rg_cli::Paths::new(&rg_globs, opt.folder.as_deref()))
-                .transpose()?;
             let indexed = index::active_reader(&c);
-            let (path, db, skipped_dirs) =
-                if let Some((paths, folder)) = rg_paths.as_mut().zip(opt.folder.as_deref()) {
-                    let covered = match &indexed {
-                        Ok((_, db)) => {
-                            db.execute_batch("BEGIN")?;
-                            index::scope_roots(db, folder)?
-                                .iter()
-                                .any(|&(_, nested)| !nested)
-                        }
-                        Err(_) => false,
-                    };
-                    if covered {
-                        let (path, db) = indexed?;
-                        (Some(path), db, 0)
-                    } else {
-                        drop(indexed);
-                        let (db, skipped_dirs) = rg_cli::walk(folder, paths, &c)?;
-                        (None, db, skipped_dirs)
+            let direct = if let Some(folder) = opt.folder.as_deref().filter(|_| rg) {
+                match &indexed {
+                    Ok((_, db)) => {
+                        db.execute_batch("BEGIN")?;
+                        !index::scope_roots(db, folder)?
+                            .iter()
+                            .any(|&(_, nested)| !nested)
                     }
-                } else {
-                    let (path, db) = indexed?;
-                    (Some(path), db, 0)
-                };
-            if db.is_autocommit() {
-                db.execute_batch("BEGIN")?;
-            }
-            if global && let Some(paths) = &mut rg_paths {
-                paths.set_index_roots(&db)?;
-            }
-            if !rg
-                && opt.folder_implicit
-                && let Some(folder) = &opt.folder
-                && index::scope_roots(&db, folder)?.is_empty()
-            {
-                eprintln!(
-                    "No indexed files under {}. Pass --folder to search elsewhere.",
-                    folder.display()
-                );
-            }
-            let mut w = io::BufWriter::new(io::stdout().lock());
-            let mut first = true;
-            let on_disk = path.is_none();
-            let view = path.and_then(|path| {
-                let query = search_cache::Names::query(q, &opt)?;
-                Some((search_cache::Cache::new(path).saved_view(&db, &c)?, query))
-            });
-            let cancel = Arc::default();
-            let plan = if view.is_none() {
-                Some(search::plan_cancellable(&db, q, &opt, limit, &cancel)?)
-            } else {
-                None
-            };
-            if json {
-                w.write_all(b"[")?;
-            }
-            let mut parents = HashMap::new();
-            let mut first_block = true;
-            let mut first_match = None;
-            let mut emit = |id, lines: Option<content::LineMatches>| {
-                if diagnostics && first_match.is_none() {
-                    first_match = Some(started.elapsed().as_secs_f64() * 1000.0);
+                    Err(_) => true,
                 }
-                // Bound memory when streaming matches from many unrelated directories.
-                if parents.len() >= 1024 {
-                    parents.clear();
-                }
-                if json {
-                    let h = search::page_hit(&db, id, &mut parents)?;
-                    if !first {
-                        w.write_all(b",")?;
-                    }
-                    first = false;
-                    serde_json::to_writer(&mut w, &h.json_with_matches(lines))?;
-                } else {
-                    let path = search::page_path(&db, id, &mut parents)?;
-                    match &lines {
-                        Some(lines) if !lines.lines.is_empty() => {
-                            if first_block {
-                                first_block = false;
-                            } else {
-                                w.write_all(b"\n")?;
-                            }
-                            write_matches(
-                                &mut w,
-                                &path,
-                                lines,
-                                matcher.as_ref(),
-                                color,
-                                rg_context.unwrap_or(0) > 0,
-                            )?;
-                        }
-                        Some(_) => {}
-                        None => writeln!(w, "{}", path.display())?,
-                    }
-                }
-                Ok(())
-            };
-            let cached = if let Some((view, parsed)) = view {
-                view.stream(&db, &parsed, &opt, &cancel, 48, limit, |id| emit(id, None))?
             } else {
                 false
             };
-            let stats = if cached {
-                search::SearchStats {
-                    mapped: true,
-                    ..Default::default()
+            let limits = flags.limits();
+            let mut w = io::BufWriter::new(io::stdout().lock());
+            let mut first = true;
+            let mut first_match = None;
+            let mut emit = |path: &Path,
+                            hit: Option<&search::Hit>,
+                            lines: Option<content::LineMatches>|
+             -> Result<()> {
+                if diagnostics && first_match.is_none() {
+                    first_match = Some(started.elapsed().as_secs_f64() * 1000.0);
                 }
-            } else {
-                let plan = match plan {
-                    Some(plan) => plan,
-                    None => search::plan_cancellable(&db, q, &opt, limit, &cancel)?,
-                };
-                if let Some(paths) = &mut rg_paths {
-                    search::stream_lines(
-                        &db,
-                        &plan,
-                        cancel,
-                        content::LineLimits {
-                            context: rg_context.unwrap_or(0),
-                            ..content::LineLimits::UNLIMITED
-                        },
-                        &mut |path| on_disk || paths.accepts_indexed(path),
-                        |id, lines| emit(id, Some(lines)),
-                    )?
+                if json {
+                    let h = hit.context("Missing file metadata")?;
+                    w.write_all(if first { b"[" } else { b"," })?;
+                    let value = match flags.output {
+                        rg_cli::Output::Paths => h.json(),
+                        rg_cli::Output::Count => {
+                            let mut value = h.json();
+                            value["match_count"] = serde_json::json!(lines.as_ref().unwrap().count);
+                            value
+                        }
+                        rg_cli::Output::Lines => h.json_with_matches(lines),
+                    };
+                    serde_json::to_writer(&mut w, &value)?;
                 } else {
-                    search::stream(&db, &plan, cancel, |id| emit(id, None))?.3
+                    match (&lines, flags.output) {
+                        (Some(lines), rg_cli::Output::Count) => {
+                            writeln!(w, "{}:{}", path.display(), lines.count)?
+                        }
+                        (Some(lines), rg_cli::Output::Lines) => {
+                            if !first {
+                                w.write_all(b"\n")?;
+                            }
+                            write_matches(&mut w, path, lines, matcher.as_ref(), color, limits)?;
+                        }
+                        _ => writeln!(w, "{}", path.display())?,
+                    }
                 }
+                if direct {
+                    w.flush()?;
+                }
+                first = false;
+                Ok(())
             };
+            let (stats, skipped_dirs) =
+                if direct && q.is_empty() && opt.sort.is_empty() && !opt.desc {
+                    drop(indexed);
+                    let folder = opt.folder.as_deref().unwrap();
+                    rg_cli::stream(folder, &flags, &c, &opt, limit, |hit, lines| {
+                        emit(&hit.path, Some(&hit), Some(lines))
+                    })?
+                } else {
+                    let (path, db, skipped_dirs) = if direct {
+                        drop(indexed);
+                        let (db, skipped) =
+                            rg_cli::snapshot(opt.folder.as_deref().unwrap(), &flags, &c)?;
+                        (None, db, skipped)
+                    } else {
+                        let (path, db) = indexed?;
+                        (Some(path), db, 0)
+                    };
+                    if db.is_autocommit() {
+                        db.execute_batch("BEGIN")?;
+                    }
+                    let mut paths = if rg && !direct {
+                        opt.rg_directories = true;
+                        Some(rg_cli::IndexPaths::prepare(
+                            &db,
+                            opt.folder.as_deref(),
+                            &flags,
+                        )?)
+                    } else {
+                        None
+                    };
+                    if !rg
+                        && opt.folder_implicit
+                        && let Some(folder) = &opt.folder
+                        && index::scope_roots(&db, folder)?.is_empty()
+                    {
+                        eprintln!(
+                            "No indexed files under {}. Pass --folder to search elsewhere.",
+                            folder.display()
+                        );
+                    }
+                    let view = path.and_then(|path| {
+                        let query = search_cache::Names::query(q, &opt)?;
+                        Some((search_cache::Cache::new(path).saved_view(&db, &c)?, query))
+                    });
+                    let cancel = Arc::default();
+                    let mut parents = HashMap::new();
+                    let mut indexed_hit = |id, lines| {
+                        if parents.len() >= 1024 {
+                            parents.clear();
+                        }
+                        if json {
+                            let hit = search::page_hit(&db, id, &mut parents)?;
+                            emit(&hit.path, Some(&hit), lines)
+                        } else {
+                            emit(&search::page_path(&db, id, &mut parents)?, None, lines)
+                        }
+                    };
+                    let cached = if let Some((view, parsed)) = view {
+                        view.stream(&db, &parsed, &opt, &cancel, 48, limit, |id| {
+                            indexed_hit(id, None)
+                        })?
+                    } else {
+                        false
+                    };
+                    let stats = if cached {
+                        search::SearchStats {
+                            mapped: true,
+                            ..Default::default()
+                        }
+                    } else {
+                        let plan = search::plan_cancellable(&db, q, &opt, limit, &cancel)?;
+                        if rg {
+                            search::stream_lines(
+                                &db,
+                                &plan,
+                                cancel,
+                                limits,
+                                &mut |path, attr| {
+                                    paths.as_mut().is_none_or(|paths| paths.accepts(path, attr))
+                                },
+                                |id, lines| indexed_hit(id, Some(lines)),
+                            )?
+                        } else {
+                            search::stream(&db, &plan, cancel, |id| indexed_hit(id, None))?.3
+                        }
+                    };
+                    (stats, skipped_dirs)
+                };
             if json {
-                w.write_all(b"]\n")?
+                w.write_all(if first { b"[]\n" } else { b"]\n" })?
             }
             w.flush()?;
             if diagnostics {
                 eprintln!(
                     "{}",
                     serde_json::json!({
-                        "search_engine": if on_disk { "filesystem" } else { stats.engine() },
+                        "search_engine": if direct { "filesystem" } else { stats.engine() },
                         "first_match_ms": first_match,
                         "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                         "skipped_files": stats.skipped,
@@ -621,7 +668,7 @@ fn write_matches(
     lines: &content::LineMatches,
     matcher: Option<&content::Filter>,
     color: bool,
-    context: bool,
+    limits: content::LineLimits,
 ) -> io::Result<()> {
     if color {
         writeln!(out, "\x1b[96m{}\x1b[0m", path.display())?;
@@ -630,7 +677,9 @@ fn write_matches(
     }
     let mut previous = None;
     for line in &lines.lines {
-        if context && previous.is_some_and(|n| line.line_number > n + 1) {
+        if (limits.before > 0 || limits.after > 0)
+            && previous.is_some_and(|n| line.line_number > n + 1)
+        {
             writeln!(out, "--")?;
         }
         previous = Some(line.line_number);
@@ -644,7 +693,16 @@ fn write_matches(
             }
             continue;
         }
-        let Some(matcher) = matcher else {
+        if limits.only_matching && !limits.invert {
+            let label = match_location(line);
+            if color {
+                writeln!(out, "\x1b[32m{label}\x1b[0m:\x1b[1;31m{}\x1b[0m", line.text)?;
+            } else {
+                writeln!(out, "{label}:{}", line.text)?;
+            }
+            continue;
+        }
+        let Some(matcher) = matcher.filter(|_| !limits.invert) else {
             let suffix = if line.truncated { "…" } else { "" };
             writeln!(out, "{}:{}{suffix}", match_location(line), line.text)?;
             continue;

@@ -60,6 +60,7 @@ struct Candidate {
     id: i64,
     parent: i64,
     name: OsString,
+    attr: u32,
 }
 
 impl Candidate {
@@ -68,6 +69,7 @@ impl Candidate {
             id: row.get(0)?,
             parent: row.get(1)?,
             name: crate::index::unpack(row.get_ref(2)?.as_blob()?)?,
+            attr: row.get(3)?,
         })
     }
 }
@@ -97,7 +99,7 @@ impl<'a> Candidates<'a> {
             return rows.next()?.map(Candidate::from_row).transpose();
         }
         let mut stmt = self.db.prepare_cached(
-            "SELECT f.id,f.parent,f.raw FROM temp.content_order r
+            "SELECT f.id,f.parent,f.raw,f.attr FROM temp.content_order r
              CROSS JOIN temp.content_files f ON f.id=r.id WHERE r.seq=?",
         )?;
         let mut rows = stmt.query([self.next_saved])?;
@@ -174,7 +176,7 @@ pub(super) fn stream(
     cancel: &AtomicBool,
     order: BodyOrder,
     lines: Option<LineLimits>,
-    accept_path: &mut dyn FnMut(&std::path::Path) -> bool,
+    accept_path: &mut dyn FnMut(&std::path::Path, u32) -> bool,
     mut visit: impl FnMut(Option<(i64, Result<Option<LineMatches>>)>) -> Result<bool>,
 ) -> Result<()> {
     let workers = *WORKERS;
@@ -198,7 +200,13 @@ pub(super) fn stream(
                        pending: &mut BTreeMap<i64, i64>|
      -> Result<()> {
         cancellation.check()?;
-        while let Some(Candidate { id, parent, name }) = candidates.next()? {
+        while let Some(Candidate {
+            id,
+            parent,
+            name,
+            attr,
+        }) = candidates.next()?
+        {
             cancellation.check()?;
             if parents.len() >= 1024 {
                 parents.clear();
@@ -206,7 +214,7 @@ pub(super) fn stream(
             let path = path_with_parent(parent, name, |parent| {
                 cached_parent(db, &mut parents, parent)
             })?;
-            if !accept_path(&path) {
+            if !accept_path(&path, attr) {
                 continue;
             }
             sequence += 1;
@@ -246,7 +254,7 @@ pub(super) fn stream(
                                     limits,
                                     &[],
                                 )?;
-                                Ok((!lines.lines.is_empty()).then_some(lines))
+                                Ok((lines.count > 0).then_some(lines))
                             } else {
                                 Ok(scanner
                                     .matches(&path, exclude_hidden, cancellation)?
@@ -364,7 +372,7 @@ fn detached_content_results_keep_their_paths_and_allow_wal_checkpointing() {
         .execute_batch("PRAGMA temp_store=FILE; BEGIN")
         .unwrap();
     let mut stmt = reader
-        .prepare("SELECT id,parent,raw FROM files WHERE parent=? ORDER BY id")
+        .prepare("SELECT id,parent,raw,attr FROM files WHERE parent=? ORDER BY id")
         .unwrap();
     let mut candidates = Candidates::new(&reader, stmt.query([root]).unwrap()).unwrap();
     assert_eq!(
