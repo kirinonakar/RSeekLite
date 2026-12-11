@@ -301,6 +301,7 @@ fn file_attributes(path: &Path) -> Result<(u32, bool)> {
 
 #[derive(Clone)]
 pub(crate) struct ReadPolicy {
+    pub document_timeout: std::time::Duration,
     allow_cloud: bool,
     locations: CloudLocations,
     root: Option<Arc<SearchRoot>>,
@@ -315,6 +316,9 @@ impl Default for ReadPolicy {
 impl ReadPolicy {
     pub fn new(allow_cloud: bool, root: Option<Arc<SearchRoot>>) -> Self {
         Self {
+            document_timeout: std::time::Duration::from_secs(
+                crate::config::Config::DEFAULT_DOCUMENT_TIMEOUT_SECONDS.into(),
+            ),
             allow_cloud,
             locations: CloudLocations::new(),
             root,

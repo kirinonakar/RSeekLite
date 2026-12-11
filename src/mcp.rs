@@ -43,7 +43,9 @@ const SEARCH_INSTRUCTIONS: &str = concat!(
     "Windows file properties such as width:, title:, and artist: depend on the available metadata. ",
     "Use ㅎㄱ or initial:ㅎㄱ to match consecutive Hangul initials, such as 한글. ",
     "For long searches, start with paginate:true. A page may be partial or empty after about two seconds. ",
-    "Keep passing next_cursor as cursor to the same tool until it is null, even if the cursor repeats."
+    "Keep passing next_cursor as cursor to the same tool until it is null, even if the cursor repeats. ",
+    "If you stop early, call close_search with the latest cursor to cancel the remaining work. ",
+    "For early text matches use search_content with paginate:true and as_completed:true, without sort."
 );
 
 pub fn client_config(executable: &Path, data_dir: Option<&Path>) -> Result<String> {
@@ -86,7 +88,7 @@ fn client_config_preserves_windows_paths() {
     }
 }
 
-fn definitions() -> Value {
+fn definitions(structured: bool) -> Value {
     let mut props = json!({
         "query": {
             "type": "string",
@@ -122,6 +124,7 @@ fn definitions() -> Value {
     });
     props["extensions"] =
         json!({"type":"string","description":"Semicolon-separated list for the custom preset"});
+    props["as_completed"] = json!({"type":"boolean","description":"With paginate:true, return files in completion order. Omit sort and descending. Published cursor positions stay fixed."});
     let mut content = tool(
         "search_content",
         "Read matching text, Office, or PDF files locally, using the current user's permissions.",
@@ -129,7 +132,56 @@ fn definitions() -> Value {
         json!([]),
     );
     content["inputSchema"]["anyOf"] = json!([{"required":["text"]},{"required":["cursor"]}]);
-    json!({"tools":[names,content,tool("index_status","Inspect indexed roots, index availability, tray host state, and last index update.",json!({}),json!([]))]})
+    let status = tool(
+        "index_status",
+        "Inspect indexed roots, index availability, tray host state, and last index update.",
+        json!({}),
+        json!([]),
+    );
+    let mut close = tool(
+        "close_search",
+        "Cancel a cursor search and release its snapshot. Pass a next_cursor from either search tool.",
+        json!({"cursor":{"type":"string","maxLength":80}}),
+        json!(["cursor"]),
+    );
+    close["annotations"]["readOnlyHint"] = json!(false);
+    close["annotations"]["idempotentHint"] = json!(true);
+    let mut tools = [names, content, status, close];
+    if structured {
+        let search_schema = json!({
+            "type":"object",
+            "required":["results","next_offset","index_generation","index_revision","skipped_files","timed_out_files","search_engine","elapsed_ms"],
+            "properties":{
+                "results":{"type":"array","items":{
+                    "type":"object","required":["id","name","path","directory","size","modified"],
+                    "properties":{
+                        "id":{"type":"integer"},"name":{"type":"string"},"path":{"type":"string"},
+                        "directory":{"type":"boolean"},"size":{"type":["integer","null"]},
+                        "modified":{"type":["integer","null"]},"path_utf16":{"type":"array","items":{"type":"integer"}},
+                        "matches":{"type":"array","items":{"type":"object","required":["line_number","text"],
+                            "properties":{"line_number":{"type":"integer"},"text":{"type":"string"},"page":{"type":"integer"},"truncated":{"type":"boolean"}}}},
+                        "matches_truncated":{"type":"boolean"}
+                    }
+                }},
+                "next_cursor":{"type":["string","null"]},"next_offset":{"type":["integer","null"]},
+                "index_generation":{"type":["string","null"]},"index_revision":{"type":["integer","null"]},
+                "skipped_files":{"type":["integer","null"]},"timed_out_files":{"type":["integer","null"]},
+                "search_engine":{"enum":["mmap","sqlite",null]},"elapsed_ms":{"type":"number"},
+                "truncated":{"type":"boolean"},"search_in_progress":{"type":"boolean"}
+            }
+        });
+        tools[0]["outputSchema"] = search_schema.clone();
+        tools[1]["outputSchema"] = search_schema;
+        tools[2]["outputSchema"] = json!({
+            "type":"object","required":["ready","index_available","roots","engine","host_running","last_updated"],
+            "properties":{"ready":{"type":"boolean"},"index_available":{"type":"boolean"},
+                "roots":{"type":"array","items":{"type":"string"}},"engine":{"type":"string"},
+                "host_running":{"type":"boolean"},"last_updated":{"type":["string","null"]},
+                "records":{"type":"integer"},"version":{"type":"integer"},"detail":{"type":"string"}}
+        });
+        tools[3]["outputSchema"] = json!({"type":"object","required":["closed"],"properties":{"closed":{"type":"boolean"}}});
+    }
+    json!({"tools":tools})
 }
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -145,6 +197,7 @@ struct Args {
     limit: Option<u64>,
     offset: u64,
     paginate: bool,
+    as_completed: bool,
     cursor: Option<String>,
     sort: String,
     descending: bool,
@@ -278,29 +331,40 @@ impl Query {
         cache: &SearchCache,
         cancel: Arc<AtomicBool>,
         end: Option<u64>,
+        as_completed: bool,
         mut emit: impl FnMut(i64, Option<LineMatches>) -> Result<()>,
-    ) -> Result<u64> {
-        if self.lines {
-            let plan = search::plan_cancellable(&self.db, &self.text, &self.options, end, &cancel)?;
-            let limits = LineLimits {
-                count: 100,
-                line_bytes: 4096,
-                total_bytes: 48 << 10,
-            };
-            return search::stream_lines(&self.db, &plan, cancel, limits, |id, lines| {
-                emit(id, Some(lines))
-            });
-        }
+    ) -> Result<search::SearchStats> {
         if let Some(query) = search_cache::Names::query(&self.text, &self.options)
             && let Some(view) = cache.view(&self.db, self.path.clone(), c)
             && view.stream(&self.db, &query, &self.options, &cancel, 48, end, |id| {
                 emit(id, None)
             })?
         {
-            return Ok(0);
+            return Ok(search::SearchStats {
+                mapped: true,
+                ..Default::default()
+            });
         }
         let plan = search::plan_cancellable(&self.db, &self.text, &self.options, end, &cancel)?;
-        Ok(search::stream(&self.db, &plan, cancel, |id| emit(id, None))?.3)
+        let limits = self.lines.then_some(LineLimits {
+            count: 100,
+            line_bytes: 4096,
+            total_bytes: 48 << 10,
+        });
+        let order = if as_completed {
+            search::BodyOrder::Completion
+        } else {
+            search::BodyOrder::Sorted
+        };
+        Ok(
+            search::stream_results(&self.db, &plan, cancel, None, order, limits, |id, lines| {
+                if let Some(id) = id {
+                    emit(id, self.lines.then_some(lines))?;
+                }
+                Ok(())
+            })?
+            .3,
+        )
     }
 }
 
@@ -364,6 +428,15 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
     ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
     let name = params["name"].as_str().context("Expected tool name")?;
     let value = params.get("arguments").cloned().unwrap_or(json!({}));
+    if name == "close_search" {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Close {
+            cursor: String,
+        }
+        let args: Close = serde_json::from_value(value)?;
+        return Ok(json!({"closed":cache.pages.close(&args.cursor)?}));
+    }
     if name == "index_status" {
         let c = Config::load()?;
         ensure!(value == json!({}), "index_status takes no arguments");
@@ -389,6 +462,11 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
     ensure!(
         !a.paginate || a.offset == 0,
         "Start a cursor search at offset zero"
+    );
+    ensure!(
+        !a.as_completed
+            || (name == "search_content" && a.paginate && a.sort.is_empty() && !a.descending),
+        "as_completed requires search_content with paginate:true and no sort or descending order"
     );
     let end = a.offset.checked_add(limit + 1).context("Offset overflow")?;
     let c = Config::load()?;
@@ -421,13 +499,14 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
         desc: a.descending,
         content,
         document_cache_mib: Some(c.document_cache_mib()),
+        document_timeout_seconds: Some(c.document_timeout_seconds),
         allow_root: cache.allow_root.clone(),
         folder,
         ..Default::default()
     };
     let start = Instant::now();
     if a.paginate {
-        let snapshot = cache.pages.start(name)?;
+        let snapshot = cache.pages.start(name, a.as_completed)?;
         let writer = snapshot.clone();
         let writer_cache = cache.clone();
         let _ = cache.wake.try_send(());
@@ -441,6 +520,7 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
                     &writer_cache,
                     writer.cancel.clone(),
                     None,
+                    a.as_completed,
                     |id, lines| {
                         if parents.len() >= 1024 {
                             parents.clear();
@@ -481,12 +561,19 @@ fn call(params: &Value, cancel: Arc<AtomicBool>, cache: &Arc<SearchCache>) -> Re
         n += 1;
         Ok(())
     };
-    let skipped = query.stream(&c, cache, cancel.clone(), Some(end), emit)?;
+    let stats = query.stream(&c, cache, cancel.clone(), Some(end), false, emit)?;
     ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
     let next = a.offset + results.len() as u64;
-    Ok(
-        json!({"results":results,"next_offset":if n>next{Some(next)}else{None},"index_generation":revision.generation,"index_revision":revision.revision,"skipped_files":skipped,"elapsed_ms":start.elapsed().as_secs_f64()*1000.}),
-    )
+    Ok(json!({
+        "results": results,
+        "next_offset": (n > next).then_some(next),
+        "index_generation": revision.generation,
+        "index_revision": revision.revision,
+        "skipped_files": stats.skipped,
+        "timed_out_files": stats.timed_out,
+        "search_engine": stats.engine(),
+        "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0,
+    }))
 }
 fn send(v: Value) -> Result<()> {
     send_with(v, || {})
@@ -582,6 +669,7 @@ fn run_session(
     let mut input = io::stdin().lock();
     let mut frame = Vec::new();
     let mut initialized = false;
+    let mut structured = false;
     loop {
         frame.clear();
         if (&mut input).take(1_048_577).read_until(b'\n', &mut frame)? == 0 {
@@ -628,6 +716,7 @@ fn run_session(
                     "2025-06-18" | "2025-03-26" | "2024-11-05" => requested,
                     _ => "2025-11-25",
                 };
+                structured = matches!(version, "2025-06-18" | "2025-11-25");
                 json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
@@ -644,7 +733,7 @@ fn run_session(
                 send(error(id, -32002, "Initialize the session first"))?;
                 continue;
             }
-            "tools/list" => definitions(),
+            "tools/list" => definitions(structured),
             "tools/call" => {
                 jobs.retain(|h| !h.is_finished());
                 let key = id.to_string();
@@ -676,7 +765,13 @@ fn run_session(
                         return;
                     }
                     let result = match outcome {
-                        Ok(Ok(v)) => json!({"content":[{"type":"text","text":v.to_string()}],"isError":false}),
+                        Ok(Ok(v)) => {
+                            let mut response = json!({"content":[{"type":"text","text":v.to_string()}],"isError":false});
+                            if structured {
+                                response["structuredContent"] = v;
+                            }
+                            response
+                        }
                         Ok(Err(e)) => json!({"content":[{"type":"text","text":format!("{e:#}")}],"isError":true}),
                         Err(_) => json!({"content":[{"type":"text","text":"Search request failed unexpectedly"}],"isError":true}),
                     };

@@ -107,7 +107,8 @@ pub(super) fn matches(
     ext: &str,
     pdf_lines: bool,
     cancel: &Cancellation<'_>,
-    mut visit: impl FnMut(&str) -> bool,
+    timeout: Duration,
+    visit: impl FnMut(&str) -> bool,
 ) -> Result<bool> {
     let is_pdf = ext == "pdf";
     let limit = if is_pdf {
@@ -120,6 +121,8 @@ pub(super) fn matches(
         "Document exceeds its file size limit"
     );
     let _slot = ParserSlot::acquire(cancel)?;
+    // Queueing behind another process must not consume this file's budget.
+    let cancel = cancel.with_timeout(timeout);
     let job = parser_job(is_pdf)?;
     let format = if pdf_lines { "pdf-lines" } else { ext };
     let child = Command::new(std::env::current_exe()?)
@@ -165,6 +168,14 @@ pub(super) fn matches(
         .take()
         .context("Missing parser input")?
         .write_all(&(source as u64).to_le_bytes())?;
+    read_output(worker, cancel, visit)
+}
+
+fn read_output(
+    mut worker: Worker,
+    cancel: Cancellation<'_>,
+    mut visit: impl FnMut(&str) -> bool,
+) -> Result<bool> {
     let output = worker
         .child
         .stdout
@@ -185,7 +196,9 @@ pub(super) fn matches(
         let result = reader.map_err(anyhow::Error::from).and_then(|_| {
             loop {
                 cancel.check()?;
-                match frames.recv_timeout(POLL) {
+                let frame = frames.recv_timeout(POLL);
+                cancel.check()?;
+                match frame {
                     Ok(Ok(Some(text))) => {
                         if visit(&text) {
                             return Ok(true);
@@ -234,10 +247,7 @@ pub(super) fn run(ext: &str) -> Result<()> {
     ensure!(!handle.is_null(), "Missing document handle");
     let file = unsafe { File::from_raw_handle(handle) };
     let stop = AtomicBool::new(false);
-    let cancel = Cancellation {
-        request: &stop,
-        finished: &stop,
-    };
+    let cancel = Cancellation::new(&stop, &stop);
     let mut output = BufWriter::new(io::stdout().lock());
     let mut remaining = OUTPUT_LIMIT;
     let mut failure = None;
@@ -271,6 +281,33 @@ pub(super) fn run(ext: &str) -> Result<()> {
     }
     output.write_all(&DONE.to_le_bytes())?;
     Ok(output.flush()?)
+}
+
+#[cfg(test)]
+#[test]
+fn timed_out_worker_is_reaped_even_when_the_pipe_is_silent() {
+    let stop = AtomicBool::new(false);
+    let cancel = Cancellation::new(&stop, &stop);
+    let job = parser_job(false).unwrap();
+    // A suspended child cannot write, exit or cooperate with cancellation.
+    let child = Command::new(std::env::current_exe().unwrap())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let worker = Worker { child, job };
+    let process = unsafe { owned(OpenProcess(PROCESS_SYNCHRONIZE, 0, worker.child.id())).unwrap() };
+    let result = read_output(
+        worker,
+        cancel.with_timeout(Duration::from_millis(40)),
+        |_| false,
+    );
+    assert!(result.unwrap_err().is::<super::DocumentTimeout>());
+    assert_eq!(
+        unsafe { WaitForSingleObject(process.as_raw_handle(), 0) },
+        WAIT_OBJECT_0
+    );
+    cancel.check().unwrap();
 }
 
 #[cfg(test)]
@@ -311,10 +348,7 @@ fn completed_text_result_passes_a_waiting_pdf_and_cancels_promptly() {
     };
     let plan = search::plan(&db, "", &options, None).unwrap();
     let stopped = Arc::new(AtomicBool::new(false));
-    let cancel = Cancellation {
-        request: &stopped,
-        finished: &stopped,
-    };
+    let cancel = Cancellation::new(&stopped, &stopped);
     let _block_pdf = ParserSlot::acquire(&cancel).unwrap();
     let (completed, reply) = mpsc::sync_channel(1);
     let mut timeout = false;

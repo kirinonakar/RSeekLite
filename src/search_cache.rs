@@ -18,6 +18,7 @@ use std::{
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
     },
+    time::{Duration, Instant},
 };
 
 mod file;
@@ -38,7 +39,18 @@ struct CacheState {
     base: Option<Base>,
     view: Option<View>,
     reported: Option<i64>,
+    retry_at: Option<Instant>,
 }
+
+#[derive(Debug)]
+struct MemoryBudget;
+
+impl std::fmt::Display for MemoryBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Search cache exceeds memory budget")
+    }
+}
+impl std::error::Error for MemoryBudget {}
 
 const MAX_OVERLAY: usize = 16_384;
 
@@ -280,7 +292,13 @@ impl View {
                 )?;
                 return Ok(true);
             }
-            (filter.collect(&self.base, shadowed, cancel)?, delta)
+            let base = if let Some(key) = LiteralQuery::new(self.revision, query, options) {
+                self.base
+                    .collect_incremental(key, &filter, shadowed, cancel)?
+            } else {
+                filter.collect(&self.base, shadowed, cancel)?
+            };
+            (base, delta)
         };
         if base.is_empty() && delta.is_empty() {
             return Ok(true);
@@ -1128,6 +1146,14 @@ impl Cache {
         self.published.load(Acquire)
     }
 
+    pub fn retry_due(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .retry_at
+            .is_some_and(|at| Instant::now() >= at)
+    }
+
     pub fn warm(self: &Arc<Self>, config: Config, report: fn(&Arc<Self>, u64, &Connection)) {
         self.requested.store(true, Release);
         if self.stopped.load(Relaxed) || self.loading.swap(true, AcqRel) {
@@ -1138,7 +1164,14 @@ impl Cache {
             let _cleanup = index::ReaderCleanup(&config);
             loop {
                 cache.requested.store(false, Release);
-                let _ = cache.load(&config, report);
+                let before = cache.publication();
+                if cache.load(&config, report).is_err() && before == cache.publication() {
+                    // Failures opening the reader or locking the cache can occur
+                    // before Names::load sets a more specific retry time.
+                    let mut state = cache.state.lock().unwrap();
+                    let at = Instant::now() + Duration::from_secs(2);
+                    state.retry_at = Some(state.retry_at.map_or(at, |current| current.max(at)));
+                }
                 cache.loading.store(false, Release);
                 if cache.stopped.load(Relaxed)
                     || !cache.requested.load(Acquire)
@@ -1155,21 +1188,43 @@ impl Cache {
         config: &Config,
         report: impl FnOnce(&Arc<Self>, u64, &Connection),
     ) -> Result<()> {
+        self.load_with_budget(config, memory_budget(config), report)
+    }
+
+    fn load_with_budget(
+        self: &Arc<Self>,
+        config: &Config,
+        budget: usize,
+        report: impl FnOnce(&Arc<Self>, u64, &Connection),
+    ) -> Result<()> {
+        let report_once = |revision: Option<i64>, count, db: &Connection| {
+            let mut state = self.state.lock().unwrap();
+            if revision.is_none() || state.reported != revision {
+                state.reported = revision;
+                drop(state);
+                report(self, count, db);
+            }
+        };
         let mut db = index::reader_at(config, &self.path)?;
         let mut revision = pin_snapshot(&db)?;
-        let budget = memory_budget(config);
         if let Some(stamp) = revision {
-            if self.state.lock().unwrap().reported == Some(stamp) {
-                return Ok(());
-            }
             if let Some(view) = self.existing_view(&db, stamp)? {
-                self.state.lock().unwrap().reported = revision;
-                report(self, view.count(), &db);
+                self.state.lock().unwrap().retry_at = None;
+                report_once(revision, view.count(), &db);
                 return Ok(());
             }
             if let Some(view) = self.open_file(&db, stamp, budget)? {
-                self.state.lock().unwrap().reported = revision;
-                report(self, view.count(), &db);
+                report_once(revision, view.count(), &db);
+                return Ok(());
+            }
+            // A new revision still needs a fresh count during the cooldown.
+            let state = self.state.lock().unwrap();
+            if state.retry_at.is_some_and(|at| Instant::now() < at) {
+                if state.reported != revision {
+                    drop(state);
+                    let count = db.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
+                    report_once(revision, count, &db);
+                }
                 return Ok(());
             }
         }
@@ -1198,8 +1253,7 @@ impl Cache {
             if let Some(stamp) = revision
                 && let Some(view) = self.open_file(&db, stamp, budget)?
             {
-                self.state.lock().unwrap().reported = revision;
-                report(self, view.count(), &db);
+                report_once(revision, view.count(), &db);
                 return Ok(());
             }
             Some(lock)
@@ -1214,13 +1268,18 @@ impl Cache {
             }),
         );
         let count: u64 = db.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
-        self.state.lock().unwrap().reported = revision;
-        report(self, count, &db);
+        report_once(revision, count, &db);
         let Some(stamp) = revision else { return Ok(()) };
         if self.stopped.load(Relaxed) {
             return Ok(());
         }
-        let names = Names::load(&db, count as usize, &self.stopped, budget)?;
+        let names =
+            Names::load(&db, count as usize, &self.stopped, budget).inspect_err(|error| {
+                let memory =
+                    error.is::<MemoryBudget>() || error.is::<std::collections::TryReserveError>();
+                let delay = Duration::from_secs(if memory { 60 } else { 2 });
+                self.state.lock().unwrap().retry_at = Some(Instant::now() + delay);
+            })?;
         drop(db);
         let names = Arc::new(names);
         self.publish(
@@ -1255,6 +1314,7 @@ impl Cache {
     fn publish(&self, base: Base, view: Option<View>) {
         if !self.stopped.load(Relaxed) {
             let mut state = self.state.lock().unwrap();
+            state.retry_at = None;
             state.base = Some(base);
             state.view = view;
             self.published.fetch_add(1, Release);
@@ -1435,10 +1495,7 @@ impl Extensions {
             "Too many extensions in search cache"
         );
         *bytes += value.len() + 64;
-        ensure!(
-            *bytes <= 32 * 1024 * 1024,
-            "Extension dictionary exceeds memory budget"
-        );
+        ensure!(*bytes <= 32 * 1024 * 1024, MemoryBudget);
         let value = Arc::<str>::from(value);
         ids.insert(value.clone(), id);
         names.push(value);
@@ -1495,6 +1552,74 @@ struct Prefixes {
     folded: Vec<u8>,
 }
 
+// Positions are local to this immutable base. The overlay is always scanned
+// separately, and a revision change invalidates the shadowed positions.
+struct Candidates {
+    key: LiteralQuery,
+    positions: Vec<u32>,
+}
+
+struct LiteralQuery {
+    revision: i64,
+    case: bool,
+    exclude_dev: bool,
+    exclude_hidden: bool,
+    types: FileTypes,
+    terms: Vec<String>,
+}
+
+impl LiteralQuery {
+    fn new(revision: i64, query: &Query, opt: &Options) -> Option<Self> {
+        if !opt.incremental
+            || opt.folder.is_some()
+            || opt.allow_root.is_some()
+            || opt.path
+            || opt.word
+            || opt.regex
+        {
+            return None;
+        }
+        let [group] = query.groups.as_slice() else {
+            return None;
+        };
+        if group.is_empty() {
+            return None;
+        }
+        let mut terms = Vec::with_capacity(group.len());
+        for term in group {
+            let Test::Text(Pattern::Literal(value)) = &term.test else {
+                return None;
+            };
+            if term.invert || term.path || value.is_empty() {
+                return None;
+            }
+            terms.push(value.clone());
+        }
+        Some(Self {
+            revision,
+            case: opt.case,
+            exclude_dev: opt.exclude_dev,
+            exclude_hidden: opt.exclude_hidden,
+            types: query.types.clone(),
+            terms,
+        })
+    }
+
+    fn narrows(&self, old: &Self) -> bool {
+        self.revision == old.revision
+            && self.case == old.case
+            && self.exclude_dev == old.exclude_dev
+            && self.exclude_hidden == old.exclude_hidden
+            && self.types == old.types
+            && self.terms.len() >= old.terms.len()
+            && self
+                .terms
+                .iter()
+                .zip(&old.terms)
+                .all(|(new, old)| new.starts_with(old))
+    }
+}
+
 pub(crate) struct Names {
     entries: Data<Entry>,
     names: Data<u8>,
@@ -1507,9 +1632,43 @@ pub(crate) struct Names {
     stored_attributes: bool,
     path_order: OnceLock<Data<u32>>,
     path_order_checked: OnceLock<bool>,
+    candidates: Mutex<Option<Candidates>>,
 }
 
 impl Names {
+    fn collect_incremental(
+        &self,
+        key: LiteralQuery,
+        filter: &Predicate<'_>,
+        shadowed: &[usize],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u32>> {
+        let previous = self.candidates.lock().unwrap().take();
+        let found = if let Some(previous) = previous.filter(|old| key.narrows(&old.key)) {
+            let mut path = MatchScratch::default();
+            let mut found = Vec::new();
+            for (n, i) in previous.positions.into_iter().enumerate() {
+                if n % 4096 == 0 {
+                    ensure!(!cancel.load(Relaxed), "Cancelled");
+                }
+                if filter.matches(self, i as usize, &mut path) {
+                    found.push(i);
+                }
+            }
+            found
+        } else {
+            filter.collect(self, shadowed, cancel)?
+        };
+        // Keep at most 1 MiB of positions. Dense matches favor a sequential scan.
+        if found.len() <= (self.entries.len() / 8).min(1 << 18) && !cancel.load(Relaxed) {
+            *self.candidates.lock().unwrap() = Some(Candidates {
+                key,
+                positions: found.clone(),
+            });
+        }
+        Ok(found)
+    }
+
     fn load(db: &Connection, count: usize, cancel: &AtomicBool, budget: usize) -> Result<Self> {
         ensure!(
             db.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?
@@ -1517,7 +1676,7 @@ impl Names {
             "Search cache requires the current index format"
         );
         let entry_bytes = count.saturating_mul(size_of::<Entry>() + size_of::<u32>());
-        ensure!(entry_bytes < budget, "Search cache exceeds memory budget");
+        ensure!(entry_bytes < budget, MemoryBudget);
         let mut cache = Self::new(index::has_stored_attributes(db)?);
         let mut slots = HashMap::from([(0, 0)]);
         let mut directory_bytes = 0usize;
@@ -1542,10 +1701,7 @@ impl Names {
                 + cache.original_prefixes.get().unwrap().len()
                 + prefixes.folded.len()
                 + cache.directories.len() * (size_of::<Directory>() + size_of::<u32>() + 48);
-            ensure!(
-                directory_bytes < budget - entry_bytes,
-                "Search cache exceeds memory budget"
-            );
+            ensure!(directory_bytes < budget - entry_bytes, MemoryBudget);
             slots.insert(id, slot);
         }
         drop(rows);
@@ -1594,6 +1750,7 @@ impl Names {
             stored_attributes,
             path_order: OnceLock::new(),
             path_order_checked: OnceLock::new(),
+            candidates: Mutex::default(),
         }
     }
 
@@ -1910,7 +2067,7 @@ impl Names {
             let capacity = (names.capacity() + (names.capacity() / 4).max(1024 * 1024))
                 .max(end)
                 .min(name_budget.saturating_sub(self.original_names.len()));
-            ensure!(capacity >= end, "Search cache exceeds memory budget");
+            ensure!(capacity >= end, MemoryBudget);
             names.try_reserve_exact(capacity - names.len())?;
         }
         names.extend_from_slice(folded);
@@ -1924,7 +2081,7 @@ impl Names {
         let differs = names[start..end] != *name;
         ensure!(
             self.original_names.len() + if differs { name.len() } else { 0 } <= name_budget - end,
-            "Search cache exceeds memory budget"
+            MemoryBudget
         );
         if differs {
             self.original_names.vec().extend_from_slice(name);
@@ -2572,6 +2729,39 @@ mod tests {
     }
 
     #[test]
+    fn failed_load_reports_once_then_retries_the_same_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let db = Connection::open(&path).unwrap();
+        index::schema(&db).unwrap();
+        index::finish(&db, false).unwrap();
+        add(&db, 0, r"C:\", 16);
+        index::enable_search_changes(&db).unwrap();
+        let cache = Cache::new(path);
+        let config = Config::default();
+        let mut reports = 0;
+        let error = cache
+            .load_with_budget(&config, 0, |_, count, _| {
+                assert_eq!(count, 1);
+                reports += 1;
+            })
+            .unwrap_err();
+        assert!(error.is::<MemoryBudget>());
+        assert_eq!(reports, 1);
+        cache
+            .load(&config, |_, _, _| panic!("duplicate report"))
+            .unwrap();
+        assert_eq!(cache.publication(), 0);
+        cache.state.lock().unwrap().retry_at = Some(Instant::now());
+        assert!(cache.retry_due());
+        cache
+            .load(&config, |_, _, _| panic!("duplicate report"))
+            .unwrap();
+        assert_eq!(cache.publication(), 1);
+        assert!(!cache.retry_due());
+    }
+
+    #[test]
     fn persisted_base_is_reused_and_transactions_overlay_only_changed_entries() {
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("index.db");
@@ -2704,6 +2894,52 @@ mod tests {
     }
 
     #[test]
+    fn incremental_candidates_require_a_proven_subset() {
+        let opt = Options {
+            incremental: true,
+            ..Default::default()
+        };
+        let key =
+            |text: &str, rev, opt: &Options| LiteralQuery::new(rev, &Names::query(text, opt)?, opt);
+        let old = key("rep", 1, &opt).unwrap();
+        assert!(key("report 2026", 1, &opt).unwrap().narrows(&old));
+        for text in [
+            "re",
+            "repo|other",
+            "rep !draft",
+            "rep*.txt",
+            "path:rep",
+            "ext:txt rep",
+        ] {
+            assert!(
+                !key(text, 1, &opt).is_some_and(|q| q.narrows(&old)),
+                "{text}"
+            );
+        }
+        assert!(!key("report", 2, &opt).unwrap().narrows(&old));
+        for other in [
+            Options {
+                exclude_hidden: true,
+                ..opt.clone()
+            },
+            Options {
+                case: true,
+                ..opt.clone()
+            },
+            Options {
+                regex: true,
+                ..opt.clone()
+            },
+            Options {
+                folder: Some(r"C:\".into()),
+                ..opt.clone()
+            },
+        ] {
+            assert!(!key("report", 1, &other).is_some_and(|q| q.narrows(&old)));
+        }
+    }
+
+    #[test]
     fn selective_and_broad_searches_match_exact_sorted_results() {
         let mut db = Connection::open_in_memory().unwrap();
         index::schema(&db).unwrap();
@@ -2733,6 +2969,10 @@ mod tests {
         add(&db, parent, "report-00000-NEW.txt", 0);
         let view = View::with_changes(&base, &db, 1, None).unwrap().unwrap();
         for (term, desc, limit) in [
+            ("report-00", false, None),
+            ("report-000", true, Some(48)),
+            ("report-000 txt", false, None),
+            ("report-0", true, None),
             ("ababa", false, None),
             ("ㅎㄱ", false, None),
             ("initial:ㅎㄱ", true, Some(48)),
@@ -2744,6 +2984,7 @@ mod tests {
         ] {
             let options = Options {
                 sort: "path".into(),
+                incremental: true,
                 desc,
                 ..Default::default()
             };

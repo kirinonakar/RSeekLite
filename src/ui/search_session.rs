@@ -138,7 +138,9 @@ fn run_search(s: &State, w: &MainWindow, mode: SearchMode) {
     .collect();
     let opt = Options {
         content: request,
+        incremental: true,
         document_cache_mib: Some(c.document_cache_mib()),
+        document_timeout_seconds: Some(c.document_timeout_seconds),
         files,
         folder: s.search_folder.borrow().clone(),
         exclude_dev: w.get_exclude_dev(),

@@ -401,10 +401,7 @@ mod tests {
             pdf.save(fixture.path()).unwrap();
             let file = File::open(fixture.path()).unwrap();
             let stop = AtomicBool::new(false);
-            let cancel = Cancellation {
-                request: &stop,
-                finished: &stop,
-            };
+            let cancel = Cancellation::new(&stop, &stop);
             assert!(
                 matches(&file, false, &cancel, |page| page.trim() == expected).unwrap(),
                 "{encoding}"

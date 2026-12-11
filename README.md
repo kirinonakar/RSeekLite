@@ -87,7 +87,7 @@ For MCP clients that use an `mcpServers` JSON configuration, add the following e
 }
 ```
 
-Reconnect the MCP client and use `index_status` to check index availability and coverage. `search_files` finds files and folders by name, path, or metadata. `search_content` searches for text inside files. Add `"--allow-root", "D:\\Projects"` to the `args` array to limit access to a folder and its descendants.
+Reconnect the MCP client and use `index_status` to check index availability and coverage. `search_files` finds files and folders by name, path, or metadata. `search_content` searches for text inside files. Call `close_search` with `next_cursor` when you stop reading a paginated search early. Add `"--allow-root", "D:\\Projects"` to the `args` array to limit access to a folder and its descendants.
 
 [MCP arguments, examples, and pagination](REFERENCE.md#mcp-and-agent-skill) · [Agent skill](skills/rseeklite/SKILL.md)
 

@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration as Span, Instant},
 };
@@ -41,6 +41,7 @@ pub enum FileFilter {
     Custom(String),
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct FileTypes {
     pub files: bool,
     pub folders: bool,
@@ -114,6 +115,7 @@ pub struct Options {
     pub desc: bool,
     pub files: Vec<FileFilter>,
     pub exclude_dev: bool,
+    pub(crate) incremental: bool,
     pub exclude_hidden: bool,
     pub folder: Option<PathBuf>,
     /// The folder was filled in from the process directory, so cloud files stay unread.
@@ -121,8 +123,23 @@ pub struct Options {
     pub(crate) allow_root: Option<Arc<content::SearchRoot>>,
     pub content: Option<ContentSearch>,
     pub document_cache_mib: Option<u32>,
+    pub document_timeout_seconds: Option<u32>,
 }
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SearchStats {
+    pub skipped: u64,
+    pub timed_out: u64,
+    pub mapped: bool,
+}
+
+impl SearchStats {
+    pub fn engine(self) -> &'static str {
+        if self.mapped { "mmap" } else { "sqlite" }
+    }
+}
+
 pub struct Plan {
+    inline_timeouts: Option<Arc<AtomicU64>>,
     pub sql: String,
     pub args: Vec<Value>,
     body: Option<content::Filter>,
@@ -208,10 +225,14 @@ fn cloud_selector(expr: &Expr, opt: &Options) -> Option<Expr> {
 }
 
 fn read_policy(opt: &Options) -> content::ReadPolicy {
-    content::ReadPolicy::new(
+    let mut policy = content::ReadPolicy::new(
         (opt.folder.is_some() && !opt.folder_implicit) || opt.allow_root.is_some(),
         opt.allow_root.clone(),
-    )
+    );
+    if let Some(seconds) = opt.document_timeout_seconds {
+        policy.document_timeout = Span::from_secs(seconds.max(1).into());
+    }
+    policy
 }
 pub(crate) fn clauses(query: &str, options: &Options) -> Result<Option<Vec<Vec<(String, bool)>>>> {
     let expr = syntax::parse(query, options)?;
@@ -424,6 +445,7 @@ impl NameRelevance {
 }
 
 struct Compiler<'a> {
+    inline_timeouts: Option<Arc<AtomicU64>>,
     db: &'a Connection,
     opt: &'a Options,
     tri: bool,
@@ -832,6 +854,7 @@ pub fn plan_cancellable(
     advanced::register(db)?;
     let expr = syntax::parse(query, opt)?;
     let mut c = Compiler {
+        inline_timeouts: None,
         db,
         opt,
         tri,
@@ -1073,6 +1096,7 @@ pub fn plan_cancellable(
         ("f.id", "")
     };
     Ok(Plan {
+        inline_timeouts: c.inline_timeouts,
         sql: format!(
             "{cte}SELECT {columns} FROM {source} f{join}{names_join} WHERE {cond} ORDER BY {order}{lim}"
         ),
@@ -1087,7 +1111,7 @@ pub fn stream(
     plan: &Plan,
     cancel: Arc<AtomicBool>,
     mut emit: impl FnMut(i64) -> Result<()>,
-) -> Result<(u64, Option<Span>, Span, u64)> {
+) -> Result<(u64, Option<Span>, Span, SearchStats)> {
     stream_until_ready(db, plan, cancel, None, false, |id| {
         if let Some(id) = id {
             emit(id)?;
@@ -1103,10 +1127,13 @@ pub(crate) fn stream_until_ready(
     ready: Option<Box<dyn Fn() -> bool + Send>>,
     body_as_completed: bool,
     mut emit: impl FnMut(Option<i64>) -> Result<()>,
-) -> Result<(u64, Option<Span>, Span, u64)> {
-    stream_results(db, plan, cancel, ready, body_as_completed, None, |id, _| {
-        emit(id)
-    })
+) -> Result<(u64, Option<Span>, Span, SearchStats)> {
+    let order = if body_as_completed {
+        BodyOrder::Preview
+    } else {
+        BodyOrder::Sorted
+    };
+    stream_results(db, plan, cancel, ready, order, None, |id, _| emit(id))
 }
 
 pub(crate) fn stream_lines(
@@ -1115,26 +1142,41 @@ pub(crate) fn stream_lines(
     cancel: Arc<AtomicBool>,
     limits: content::LineLimits,
     mut emit: impl FnMut(i64, content::LineMatches) -> Result<()>,
-) -> Result<u64> {
+) -> Result<SearchStats> {
     ensure!(plan.body.is_some(), "rg search requires a content pattern");
-    let result = stream_results(db, plan, cancel, None, false, Some(limits), |id, lines| {
-        if let Some(id) = id {
-            emit(id, lines)?;
-        }
-        Ok(())
-    })?;
+    let result = stream_results(
+        db,
+        plan,
+        cancel,
+        None,
+        BodyOrder::Sorted,
+        Some(limits),
+        |id, lines| {
+            if let Some(id) = id {
+                emit(id, lines)?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(result.3)
 }
 
-fn stream_results(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyOrder {
+    Sorted,
+    Preview,    // GUI publishes early, then replays the requested order.
+    Completion, // Cursor positions are immutable once sent.
+}
+
+pub(crate) fn stream_results(
     db: &Connection,
     plan: &Plan,
     cancel: Arc<AtomicBool>,
     ready: Option<Box<dyn Fn() -> bool + Send>>,
-    body_as_completed: bool,
+    order: BodyOrder,
     lines: Option<content::LineLimits>,
     mut emit: impl FnMut(Option<i64>, content::LineMatches) -> Result<()>,
-) -> Result<(u64, Option<Span>, Span, u64)> {
+) -> Result<(u64, Option<Span>, Span, SearchStats)> {
     let start = Instant::now();
     let watch_cache = ready.is_some();
     let flag = cancel.clone();
@@ -1144,14 +1186,18 @@ fn stream_results(
     );
     let mut n = 0;
     let mut first = None;
-    let mut skipped = 0;
+    let mut stats = SearchStats::default();
+    let inline_before = plan
+        .inline_timeouts
+        .as_ref()
+        .map_or(0, |n| n.load(Ordering::Relaxed));
     let update_interval = std::time::Duration::from_millis(20);
     let mut update_at = start + update_interval;
     let mut visit = |event: Option<(i64, Result<Option<content::LineMatches>>)>| -> Result<bool> {
         if cancel.load(Ordering::Relaxed) {
             bail!("Cancelled")
         }
-        if body_as_completed {
+        if order == BodyOrder::Preview {
             let now = Instant::now();
             if now >= update_at {
                 emit(None, content::LineMatches::default())?;
@@ -1164,8 +1210,9 @@ fn stream_results(
         let lines = match matched {
             Ok(Some(lines)) => lines,
             Ok(None) => return Ok(true),
-            Err(_) if !cancel.load(Ordering::Relaxed) => {
-                skipped += 1;
+            Err(error) if !cancel.load(Ordering::Relaxed) => {
+                stats.skipped += 1;
+                stats.timed_out += u64::from(error.is::<content::DocumentTimeout>());
                 return Ok(true);
             }
             Err(e) => return Err(e),
@@ -1195,7 +1242,7 @@ fn stream_results(
                 body,
                 plan.check_hidden_on_disk,
                 &cancel,
-                body_as_completed,
+                order,
                 lines,
                 &mut visit,
             )?;
@@ -1221,7 +1268,12 @@ fn stream_results(
             }
         }
     }
-    Ok((n, first, start.elapsed(), skipped))
+    if let Some(counter) = &plan.inline_timeouts {
+        let count = counter.load(Ordering::Relaxed) - inline_before;
+        stats.skipped += count;
+        stats.timed_out += count;
+    }
+    Ok((n, first, start.elapsed(), stats))
 }
 
 pub(crate) fn ordered_content_matches(
@@ -1348,9 +1400,43 @@ mod tests {
     use std::{ffi::OsStr, path::Path};
 
     #[test]
+    fn timed_out_document_is_counted_and_the_next_file_still_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        index::schema(&db).unwrap();
+        index::finish(&db, false).unwrap();
+        let root = index::put(&db, 0, dir.path().as_os_str(), 16, None, None, None).unwrap();
+        for name in ["a.pdf", "b.txt"] {
+            index::put(&db, root, OsStr::new(name), 0, None, None, None).unwrap();
+            std::fs::write(dir.path().join(name), "needle").unwrap();
+        }
+        let opt = Options {
+            content: Some(ContentSearch::Preset(content::Request {
+                text: "needle".into(),
+                types: "all".into(),
+                ..Default::default()
+            })),
+            document_cache_mib: Some(0),
+            sort: "name".into(),
+            ..Default::default()
+        };
+        let mut plan = plan(&db, "", &opt, None).unwrap();
+        let mut policy = read_policy(&opt);
+        policy.document_timeout = Span::ZERO;
+        plan.body = plan.body.take().map(|filter| filter.with_access(policy));
+        let (n, _, _, stats) = stream(&db, &plan, Default::default(), |id| {
+            assert_eq!(hit(&db, id)?.name, "b.txt");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((n, stats.skipped, stats.timed_out), (1, 1, 1));
+    }
+
+    #[test]
     fn preload_replaces_sql_only_before_its_first_result() {
         let db = Connection::open_in_memory().unwrap();
         let plan = Plan {
+            inline_timeouts: None,
             sql:
                 "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<4000)
                   SELECT id FROM ids"

@@ -239,6 +239,7 @@ fn read(file: File, budget: usize) -> Result<Names> {
         stored_attributes: header.attributes == 1,
         path_order: OnceLock::from(order),
         path_order_checked: OnceLock::new(),
+        candidates: Default::default(),
     })
 }
 fn section<T: Pod>(map: &Arc<MappedFile>, offset: &mut usize, count: u64) -> Result<Data<T>> {

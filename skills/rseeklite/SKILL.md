@@ -16,7 +16,8 @@ Use the connected RSeekLite MCP tools when available. Call `index_status` to che
 - Use `"types":"pdf"` to search the text layer of PDFs.
 - Choose `types: "custom"` and `extensions: "toml;json"` for a custom extension list.
 - For long searches, pass `"paginate": true` on the first request. Pages wait up to about two seconds and may be partial or empty. Pass `next_cursor` as `cursor` with an optional `limit` to the same tool until `next_cursor` is null. An empty page may repeat the cursor. The cursor reuses the original index snapshot and expires after two minutes of inactivity. The final page reports `truncated: true` if the snapshot reaches its capacity.
-- Treat `skipped_files` as incomplete coverage. Locked, encrypted, unsupported, and oversized documents can contribute to this count.
+- For early matches, start `search_content` with `"paginate":true,"as_completed":true` and omit sorting options. Keep using the cursor because file order follows completion. If you stop early, pass the latest non-null `next_cursor` to `close_search` as `cursor`.
+- Prefer `structuredContent` when available. Treat `skipped_files` as incomplete coverage. The total includes `timed_out_files`. Locked, encrypted, unsupported, and oversized documents can contribute to this count.
 
 ## Search query options
 

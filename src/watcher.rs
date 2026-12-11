@@ -258,6 +258,50 @@ struct Pending {
     paths: HashSet<PathBuf>,
     moves: Vec<(PathBuf, PathBuf)>,
     rescan: HashSet<PathBuf>,
+    retries: HashMap<PathBuf, (Instant, usize)>,
+}
+
+const REFRESH_PERIOD: Duration = Duration::from_secs(300);
+const RETRY_SECONDS: [u64; 3] = [1, 5, 30];
+const MAX_PATHS: usize = 32768;
+
+impl Pending {
+    fn next_wake(&self, periodic: Option<Instant>) -> Option<Instant> {
+        if !self.rescan.is_empty() {
+            return Some(Instant::now());
+        }
+        self.retries
+            .values()
+            .map(|&(at, _)| at)
+            .chain(periodic)
+            .min()
+    }
+
+    fn take_paths(&mut self, now: Instant) -> HashSet<PathBuf> {
+        let mut paths = std::mem::take(&mut self.paths);
+        for (path, &(at, _)) in &self.retries {
+            if at <= now {
+                paths.insert(path.clone());
+            }
+        }
+        paths
+    }
+
+    fn retry(&mut self, path: PathBuf, now: Instant, targets: &[PathBuf]) {
+        let attempt = self.retries.remove(&path).map_or(0, |(_, n)| n);
+        if let Some(&seconds) = RETRY_SECONDS.get(attempt) {
+            if self.retries.len() < MAX_PATHS {
+                self.retries
+                    .insert(path, (now + Duration::from_secs(seconds), attempt + 1));
+            } else {
+                queue_rescan(self, targets, None, &[path]);
+            }
+        }
+    }
+}
+
+fn periodic_due(next: Option<Instant>, now: Instant) -> bool {
+    next.is_some_and(|at| now >= at)
 }
 
 fn queue_rescan(pending: &mut Pending, targets: &[PathBuf], watch_id: Option<u64>, paths: &[PathBuf]) {
@@ -279,6 +323,7 @@ fn apply_changes(
     c: &Config,
     paths: HashSet<PathBuf>,
     moves: Vec<(PathBuf, PathBuf)>,
+    pending: &Mutex<Pending>,
 ) -> Result<bool> {
     let before = db.total_changes();
     let mut tx = db.transaction()?;
@@ -306,21 +351,36 @@ fn apply_changes(
             },
         }
     };
-    for path in paths {
-        if refresh_path(&path)?.is_some() {
+    for path in &paths {
+        if refresh_path(path)?.is_some() {
             retry.push(path);
         }
     }
-    let mut failed = None;
+    let mut failed = HashSet::new();
+    let mut message = None;
     for path in retry {
-        if let Some(e) = refresh_path(&path)? {
-            failed = Some(format!("Could not refresh {}: {e}", path.display()));
+        if let Some(e) = refresh_path(path)? {
+            message = Some(format!("Could not refresh {}: {e}", path.display()));
+            failed.insert(path.clone());
         }
     }
     tx.commit()?;
-    if let Some(message) = failed {
+    let mut batch = pending.lock().unwrap();
+    let before_retries = batch.retries.len();
+    if before_retries != 0 {
+        batch
+            .retries
+            .retain(|p, _| !paths.contains(p) || failed.contains(p));
+    }
+    let now = Instant::now();
+    for path in failed {
+        batch.retry(path, now, &c.targets);
+    }
+    let recovered = before_retries != 0 && batch.retries.is_empty();
+    drop(batch);
+    if let Some(message) = message {
         status(&message);
-    } else if changed {
+    } else if changed || recovered {
         status("Ready");
     }
     Ok(changed)
@@ -330,11 +390,11 @@ fn flush_changes(db: &mut Connection, c: &Config, pending: &Mutex<Pending>) -> R
     let (paths, moves) = {
         let mut batch = pending.lock().unwrap();
         (
-            std::mem::take(&mut batch.paths),
+            batch.take_paths(Instant::now()),
             std::mem::take(&mut batch.moves),
         )
     };
-    if !paths.is_empty() && apply_changes(db, c, paths, moves)? {
+    if !paths.is_empty() && apply_changes(db, c, paths, moves, pending)? {
         index_changed();
     }
     Ok(())
@@ -449,6 +509,32 @@ fn automatic_offline(c: &Config, roots: &[PathBuf], pending: &Mutex<Pending>) ->
     let result = offline(c, roots, pending);
     BACKGROUND_PAUSE.set(None);
     result
+}
+
+#[cfg(test)]
+#[test]
+fn busy_channel_does_not_postpone_periodic_work_or_path_retries() {
+    let now = Instant::now();
+    let next = Some(now + REFRESH_PERIOD);
+    let (send, recv) = mpsc::sync_channel(1);
+    send.send(Msg::Wake).unwrap();
+    assert!(matches!(recv.recv_timeout(Duration::ZERO), Ok(Msg::Wake)));
+    assert!(periodic_due(next, now + REFRESH_PERIOD));
+    assert!(!periodic_due(next, now));
+    let mut pending = Pending::default();
+    let path = PathBuf::from(r"C:\busy.txt");
+    let mut time = now;
+    for delay in RETRY_SECONDS {
+        pending.retry(path.clone(), time, &[]);
+        assert!(pending.take_paths(time).is_empty());
+        time += Duration::from_secs(delay);
+        assert_eq!(pending.next_wake(next), Some(time));
+        pending.paths.insert(path.clone());
+        assert_eq!(pending.take_paths(time), HashSet::from([path.clone()]));
+    }
+    pending.retry(path, time, &[]);
+    assert_eq!(pending.next_wake(next), next);
+    assert!(pending.take_paths(time).is_empty());
 }
 
 #[cfg(test)]
@@ -687,7 +773,7 @@ fn session(
                         if let Some(root) = exclusions.targets.iter().find(|r| index::within(&p, r))
                             && !batch.rescan.contains(root)
                         {
-                            if batch.paths.len() >= 32768 {
+                            if batch.paths.len() >= MAX_PATHS {
                                 batch.rescan.insert(root.clone());
                                 batch.paths.retain(|x| !index::within(x, root));
                             } else {
@@ -755,13 +841,14 @@ fn session(
     }
     drop(_broker);
     let _preheat = crate::search_cache::preheat(c.clone());
-    let mut next = Instant::now() + Duration::from_secs(300);
+    let mut next = (!unsupported.is_empty()).then(|| Instant::now() + REFRESH_PERIOD);
     loop {
         if stopping() {
             return Ok(true);
         }
-        let first = if !unsupported.is_empty() {
-            rx.recv_timeout(next.saturating_duration_since(Instant::now()))
+        let wake = pending.lock().unwrap().next_wake(next);
+        let first = if let Some(at) = wake {
+            rx.recv_timeout(at.saturating_duration_since(Instant::now()))
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
@@ -770,33 +857,46 @@ fn session(
                 if offline(&c, &c.targets, &pending)? {
                     index_changed();
                 }
-            }
-            Ok(Msg::Wake) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(false),
-            Err(RecvTimeoutError::Timeout) => {
-                next = Instant::now() + Duration::from_secs(300);
-                if automatic_offline(&c, &unsupported, &pending)? {
-                    index_changed();
+                if next.is_some() {
+                    next = Some(Instant::now() + REFRESH_PERIOD);
                 }
             }
+            Ok(Msg::Wake) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(false),
         }
         if stopping() {
             return Ok(true);
+        }
+        // A continuously nonempty channel may never return Timeout.
+        if periodic_due(next, Instant::now()) {
+            if automatic_offline(&c, &unsupported, &pending)? {
+                index_changed();
+            }
+            next = Some(Instant::now() + REFRESH_PERIOD);
         }
         std::thread::sleep(Duration::from_millis(70));
         if stopping() {
             return Ok(true);
         }
-        let Pending {
-            mut paths,
-            moves,
-            rescan,
-        } = std::mem::take(&mut *pending.lock().unwrap());
+        let (mut paths, moves, rescan) = {
+            let mut batch = pending.lock().unwrap();
+            let rescan = std::mem::take(&mut batch.rescan);
+            if !rescan.is_empty() {
+                batch
+                    .retries
+                    .retain(|p, _| !rescan.iter().any(|r| index::within(p, r)));
+            }
+            (
+                batch.take_paths(Instant::now()),
+                std::mem::take(&mut batch.moves),
+                rescan,
+            )
+        };
         paths.retain(|p| !rescan.iter().any(|r| index::within(p, r)));
         if !paths.is_empty() {
             let _lock = index::lock(&c)?;
             let mut db = index::writer(&c)?;
-            if apply_changes(&mut db, &c, paths, moves)? {
+            if apply_changes(&mut db, &c, paths, moves, &pending)? {
                 index_changed();
             }
         }

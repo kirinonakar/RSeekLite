@@ -1,4 +1,4 @@
-use super::{cached_parent, path_with_parent};
+use super::{BodyOrder, cached_parent, path_with_parent};
 use crate::content::{Cancellation, Filter, LineLimits, LineMatches};
 use anyhow::{Context, Result};
 use crossbeam_channel as channel;
@@ -172,21 +172,18 @@ pub(super) fn stream(
     filter: &Filter,
     exclude_hidden: bool,
     cancel: &AtomicBool,
-    as_completed: bool,
+    order: BodyOrder,
     lines: Option<LineLimits>,
     mut visit: impl FnMut(Option<(i64, Result<Option<LineMatches>>)>) -> Result<bool>,
 ) -> Result<()> {
     let workers = *WORKERS;
     let finished = AtomicBool::new(false);
-    let cancellation = Cancellation {
-        request: cancel,
-        finished: &finished,
-    };
+    let cancellation = Cancellation::new(cancel, &finished);
     let in_flight = workers * 3;
     let (send, jobs) = channel::bounded::<Job>(in_flight);
     let (answer, results) = channel::bounded(in_flight);
     let mut candidates = Candidates::new(db, rows)?;
-    if as_completed {
+    if order == BodyOrder::Preview {
         db.execute_batch(
             "CREATE TEMP TABLE content_matches(seq INTEGER PRIMARY KEY, id INTEGER NOT NULL);",
         )?;
@@ -277,7 +274,7 @@ pub(super) fn stream(
                     match results.recv_timeout(Duration::from_millis(20)) {
                         Ok(result) => result,
                         Err(channel::RecvTimeoutError::Timeout) => {
-                            if as_completed {
+                            if order == BodyOrder::Preview {
                                 visit(None)?;
                             }
                             continue;
@@ -285,7 +282,7 @@ pub(super) fn stream(
                         Err(error) => return Err(error).context("Content search workers stopped"),
                     }
                 };
-                if !as_completed && sequence != first {
+                if order == BodyOrder::Sorted && sequence != first {
                     buffered.insert(sequence, result);
                     continue;
                 }
@@ -296,7 +293,7 @@ pub(super) fn stream(
                 let more = visit(Some((id, result)))?;
                 if matched {
                     candidates.keep_result(id)?;
-                    if as_completed {
+                    if order == BodyOrder::Preview {
                         db.prepare_cached("INSERT INTO temp.content_matches VALUES(?,?)")?
                             .execute((sequence, id))?;
                     }
@@ -321,10 +318,7 @@ pub(crate) fn preview(
     limits: LineLimits,
     stop: &AtomicBool,
 ) -> Result<LineMatches> {
-    let cancel = Cancellation {
-        request: stop,
-        finished: stop,
-    };
+    let cancel = Cancellation::new(stop, stop);
     let _slot = ScanSlot::acquire(&cancel)?;
     let (filter, alternatives) = filters.split_first().context("Missing content filter")?;
     filter
@@ -387,10 +381,7 @@ fn detached_content_results_keep_their_paths_and_allow_wal_checkpointing() {
     index::relocate(&writer, root, 0, OsStr::new(r"C:\renamed")).unwrap();
     assert_eq!(checkpoint(), 1);
     let stop = AtomicBool::new(false);
-    let cancel = Cancellation {
-        request: &stop,
-        finished: &stop,
-    };
+    let cancel = Cancellation::new(&stop, &stop);
     candidates
         .detach(Some(std::iter::once(ids[1])), &cancel)
         .unwrap();

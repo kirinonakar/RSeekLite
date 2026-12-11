@@ -1,3 +1,4 @@
+use crate::search::SearchStats;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -38,13 +39,14 @@ struct State {
     positions: Vec<u64>,
     end: u64,
     revision: Option<Revision>,
-    result: Option<Result<u64>>,
+    result: Option<Result<SearchStats>>,
     last_used: Instant,
 }
 
 pub(super) struct Snapshot {
     id: String,
     tool: &'static str,
+    as_completed: bool,
     state: Mutex<State>,
     changed: Condvar,
     pub cancel: Arc<AtomicBool>,
@@ -62,6 +64,7 @@ impl Snapshot {
             "Search result exceeds the page size"
         );
         let mut s = self.state.lock().unwrap();
+        ensure!(!self.cancel.load(Ordering::Relaxed), "Search cursor closed");
         let start = s.end;
         let end = start + 4 + record.len() as u64;
         if s.positions.len() == MAX_RESULTS || end > MAX_SPOOL {
@@ -76,7 +79,7 @@ impl Snapshot {
         Ok(())
     }
 
-    pub fn finish(&self, result: Result<u64>) {
+    pub fn finish(&self, result: Result<SearchStats>) {
         self.state.lock().unwrap().result = Some(result);
         self.changed.notify_all();
     }
@@ -128,7 +131,7 @@ impl Snapshot {
                 }
             } else {
                 let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
+                if left.is_zero() || (self.as_completed && !records.is_empty()) {
                     break (Some(index), false);
                 }
                 (s, _) = self
@@ -137,14 +140,18 @@ impl Snapshot {
                     .unwrap();
             }
         };
+        let stats = s.result.as_ref().and_then(|r| r.as_ref().ok());
         Ok(json!({
             "results": records,
             "next_cursor": next.map(|index| format!("{}:{index}", self.id)),
-            "next_offset": next,
+            // Completion order is stable only inside this snapshot.
+            "next_offset": next.filter(|_| !self.as_completed),
             "index_generation": s.revision.as_ref().map(|revision| &revision.generation),
             "index_revision": s.revision.as_ref().and_then(|revision| revision.revision),
             "search_in_progress": s.result.is_none(),
-            "skipped_files": s.result.as_ref().and_then(|r| r.as_ref().ok()),
+            "skipped_files": stats.map(|s| s.skipped),
+            "timed_out_files": stats.map(|s| s.timed_out),
+            "search_engine": stats.map(|s| s.engine()),
             "truncated": truncated,
             "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0
         }))
@@ -162,8 +169,31 @@ struct SessionStore {
     entries: HashMap<String, Arc<Snapshot>>,
 }
 
+fn parse_cursor(cursor: &str) -> Result<(&str, usize)> {
+    ensure!(cursor.len() <= 80, "Invalid search cursor");
+    let (id, position) = cursor.split_once(':').context("Invalid search cursor")?;
+    ensure!(!id.is_empty(), "Invalid search cursor");
+    Ok((id, position.parse()?))
+}
+
 impl Sessions {
-    pub fn start(&self, tool: &'static str) -> Result<Arc<Snapshot>> {
+    pub fn close(&self, cursor: &str) -> Result<bool> {
+        let (id, position) = parse_cursor(cursor)?;
+        let mut store = self.store.lock().unwrap();
+        let Some(snapshot) = store.entries.get(id) else {
+            return Ok(false);
+        };
+        ensure!(
+            position <= snapshot.state.lock().unwrap().positions.len(),
+            "Invalid search cursor position"
+        );
+        snapshot.cancel.store(true, Ordering::Relaxed);
+        snapshot.changed.notify_all();
+        store.entries.remove(id);
+        Ok(true)
+    }
+
+    pub fn start(&self, tool: &'static str, as_completed: bool) -> Result<Arc<Snapshot>> {
         let mut store = self.store.lock().unwrap();
         if store.entries.len() >= MAX_SESSIONS {
             let oldest = store
@@ -188,6 +218,7 @@ impl Sessions {
         let snapshot = Arc::new(Snapshot {
             id: format!("{created:x}-{:x}-{:x}", std::process::id(), store.counter),
             tool,
+            as_completed,
             state: Mutex::new(State {
                 file: tempfile::tempfile_in(crate::index::scratch()?)?,
                 positions: Vec::new(),
@@ -210,9 +241,7 @@ impl Sessions {
         limit: usize,
         cancel: &AtomicBool,
     ) -> Result<Value> {
-        ensure!(cursor.len() <= 80, "Invalid search cursor");
-        let (id, position) = cursor.split_once(':').context("Invalid search cursor")?;
-        let position = position.parse::<usize>()?;
+        let (id, position) = parse_cursor(cursor)?;
         let snapshot = self
             .store
             .lock()
@@ -258,6 +287,7 @@ fn expired_page_wait_returns_partial_and_empty_pages_with_resumable_cursors() {
     let snapshot = Snapshot {
         id: "test".into(),
         tool: "search_content",
+        as_completed: false,
         state: Mutex::new(State {
             file: tempfile::tempfile().unwrap(),
             positions: Vec::new(),
@@ -286,9 +316,30 @@ fn expired_page_wait_returns_partial_and_empty_pages_with_resumable_cursors() {
     let pending = snapshot.page(1, 2, &request, elapsed).unwrap();
     assert_eq!(pending["next_cursor"], partial["next_cursor"]);
     snapshot.push(&json!({"id": 2})).unwrap();
-    snapshot.finish(Ok(0));
+    snapshot.finish(Ok(SearchStats::default()));
     let last = snapshot.page(1, 2, &request, elapsed).unwrap();
     assert_eq!(last["results"], json!([{"id": 2}]));
     assert_eq!(last["next_cursor"], Value::Null);
     assert_eq!(last["search_in_progress"], false);
+}
+
+#[test]
+fn closing_a_cursor_cancels_only_its_writer_and_releases_the_slot() {
+    let sessions = Sessions::default();
+    let first = sessions.start("search_content", true).unwrap();
+    let other = sessions.start("search_files", false).unwrap();
+    first.push(&json!({"id": 1})).unwrap();
+    let page = first
+        .page(0, 50, &AtomicBool::new(false), Instant::now())
+        .unwrap();
+    assert_eq!(page["search_in_progress"], true);
+    assert!(page["next_offset"].is_null());
+    let cursor = page["next_cursor"].as_str().unwrap();
+    assert!(sessions.close(&format!("{}:2", first.id)).is_err());
+    assert!(sessions.close(cursor).unwrap());
+    assert!(!sessions.close(cursor).unwrap());
+    assert!(first.cancel.load(Ordering::Relaxed));
+    assert!(first.push(&json!({"id": 2})).is_err());
+    assert!(!other.cancel.load(Ordering::Relaxed));
+    assert_eq!(sessions.store.lock().unwrap().entries.len(), 1);
 }

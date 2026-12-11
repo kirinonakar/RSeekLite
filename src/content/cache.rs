@@ -414,10 +414,7 @@ mod tests {
         cache.save(b"new".to_vec(), stamp, &body).unwrap();
         cache.flush().unwrap();
         let unset = AtomicBool::new(false);
-        let cancel = Cancellation {
-            request: &unset,
-            finished: &unset,
-        };
+        let cancel = Cancellation::new(&unset, &unset);
         for path in [&b"legacy"[..], &b"new"[..]] {
             assert_eq!(
                 cache
@@ -455,10 +452,7 @@ mod tests {
         let stamp = [1; 48];
         let body = b"\x04\x00\x00\x00text";
         let unset = AtomicBool::new(false);
-        let cancel = Cancellation {
-            request: &unset,
-            finished: &unset,
-        };
+        let cancel = Cancellation::new(&unset, &unset);
         cache.save(vec![0], stamp, body).unwrap();
         assert_eq!(count(), 0);
         assert_eq!(
@@ -493,10 +487,7 @@ mod tests {
         let mut body = (text.len() as u32).to_le_bytes().to_vec();
         body.extend_from_slice(&text);
         let unset = AtomicBool::new(false);
-        let cancel = Cancellation {
-            request: &unset,
-            finished: &unset,
-        };
+        let cancel = Cancellation::new(&unset, &unset);
         let stamp = [1; 48];
         for key in 0..16 {
             cache.save(vec![key], stamp, &body).unwrap();

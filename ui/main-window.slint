@@ -324,6 +324,7 @@ export component MainWindow inherits Window {
     changed theme => { Palette.color-scheme = theme==2 ? ColorScheme.dark : theme==1 ? ColorScheme.light : ColorScheme.unknown; root.native-theme(theme); }
     in-out property <string> cache-mib; in-out property <string> icon-cache; in-out property <string> threads; in-out property <string> retention; in-out property <string> checkpoint;
     in-out property <string> document-cache-mib;
+    in-out property <string> document-timeout-seconds;
     callback search(); callback filter-search(bool); callback action(string); callback select-row(int,bool,bool);
     callback move-file(int); callback toggle-preview(int);
     callback toggle-all-previews(); callback visible-previews-changed();
@@ -1121,6 +1122,12 @@ export component MainWindow inherits Window {
                             color: SearchPalette.muted;
                             vertical-alignment: center;
                         }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        SettingLabel { text: root.ko ? "문서 시간 제한 (초)" : "Parser timeout (seconds)"; }
+                        LineEdit { width: 80px; text <=> root.document-timeout-seconds; }
                     }
                 }
             }

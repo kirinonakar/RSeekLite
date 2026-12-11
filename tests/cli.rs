@@ -309,6 +309,17 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
     };
     compact_with_cache();
 
+    let diagnostics = cli(&home, &["--search", "inside", "--diagnostics", "--json"]);
+    assert!(diagnostics.status.success());
+    let info: Value = serde_json::from_slice(&diagnostics.stderr).unwrap();
+    assert_eq!(info["search_engine"], "mmap");
+    assert!(info["first_match_ms"].as_f64().unwrap() <= info["elapsed_ms"].as_f64().unwrap());
+    assert_eq!(info["timed_out_files"], 0);
+    assert!(
+        serde_json::from_slice::<Value>(&diagnostics.stdout)
+            .unwrap()
+            .is_array()
+    );
     let query = "ext:txt OR ext:pdf";
     let expected = ok(
         &home,
@@ -361,6 +372,13 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
     };
     request("initialize", json!({"protocolVersion":"2025-11-25"}));
     let tool_list = request("tools/list", json!({}));
+    let tools = tool_list["tools"].as_array().unwrap();
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool["outputSchema"]["type"] == "object")
+    );
+    assert!(tools.iter().any(|tool| tool["name"] == "close_search"));
     let content_tool = tool_list["tools"]
         .as_array()
         .unwrap()
@@ -371,6 +389,36 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         content_tool["inputSchema"]["properties"]["types"]["default"],
         "all"
     );
+    let quick = request(
+        "tools/call",
+        json!({"name":"search_content","arguments":{
+            "folder":scope,"text":"cursor text","paginate":true,"as_completed":true,"limit":1,"rg":true
+        }}),
+    );
+    let quick_page = payload(&quick);
+    assert_eq!(quick["structuredContent"], quick_page);
+    assert!(quick_page["next_offset"].is_null());
+    assert_eq!(quick_page["results"].as_array().unwrap().len(), 1);
+    let quick_cursor = quick_page["next_cursor"].as_str().unwrap();
+    for expected in [true, false] {
+        let result = request(
+            "tools/call",
+            json!({"name":"close_search","arguments":{"cursor":quick_cursor}}),
+        );
+        assert_eq!(result["structuredContent"], json!({"closed":expected}));
+    }
+    let expired = request(
+        "tools/call",
+        json!({"name":"search_content","arguments":{"cursor":quick_cursor}}),
+    );
+    assert_eq!(expired["isError"], true);
+    let invalid = request(
+        "tools/call",
+        json!({"name":"search_content","arguments":{
+            "folder":scope,"text":"cursor text","as_completed":true,"offset":1
+        }}),
+    );
+    assert_eq!(invalid["isError"], true);
     let all_names = ["notes.txt", "report.docx", "summary.pdf"];
     for (preset, rg, expected) in [
         (None, false, all_names.as_slice()),
@@ -395,6 +443,9 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         );
         assert_eq!(response["isError"], false, "{response}");
         let data = payload(&response);
+        assert_eq!(response["structuredContent"], data);
+        assert_eq!(data["timed_out_files"], 0);
+        assert_eq!(data["search_engine"], "sqlite");
         let names = data["results"]
             .as_array()
             .unwrap()
@@ -483,6 +534,7 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
         }}),
     );
     let fallback_data = payload(&fallback);
+    assert_eq!(fallback_data["search_engine"], "sqlite");
     assert_eq!(fallback_data["results"], expected);
     assert_ne!(fallback_data["index_generation"], first["index_generation"]);
     let contents = request(

@@ -182,7 +182,7 @@ fn search_ids(
     cache: Option<&Arc<Cache>>,
     parsed: Option<&Query>,
     mut emit: impl FnMut(Option<i64>) -> Result<()>,
-) -> Result<(u64, Option<ResultView>)> {
+) -> Result<(search::SearchStats, Option<ResultView>)> {
     let eligible = cache.zip(parsed);
     let mut ready = None;
     if let Some((cache, parsed)) = eligible {
@@ -190,7 +190,10 @@ fn search_ids(
         if let Some(view) = cache.begin(db)? {
             if view.stream(db, parsed, options, cancel, PAGE, None, |id| emit(Some(id)))? {
                 return Ok((
-                    0,
+                    search::SearchStats {
+                        mapped: true,
+                        ..Default::default()
+                    },
                     Some(ResultView {
                         path: cache.path.clone(),
                         view,
@@ -233,7 +236,10 @@ fn search_ids(
                 && view.stream(db, parsed, options, cancel, PAGE, None, |id| emit(Some(id)))?
             {
                 return Ok((
-                    0,
+                    search::SearchStats {
+                        mapped: true,
+                        ..Default::default()
+                    },
                     Some(ResultView {
                         path: cache.path.clone(),
                         view,
@@ -264,6 +270,11 @@ pub(super) fn worker(
     let _cleanup = index::ReaderCleanup(&c);
     let (path, db) = index::active_reader(&c)?;
     let cache = cache.filter(|cache| cache.path == path);
+    if let Some(cache) = &cache
+        && cache.retry_due()
+    {
+        cache.warm(c.clone(), super::index_status::report_indexed_count);
+    }
     let parsed = cache.as_ref().and_then(|_| Names::query(&q, &opt));
     if let ResultUpdate::Refresh(refresh) = &update
         && let Some(previous) = &refresh.previous
@@ -359,7 +370,7 @@ pub(super) fn worker(
         }
         Ok(())
     };
-    let (skipped, view) = search_ids(
+    let (stats, view) = search_ids(
         &db,
         &q,
         &opt,
@@ -467,14 +478,21 @@ pub(super) fn worker(
                 n,
                 if w.get_ko() { "개 결과" } else { "results" },
                 elapsed.as_secs_f64() * 1000.,
-                if skipped > 0 {
+                if stats.skipped > 0 {
                     format!(
-                        "   ·   {} {}",
-                        skipped,
+                        "   ·   {} {}{}",
+                        stats.skipped,
                         if w.get_ko() {
                             "개 읽기 생략"
                         } else {
                             "skipped"
+                        },
+                        if stats.timed_out == 0 {
+                            String::new()
+                        } else if w.get_ko() {
+                            format!(" (시간 초과 {}개)", stats.timed_out)
+                        } else {
+                            format!(" ({} timed out)", stats.timed_out)
                         }
                     )
                 } else {

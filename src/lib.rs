@@ -27,9 +27,9 @@ use windows_sys::Win32::{
 const HELP:&str="rsl — Fast file search. Minimal memory. Powered by Rust.
 rsl [--tray | --ui] [--data-dir DIRECTORY]
 rsl --search-folder DIRECTORY  Open the search window scoped to a folder
-rsl --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
+rsl --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--diagnostics] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
 rsl --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
-rsl --content TEXT [--rg [-F]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json]
+rsl --content TEXT [--rg [-F]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json] [--diagnostics]
 rsl TEXT                             Same as --content TEXT --rg
 rsl --install-service | --uninstall-service
 rsl --indexer                  One-shot elevated NTFS indexing
@@ -292,6 +292,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             let mut opt = search::Options::default();
             let mut limit = None;
             let mut json = false;
+            let mut diagnostics = false;
             let mut global = false;
             let mut rest = args[2..].iter();
             while let Some(k) = rest.next() {
@@ -328,6 +329,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                         )
                     }
                     "--json" => json = true,
+                    "--diagnostics" => diagnostics = true,
                     "--global" => global = true,
                     "--rg" => rg = true,
                     "-F" | "--fixed-strings" => fixed = true,
@@ -385,6 +387,8 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 opt.content = Some(search::ContentSearch::Preset(body));
             }
             let c = config::Config::load()?;
+            let started = std::time::Instant::now();
+            opt.document_timeout_seconds = Some(c.document_timeout_seconds);
             opt.document_cache_mib = Some(c.document_cache_mib());
             let (path, db) = index::active_reader(&c)?;
             db.execute_batch("BEGIN")?;
@@ -413,7 +417,11 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             }
             let mut parents = HashMap::new();
             let mut first_block = true;
+            let mut first_match = None;
             let mut emit = |id, lines: Option<content::LineMatches>| {
+                if diagnostics && first_match.is_none() {
+                    first_match = Some(started.elapsed().as_secs_f64() * 1000.0);
+                }
                 // Bound memory when streaming matches from many unrelated directories.
                 if parents.len() >= 1024 {
                     parents.clear();
@@ -447,8 +455,11 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             } else {
                 false
             };
-            let skipped = if cached {
-                0
+            let stats = if cached {
+                search::SearchStats {
+                    mapped: true,
+                    ..Default::default()
+                }
             } else {
                 let plan = match plan {
                     Some(plan) => plan,
@@ -470,8 +481,25 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 w.write_all(b"]\n")?
             }
             w.flush()?;
-            if skipped > 0 {
-                eprintln!("Skipped {skipped} unreadable or unsupported files");
+            if diagnostics {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "search_engine": stats.engine(),
+                        "first_match_ms": first_match,
+                        "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+                        "skipped_files": stats.skipped,
+                        "timed_out_files": stats.timed_out,
+                    })
+                );
+            } else {
+                let other = stats.skipped - stats.timed_out;
+                if other > 0 {
+                    eprintln!("Skipped {other} unreadable or unsupported files");
+                }
+                if stats.timed_out > 0 {
+                    eprintln!("Skipped {} files after parser timeout", stats.timed_out);
+                }
             }
         }
         _ => bail!("Unknown option. {HELP}"),

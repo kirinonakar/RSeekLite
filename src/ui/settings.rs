@@ -190,6 +190,7 @@ pub(super) fn setup(w: &MainWindow, c: &Config) {
     w.set_font_family(selected.map_or(default, |i| families[i].as_str()).into());
     w.set_cache_mib(c.cache_mib.to_string().into());
     w.set_document_cache_mib(c.document_cache_mib().to_string().into());
+    w.set_document_timeout_seconds(c.document_timeout_seconds.max(1).to_string().into());
     w.set_icon_cache(c.icon_cache.to_string().into());
     w.set_threads(c.threads.to_string().into());
     w.set_retention(c.retention().to_string().into());
@@ -237,6 +238,11 @@ pub(super) fn save(s: &State, w: &MainWindow) -> Result<()> {
         "Document text cache must be between 0 and {} MiB",
         Config::MAX_DOCUMENT_CACHE_MIB
     );
+    c.document_timeout_seconds = w
+        .get_document_timeout_seconds()
+        .trim()
+        .parse::<u32>()?
+        .max(1);
     c.icon_cache = w.get_icon_cache().parse::<usize>()?.clamp(1, 2048);
     c.threads = w.get_threads().parse::<u32>()?.clamp(1, 8);
     c.retain_seconds = w

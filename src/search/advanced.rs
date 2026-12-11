@@ -405,6 +405,10 @@ impl Compiler<'_> {
         self.cloud_selector = selector;
         let narrowed = narrowed.as_deref().unwrap_or("0");
         let scanner = Mutex::new(filter.scanner());
+        let timeouts = self
+            .inline_timeouts
+            .get_or_insert_with(Default::default)
+            .clone();
         let request = self.cancel.clone();
         let finished = Default::default();
         self.path = true;
@@ -417,16 +421,19 @@ impl Compiler<'_> {
             move |ctx| {
                 let field = ctx.get_raw(0);
                 let path = Path::new(field.as_str()?);
-                let cancel = content::Cancellation {
-                    request: &request,
-                    finished: &finished,
-                };
+                let cancel = content::Cancellation::new(&request, &finished);
                 let narrowed = ctx.get::<bool>(1)?;
-                Ok(scanner
+                let result = scanner
                     .lock()
                     .unwrap()
-                    .matches_narrowed(path, false, &cancel, narrowed)
-                    .ok())
+                    .matches_narrowed(path, false, &cancel, narrowed);
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<content::DocumentTimeout>())
+                {
+                    timeouts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(result.ok())
             },
         )?;
         Ok(format!(

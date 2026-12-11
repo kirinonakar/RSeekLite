@@ -80,17 +80,47 @@ pub enum Scope {
     All,
     Custom(Vec<String>),
 }
+#[derive(Debug)]
+pub(crate) struct DocumentTimeout;
+
+impl std::fmt::Display for DocumentTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Document parser timed out")
+    }
+}
+impl std::error::Error for DocumentTimeout {}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Cancellation<'a> {
-    pub request: &'a AtomicBool,
-    pub finished: &'a AtomicBool,
+    deadline: Option<Instant>,
+    request: &'a AtomicBool,
+    finished: &'a AtomicBool,
 }
 
-impl Cancellation<'_> {
+impl<'a> Cancellation<'a> {
+    pub fn new(request: &'a AtomicBool, finished: &'a AtomicBool) -> Self {
+        Self {
+            request,
+            finished,
+            deadline: None,
+        }
+    }
+
+    fn with_timeout(self, timeout: Duration) -> Self {
+        Self {
+            deadline: Some(Instant::now() + timeout),
+            ..self
+        }
+    }
+
     pub fn check(&self) -> Result<()> {
         ensure!(
             !self.request.load(Ordering::Relaxed) && !self.finished.load(Ordering::Relaxed),
             "Cancelled"
         );
+        if self.deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(DocumentTimeout.into());
+        }
         Ok(())
     }
 }
@@ -565,14 +595,21 @@ impl Scanner {
         let matcher = &self.filter.matcher;
         if document {
             let pdf_lines = ext == "pdf" && lines.is_some();
+            let timeout = self.filter.access.document_timeout;
             let scan = |visit: &mut dyn FnMut(&str) -> bool| {
                 if isolated {
-                    worker::matches(&file, &ext, pdf_lines, cancel, visit)
-                } else if ext == "pdf" {
-                    pdf::matches(&file, pdf_lines, cancel, visit)
-                } else {
-                    office::matches(&file, &ext, cancel, visit)
+                    return worker::matches(&file, &ext, pdf_lines, cancel, timeout, visit);
                 }
+                // Small documents keep the in-process fast path. Library calls
+                // can only be interrupted at the reader's cancellation checks.
+                let timed = cancel.with_timeout(timeout);
+                let result = if ext == "pdf" {
+                    pdf::matches(&file, pdf_lines, &timed, visit)
+                } else {
+                    office::matches(&file, &ext, &timed, visit)
+                };
+                timed.check()?;
+                result
             };
             let visit = |lines: &mut Option<&mut Lines<'_>>, text: &[u8]| {
                 lines
@@ -593,12 +630,7 @@ impl Scanner {
             let Some(stamp) = cache::file_stamp(&file) else {
                 return scan(&mut |s| visit(&mut lines, s.as_bytes()));
             };
-            let mut key = crate::index::raw(p.as_os_str());
-            if ext == "pdf" {
-                // Version 2 decodes CJK fonts. The odd-length suffix also keeps
-                // both PDF text variants distinct from raw UTF-16 path keys.
-                key.extend_from_slice(&[0, 2, u8::from(pdf_lines)]);
-            }
+            let key = document_key(p, &ext, pdf_lines);
             if let Ok(Some(matched)) =
                 cache.lookup(&key, &stamp, cancel, |text| visit(&mut lines, text))
             {
@@ -676,6 +708,43 @@ impl Scanner {
     }
 }
 
+fn document_key(path: &Path, ext: &str, pdf_lines: bool) -> Vec<u8> {
+    // The path already identifies the format. An odd-length suffix separates
+    // these keys from legacy UTF-16 paths. Preserve the existing PDF v2 keys.
+    let version = match ext {
+        "pdf" => 2, // CJK font decoding
+        "doc" => 1,
+        "docx" | "docm" => 1,
+        "xls" => 1,
+        "xlsx" | "xlsm" => 1,
+        "ppt" => 1,
+        "pptx" | "pptm" => 1,
+        "hwp" => 1,
+        "hwpx" => 1,
+        "odt" | "ods" | "odp" => 1,
+        "rtf" => 1,
+        _ => unreachable!("unsupported document format"),
+    };
+    let mut key = crate::index::raw(path.as_os_str());
+    key.extend_from_slice(&[0, version, u8::from(pdf_lines)]);
+    key
+}
+
+#[test]
+fn every_document_format_has_a_versioned_text_key() {
+    for ext in OFFICE.split_whitespace().chain(["pdf"]) {
+        let path = std::path::PathBuf::from(format!("sample.{ext}"));
+        let raw = crate::index::raw(path.as_os_str());
+        let key = document_key(&path, ext, false);
+        assert_eq!(&key[..raw.len()], raw);
+        assert_eq!(key.len(), raw.len() + 3);
+        if ext == "pdf" {
+            assert_eq!(&key[raw.len()..], [0, 2, 0]);
+            assert_ne!(key, document_key(&path, ext, true));
+        }
+    }
+}
+
 pub fn run_worker(ext: &str) -> Result<()> {
     worker::run(ext)
 }
@@ -692,10 +761,7 @@ mod tests {
         std::fs::write(&path, "first line\nERROR 42\nlast line\n").unwrap();
         let request = AtomicBool::new(false);
         let finished = AtomicBool::new(false);
-        let cancel = Cancellation {
-            request: &request,
-            finished: &finished,
-        };
+        let cancel = Cancellation::new(&request, &finished);
         let matches = |pattern: &str, case: bool, word: bool| {
             let mut scanner = Filter::rg(pattern, case, word, 0).unwrap().scanner();
             scanner.matches(&path, false, &cancel).unwrap()
