@@ -67,12 +67,17 @@ Keep **rsl.exe** next to **RSeekLite.exe**. The CLI uses the same index and sett
 .\rsl.exe --content '^(ERROR|WARN)\b' --rg --ext log
 .\rsl.exe 'ERROR [0-9]+' --ext log
 .\rsl.exe -s 'Foo' src tests -g '*.rs'
+Get-Content .\server.log | .\rsl.exe '^ERROR'
+.\rsl.exe -q 'TODO' src
+$LASTEXITCODE
 .\rsl.exe 'timeout' --folder 'D:\Projects' -C 2 -g '*.log' -g '!debug.log'
 ```
 
 Add `--rg` to a `--content` search for ripgrep-style line output. The pattern is a regular expression by default; use `-F` or `--fixed-strings` to match a literal string. A bare pattern is shorthand, so `rsl 'ERROR [0-9]+' --ext log` is the same as `rsl --content 'ERROR [0-9]+' --rg --ext log`.
 
-Line searches such as `rsl keyword` use the current folder by default. Pass one or more files or folders after the pattern to set the scope. Matching ignores case by default. Use `-s` for case-sensitive matching or `-S` for smart case.
+Line searches such as `rsl keyword` read piped or redirected text when available and otherwise search the current folder. Pass `.` to force a current-folder search or supply one or more files or folders after the pattern. Matching ignores case by default. Use `-s` for case-sensitive matching or `-S` for smart case.
+
+In `--rg` mode, including bare patterns, exit code `0` means a match, `1` means no match, and `2` means an error. Use `-q` or `--quiet` to stop at the first match and suppress standard output. Check `$LASTEXITCODE` in PowerShell.
 
 Outside the index, workers walk the folder in parallel and print each file's results as they finish. Use `-w` for whole words, `-l` for file paths, `-c` for counts, `-v` for nonmatching lines, and `-o` for individual matches. Choose surrounding lines with `-A`, `-B`, or `-C` and filter paths with `-g`. Use `--hidden` to include hidden entries and `--no-ignore` to disable ignore files.
 

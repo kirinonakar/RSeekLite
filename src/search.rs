@@ -130,6 +130,7 @@ pub struct Options {
 pub(crate) struct SearchStats {
     pub skipped: u64,
     pub timed_out: u64,
+    pub read_error: bool,
     pub mapped: bool,
 }
 
@@ -744,7 +745,7 @@ const MATCHED_DIRECTORY_PATHS: &str = "
         FROM t JOIN directories d ON d.parent=t.id
     )";
 
-fn order_by(sort: &str, descending: bool) -> Result<String> {
+pub(crate) fn order_by(sort: &str, descending: bool) -> Result<String> {
     let key = match sort {
         "" | "name" => "f.fold".into(),
         "path" => format!("{FULL_PATH} COLLATE NOCASE"),
@@ -1142,6 +1143,7 @@ pub(crate) fn stream_lines(
     plan: &Plan,
     cancel: Arc<AtomicBool>,
     limits: content::LineLimits,
+    order: BodyOrder,
     accept_path: &mut dyn FnMut(&std::path::Path, u32) -> bool,
     mut emit: impl FnMut(i64, content::LineMatches) -> Result<()>,
 ) -> Result<SearchStats> {
@@ -1151,7 +1153,7 @@ pub(crate) fn stream_lines(
         plan,
         cancel,
         None,
-        BodyOrder::Sorted,
+        order,
         Some(limits),
         accept_path,
         |id, lines| {
@@ -1237,6 +1239,7 @@ fn stream_results_filtered(
             Ok(None) => return Ok(true),
             Err(error) if !cancel.load(Ordering::Relaxed) => {
                 stats.skipped += 1;
+                stats.read_error |= error.is::<std::io::Error>();
                 stats.timed_out += u64::from(error.is::<content::DocumentTimeout>());
                 return Ok(true);
             }

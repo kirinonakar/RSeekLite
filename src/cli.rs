@@ -56,10 +56,10 @@ fn main() {
     // Some hosts restrict nested jobs. In that case still wait and forward stdio.
     let _job = supervise_children().ok();
     let code = match run() {
-        Ok(status) => status.code().unwrap_or(1),
+        Ok(status) => status.code().unwrap_or(2),
         Err(error) => {
             eprintln!("Could not run RSeekLite.exe next to rsl.exe: {error}");
-            1
+            2
         }
     };
     // Windows closes the job handle during exit, after this process has its exit code.

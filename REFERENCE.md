@@ -111,15 +111,25 @@ Run `rsl.exe` from CMD or PowerShell. It starts the copy of `RSeekLite.exe` alon
 .\rsl.exe --quit
 ```
 
-Pass `--diagnostics` to write a JSON object to stderr with `search_engine` (`mmap`, `sqlite` or `filesystem`), `first_match_ms` (null for no matches), `elapsed_ms`, `skipped_files`, `timed_out_files` and `skipped_directories`. The time includes opening the index or walking the folder, and writing results. Standard output retains the requested format.
+Pass `--diagnostics` to write a JSON object to stderr with `search_engine` (`mmap`, `sqlite`, `filesystem` or `stdin`), `first_match_ms` (null for no matches), `elapsed_ms`, `skipped_files`, `timed_out_files` and `skipped_directories`. The time includes opening the index or walking the folder, and writing results. Standard output retains the requested format.
 
 Indexed CLI searches read a transactionally consistent snapshot of the active database. Filename searches can use the saved search cache. By default, the CLI prints one full path per line. With `--json`, the output is a UTF-8 array. Each object contains an ID, filename, full path, directory flag, optional byte size and optional Unix modification timestamp. A `path_utf16` array is included for paths with unpaired UTF-16 surrogates. Pass `--case`, `--word`, `--regex`, or `--path` to change filename matching. Content searches default to `--types all`. Use `--types text`, `office`, or `pdf` to select a preset, or `--ext 'toml;json'` to choose extensions.
 
-Pass `--folder DIRECTORY` with `--search` or `--content` to restrict the search to a directory's descendants. The scope applies to every branch of an `OR` expression. Content searches default to the current directory. Use `--global` to search the whole index.
+Pass `--folder DIRECTORY` with `--search` or `--content` to restrict the search to a directory's descendants. The scope applies to every branch of an `OR` expression. File content searches default to the current directory. A standalone `--rg` pattern also accepts [standard input](#shell-pipelines-and-redirection). Use `--global` to search the whole index.
 
 Add `--rg` to a `--content` search to match a regular expression against each line. Matching ignores case by default like `--content`, and `--case` makes it case-sensitive; `--word` applies word boundaries. Add `-F` or `--fixed-strings` to treat the pattern as a literal string while keeping the same line output. Plain output prints each path once above its matching `line:text` rows and keeps 100 characters on either side of the match, marking omitted text with `...`. On a terminal it colors the path, line numbers, and matched text; `NO_COLOR` disables colors. `--json` adds `matches` with 1-based `line_number` and `text` to each file record. The matcher searches the full line and returns up to 256 KiB of its text; such lines end in `…` in plain output when the match window reaches their end and have `"truncated":true` in JSON. PDF matches carry a `page` number, and plain output labels them `page N:` instead of a line number, while Office line numbers refer to the extracted text. `--limit` counts files.
 
 Use `rsl PATTERN [PATH ...]` or `rsl --content PATTERN --rg [PATH ...]` to search one or more files or directories. For example, `rsl foo src/` searches the same directory as `rsl foo --folder src`. Quote paths containing spaces and put paths starting with a dash after `--`. The file limit and sort order apply across all inputs. Choose either explicit paths or `--global`.
+
+For `--rg` and bare patterns, check `$LASTEXITCODE` in PowerShell or `%ERRORLEVEL%` in CMD.
+
+| Code | Meaning |
+| --- | --- |
+| `0` | At least one match |
+| `1` | No matches, including an empty input or `--limit 0` |
+| `2` | Invalid arguments or pattern, missing path, read error, or parser timeout |
+
+A read error takes precedence over a match. With `-q` or `--quiet`, the first match ends the search with code `0` even if another input failed. Quiet mode suppresses all stdout, including `--json`, `-c` and `-l`. Errors and requested diagnostics still go to stderr. Without quiet mode, `--json` prints `[]` on a clean miss. Skipping unsupported formats does not by itself count as a read error. Searches without `--rg` retain the previous behavior of returning `0` for a successful empty result.
 
 The default is case-insensitive. Use `-s` (`--case-sensitive` or `--case`) to match case, `-i` (`--ignore-case`) to ignore case, or `-S` (`--smart-case`) to ignore case only when the pattern contains at least one literal and none of its literals are uppercase. For example, `foo\D` ignores case with `-S`, while `Foo` matches case. The last case flag wins.
 
@@ -139,7 +149,14 @@ Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Suppl
 
 ### Shell pipelines and redirection
 
+With no path, `rsl PATTERN` and `rsl --content PATTERN --rg` read text from a pipe or redirected file when available. Otherwise they search the current directory. Pass `-` as the sole input to read stdin explicitly. A file path, directory, `--folder`, `--global` or combined `--search` query selects file search even when stdin is redirected. Use `.` to search the current directory in a script that inherits a pipe.
+
+Stdin searches stream text without opening the index. Plain output contains the selected lines without headings or line numbers. Use `-c` for a single count, `-l` for `<stdin>` on a match, or `--json` for a `<stdin>` record with line numbers. File filters such as `-g` and `--ext` do not filter stdin.
+
 ```powershell
+Get-Content .\server.log | .\rsl.exe '^ERROR' -C 1
+'OK', 'WARN timeout' | .\rsl.exe -q 'timeout'
+$LASTEXITCODE
 .\rsl.exe --search 'ext:pdf' --json | ConvertFrom-Json | Select-Object -ExpandProperty path
 .\rsl.exe --search 'ext:pdf' --json > results.json
 .\rsl.exe --search 'ext:pdf' >> paths.txt 2> errors.txt
@@ -148,13 +165,14 @@ Settings and the generation pointer live under `%LOCALAPPDATA%\RSeekLite`. Suppl
 
 ```bat
 chcp 65001 >nul
+.\rsl.exe -c "ERROR" < server.log
 .\rsl.exe --search "ext:pdf" | findstr /i "report"
 .\rsl.exe --search "ext:pdf" --json > results.json
 .\rsl.exe --search "ext:pdf" >> paths.txt 2> errors.txt
 .\rsl.exe --status > status.log 2>&1
 ```
 
-RSeekLite writes UTF-8 to a pipe. In PowerShell sessions that use another console encoding, run `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` before piping filenames or JSON with non-ASCII text.
+RSeekLite writes UTF-8 to a pipe. To send non-ASCII text from Windows PowerShell, set `$OutputEncoding = [Text.UTF8Encoding]::new($false)` before the pipeline. In PowerShell sessions that use another console encoding, run `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` before piping filenames or JSON with non-ASCII text.
 
 ## NTFS indexing and the optional Windows service
 

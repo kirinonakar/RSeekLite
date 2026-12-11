@@ -4,18 +4,21 @@ use ignore::{IncrementalIgnore, WalkBuilder, WalkState, overrides::OverrideBuild
 use rusqlite::Connection;
 use std::{
     fs,
+    io::{self, Write},
     os::windows::fs::MetadataExt,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     thread,
+    time::Instant,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
-pub(crate) fn resolve_inputs(inputs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+pub(crate) fn resolve_inputs(inputs: Vec<PathBuf>) -> Result<(Vec<PathBuf>, bool)> {
     let mut roots = Vec::<PathBuf>::new();
+    let mut failed = false;
     for input in inputs {
         ensure!(!input.as_os_str().is_empty(), "Expected a search path");
         let path = std::path::absolute(input)?;
@@ -25,7 +28,14 @@ pub(crate) fn resolve_inputs(inputs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         {
             continue;
         }
-        let meta = fs::metadata(&path).with_context(|| format!("Open {}", path.display()))?;
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                eprintln!("Open {}: {error}", path.display());
+                failed = true;
+                continue;
+            }
+        };
         ensure!(
             meta.is_dir() || meta.is_file(),
             "Expected a file or directory: {}",
@@ -33,7 +43,7 @@ pub(crate) fn resolve_inputs(inputs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         );
         roots.push(path);
     }
-    Ok(roots)
+    Ok((roots, failed))
 }
 
 /// Inspect regex literals, including class ranges and escapes, so syntax such
@@ -96,6 +106,7 @@ pub(crate) struct Flags {
     pub after: Option<usize>,
     pub invert: bool,
     pub only_matching: bool,
+    pub quiet: bool,
     pub output: Output,
 }
 
@@ -107,12 +118,103 @@ pub(crate) enum Output {
     Count,
 }
 
+pub(crate) fn search_stdin(
+    filter: &content::Filter,
+    flags: &Flags,
+    limit: Option<u64>,
+    json: bool,
+    diagnostics: bool,
+) -> Result<i32> {
+    // Emit JSON incrementally, including when a pipe stays open indefinitely.
+    const HEADER: &[u8] = br#"[{"id":0,"name":"<stdin>","path":"<stdin>","directory":false,"size":null,"modified":null"#;
+    let started = Instant::now();
+    let mut first_match = None;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let limits = flags.limits();
+    let mut previous = None;
+    let mut emit = |lines: &[content::MatchLine]| -> Result<()> {
+        if diagnostics && first_match.is_none() {
+            first_match = Some(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        for line in lines {
+            if json {
+                if previous.is_none() {
+                    out.write_all(HEADER)?;
+                    out.write_all(br#","matches":["#)?;
+                } else {
+                    out.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut out, line)?;
+            } else {
+                if (limits.before > 0 || limits.after > 0)
+                    && previous.is_some_and(|n| line.line_number > n + 1)
+                {
+                    writeln!(out, "--")?;
+                }
+                let suffix = if line.truncated { "…" } else { "" };
+                writeln!(out, "{}{suffix}", line.text)?;
+            }
+            previous = Some(line.line_number);
+        }
+        if !lines.is_empty() {
+            out.flush()?;
+        }
+        Ok(())
+    };
+    let count = if limit == Some(0) {
+        0
+    } else {
+        filter
+            .stream_lines(io::stdin().lock(), limits, &mut emit)
+            .context("Search standard input")?
+    };
+    if !flags.quiet {
+        if count == 0 {
+            if json {
+                writeln!(out, "[]")?;
+            }
+        } else if json {
+            if flags.output == Output::Lines {
+                out.write_all(b"],\"matches_truncated\":false}]\n")?;
+            } else {
+                out.write_all(HEADER)?;
+                if flags.output == Output::Count {
+                    write!(out, r#","match_count":{count}"#)?;
+                }
+                out.write_all(b"}]\n")?;
+            }
+        } else {
+            match flags.output {
+                Output::Paths => writeln!(out, "<stdin>")?,
+                Output::Count => writeln!(out, "{count}")?,
+                Output::Lines => {}
+            }
+        }
+        out.flush()?;
+    }
+    if diagnostics {
+        crate::report_diagnostics("stdin", first_match, started, Default::default(), 0);
+    }
+    Ok(i32::from(count == 0))
+}
+
 pub(crate) fn attached_option(token: &str) -> Option<(&str, &str)> {
     let (flag, value) = token.split_at_checked(2)?;
     (matches!(flag, "-C" | "-A" | "-B" | "-g") && !value.is_empty()).then_some((flag, value))
 }
 
 impl Flags {
+    pub fn validate_stdin(&self, sort: &str) -> Result<()> {
+        // File filters don't exclude stdin, but invalid options are still errors.
+        if !self.globs.is_empty() {
+            self.walker(Path::new("."))?;
+        }
+        if !sort.is_empty() && sort != "relevance" {
+            search::order_by(sort, false)?;
+        }
+        Ok(())
+    }
+
     pub fn set_value(&mut self, flag: &str, value: &str) -> Result<()> {
         let count = || {
             value
@@ -140,10 +242,17 @@ impl Flags {
             || self.after.is_some()
             || self.invert
             || self.only_matching
+            || self.quiet
             || self.output != Output::Lines
     }
 
     pub fn limits(&self) -> content::LineLimits {
+        if self.quiet {
+            return content::LineLimits {
+                invert: self.invert,
+                ..content::LineLimits::FIRST_MATCH
+            };
+        }
         content::LineLimits {
             invert: self.invert,
             only_matching: self.only_matching,
@@ -357,11 +466,13 @@ pub(crate) fn stream(
     let cancel = content::Cancellation::new(&stopped, &stopped);
     let skipped = AtomicU64::new(0);
     let timed_out = AtomicU64::new(0);
+    let read_error = AtomicBool::new(false);
     let walk_errors = AtomicU64::new(0);
     thread::scope(|scope| {
         let (stopped, filter, skipped, timed_out, walk_errors) =
             (&stopped, &filter, &skipped, &timed_out, &walk_errors);
         let types = &types;
+        let read_error = &read_error;
         let walk = scope.spawn(move || {
             for mut walker in walkers {
                 if stopped.load(Relaxed) {
@@ -402,6 +513,9 @@ pub(crate) fn stream(
                             Ok(_) => {}
                             Err(error) if !stopped.load(Relaxed) => {
                                 skipped.fetch_add(1, Relaxed);
+                                if error.is::<std::io::Error>() {
+                                    read_error.store(true, Relaxed);
+                                }
                                 timed_out.fetch_add(
                                     u64::from(error.is::<content::DocumentTimeout>()),
                                     Relaxed,
@@ -443,6 +557,7 @@ pub(crate) fn stream(
         search::SearchStats {
             skipped: skipped.load(Relaxed),
             timed_out: timed_out.load(Relaxed),
+            read_error: read_error.load(Relaxed),
             ..search::SearchStats::default()
         },
         walk_errors.load(Relaxed),

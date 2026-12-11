@@ -335,7 +335,14 @@ pub(super) struct Buffers {
     decoded: Vec<u8>,
 }
 
-fn read_block(file: &mut File, sample: &mut Vec<u8>) -> Result<bool> {
+fn read_block<const STREAM: bool>(file: &mut impl Read, sample: &mut Vec<u8>) -> Result<bool> {
+    if STREAM {
+        // A short pipe read is not EOF. Never wait for a full block after a complete line.
+        sample.resize(BLOCK, 0);
+        let n = file.read(sample)?;
+        sample.truncate(n);
+        return Ok(n == 0);
+    }
     sample.clear();
     Ok(file.take(BLOCK as u64).read_to_end(sample)? < BLOCK)
 }
@@ -343,12 +350,32 @@ fn read_block(file: &mut File, sample: &mut Vec<u8>) -> Result<bool> {
 impl Buffers {
     pub(super) fn scan(
         &mut self,
-        mut file: File,
+        file: File,
+        probe: bool,
+        cancel: &Cancellation<'_>,
+        chunk: impl FnMut(&[u8], bool) -> bool,
+    ) -> Result<bool> {
+        self.scan_reader::<false>(file, probe, cancel, chunk)
+    }
+
+    pub(super) fn scan_reader<const STREAM: bool>(
+        &mut self,
+        mut file: impl Read,
         mut probe: bool,
         cancel: &Cancellation<'_>,
         mut chunk: impl FnMut(&[u8], bool) -> bool,
     ) -> Result<bool> {
-        let mut whole = read_block(&mut file, &mut self.sample)?;
+        let mut whole = read_block::<STREAM>(&mut file, &mut self.sample)?;
+        if STREAM && matches!(self.sample.first(), Some(0xef | 0xff | 0xfe | 0)) {
+            // A pipe can split a byte order mark across writes.
+            let extra = 4usize.saturating_sub(self.sample.len());
+            if extra > 0 {
+                whole = (&mut file)
+                    .take(extra as u64)
+                    .read_to_end(&mut self.sample)?
+                    < extra;
+            }
+        }
         if probe && binary_signature(&self.sample) {
             return Ok(false);
         }
@@ -384,7 +411,7 @@ impl Buffers {
                     return Ok(true);
                 }
                 cancel.check()?;
-                whole = read_block(&mut file, &mut self.sample)?;
+                whole = read_block::<STREAM>(&mut file, &mut self.sample)?;
                 first = Encoding::ascii_valid_up_to(&self.sample);
             }
 
@@ -393,7 +420,7 @@ impl Buffers {
             }
             // A multibyte character may start at the very end of a read.
             let extra = LEGACY_SAMPLE.saturating_sub(self.sample.len() - first);
-            if !whole && extra != 0 {
+            if !STREAM && !whole && extra != 0 {
                 whole = (&mut file)
                     .take(extra as u64)
                     .read_to_end(&mut self.sample)?
@@ -431,7 +458,7 @@ impl Buffers {
                     offset += consumed;
                     continue;
                 }
-                whole = read_block(&mut file, &mut self.sample)?;
+                whole = read_block::<STREAM>(&mut file, &mut self.sample)?;
                 offset = 0;
             }
         }

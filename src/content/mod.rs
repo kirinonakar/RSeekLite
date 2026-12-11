@@ -250,6 +250,36 @@ impl Filter {
             read_buffers: encoding::Buffers::default(),
         }
     }
+
+    /// Deliver completed lines without retaining a pipeline's entire output.
+    pub(crate) fn stream_lines(
+        &self,
+        reader: impl std::io::Read,
+        limits: LineLimits,
+        mut emit: impl FnMut(&[MatchLine]) -> Result<()>,
+    ) -> Result<usize> {
+        let stop = AtomicBool::new(false);
+        let cancel = Cancellation::new(&stop, &stop);
+        let mut lines = Lines::new(self, &[], &cancel, limits, false)?;
+        let mut output = Ok(());
+        encoding::Buffers::default().scan_reader::<true>(
+            reader,
+            false,
+            &cancel,
+            |bytes, eof| {
+                let first = lines.matches.count == 0;
+                let done = lines.chunk(bytes, eof);
+                // Notify count-only and quiet callers once for first-match timing.
+                if !lines.matches.lines.is_empty() || (first && lines.matches.count > 0) {
+                    output = emit(&lines.matches.lines);
+                    lines.matches.lines.clear();
+                }
+                done || output.is_err()
+            },
+        )?;
+        output?;
+        Ok(lines.matches.count)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -340,7 +370,44 @@ const MAX_LINE_TEXT: usize = 256 << 10;
 const MAX_PENDING_LINE: usize = MAX_LINE_TEXT + 1;
 const LOOKBEHIND: usize = 4;
 
-impl Lines<'_> {
+impl<'a> Lines<'a> {
+    fn new(
+        filter: &'a Filter,
+        alternatives: &'a [Filter],
+        cancel: &'a Cancellation<'a>,
+        limits: LineLimits,
+        pages: bool,
+    ) -> Result<Self> {
+        let streams = std::iter::once(filter)
+            .chain(alternatives)
+            .map(|filter| Ok(stream_regex::StreamMatch::new(filter.line_pattern()?)))
+            .collect::<Result<Vec<_>>>()?;
+        let lookahead = streams
+            .iter()
+            .map(|stream| stream.pattern.lookahead())
+            .max()
+            .unwrap_or(5);
+        Ok(Self {
+            matches: LineMatches::default(),
+            limits,
+            number: 0,
+            page: 1,
+            pages,
+            bytes: 0,
+            cancel,
+            matcher: &filter.matcher,
+            alternatives,
+            pending: Vec::new(),
+            after_cr: false,
+            long_line: None,
+            streams,
+            lookahead,
+            window_start: 0,
+            before: VecDeque::new(),
+            after: 0,
+        })
+    }
+
     fn reset(&mut self) {
         self.matches = LineMatches::default();
         self.number = 0;
@@ -662,38 +729,11 @@ impl Scanner {
     ) -> Result<LineMatches> {
         cancel.check()?;
         let filter = self.filter.clone();
-        let streams = std::iter::once(&filter)
-            .chain(alternatives)
-            .map(|filter| Ok(stream_regex::StreamMatch::new(filter.line_pattern()?)))
-            .collect::<Result<Vec<_>>>()?;
-        let lookahead = streams
-            .iter()
-            .map(|stream| stream.pattern.lookahead())
-            .max()
-            .unwrap_or(5);
         let pages = p
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
-        let mut lines = Lines {
-            matches: LineMatches::default(),
-            limits,
-            number: 0,
-            page: 1,
-            pages,
-            bytes: 0,
-            cancel,
-            matcher: &filter.matcher,
-            alternatives,
-            pending: Vec::new(),
-            after_cr: false,
-            long_line: None,
-            streams,
-            lookahead,
-            window_start: 0,
-            before: VecDeque::new(),
-            after: 0,
-        };
+        let mut lines = Lines::new(&filter, alternatives, cancel, limits, pages)?;
         let result = self.scan(p, exclude_hidden, cancel, Some(&mut lines), narrowed);
         cancel.check()?;
         result?;

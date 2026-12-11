@@ -21,7 +21,7 @@ use std::{
     sync::Arc,
 };
 use windows_sys::Win32::{
-    Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
+    Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, GetFileType},
     System::Console::*,
     UI::WindowsAndMessaging::*,
 };
@@ -30,8 +30,8 @@ rsl [--tray | --ui] [--data-dir DIRECTORY]
 rsl --search-folder DIRECTORY  Open the search window scoped to a folder
 rsl --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--diagnostics] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
 rsl --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
-rsl --content TEXT [--rg [-F] [-w] [-l|-c] [-v] [-o] [-C NUM] [-A NUM] [-B NUM] [-g GLOB ...] [--hidden] [--no-ignore]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json] [--diagnostics]
-rsl TEXT [PATH ...] [-i|-s|-S]       Same as --content TEXT --rg [PATH ...]
+rsl --content TEXT [--rg [-q] [-F] [-w] [-l|-c] [-v] [-o] [-C NUM] [-A NUM] [-B NUM] [-g GLOB ...] [--hidden] [--no-ignore]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json] [--diagnostics]
+rsl TEXT [PATH ...] [-i|-s|-S] [-q]  Same as --content TEXT --rg [PATH ...]
 rsl --install-service | --uninstall-service
 rsl --indexer                  One-shot elevated NTFS indexing
 rsl --service                  Service Control Manager entry point
@@ -69,7 +69,10 @@ Use --content TEXT for a literal search inside files.
 Content searches use --types all by default and stay inside the current directory.
 Add --global to search the whole index, or pass --folder DIRECTORY to search another directory.
 Add --rg to search each line with a regular expression and print each path above its numbered matching lines.
-Pass one or more directories or files after the pattern. Without a path, search the current folder.
+Pass files or directories after the pattern, or - to search standard input.
+Without a path, rg mode searches piped or redirected input, otherwise the current folder.
+Use -q or --quiet to stop at the first match without writing to stdout.
+rg exit codes are 0 for a match, 1 for no match, and 2 for an error.
 Scoped --rg searches walk folders outside the index in parallel.
 Pass --hidden to include hidden entries and --no-ignore to disable ignore files.
 Pass -w for whole words, -v for nonmatching lines, or -o for individual matches.
@@ -82,16 +85,7 @@ PDF matches show page numbers instead of line numbers.
 On a terminal, rg output colors the path, line numbers, and matched text.
 rg mode ignores case by default like --content. Use -s or --case-sensitive to match case.
 Use -S or --smart-case to match case when the pattern contains uppercase literals.";
-fn run(mut args: Vec<OsString>) -> Result<()> {
-    // Set the portable data root before starting any threads.
-    if let Some(i) = args.iter().position(|v| v == "--data-dir") {
-        ensure!(i + 1 < args.len(), "Expected a data directory");
-        let p = std::path::absolute(PathBuf::from(&args[i + 1]))?;
-        unsafe {
-            std::env::set_var("RSEEKLITE_HOME", p);
-        }
-        args.drain(i..i + 2);
-    }
+fn normalize_search_args(args: &mut Vec<OsString>) {
     // Accept rg options before the pattern as well as after it.
     let mut leading = 0;
     while leading < args.len() {
@@ -104,6 +98,8 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 "-F"
                 | "--fixed-strings"
                 | "--rg"
+                | "-q"
+                | "--quiet"
                 | "-i"
                 | "--ignore-case"
                 | "--case"
@@ -158,7 +154,11 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
         .is_some_and(|first| !first.is_empty() && !first.starts_with('-'));
     if shorthand {
         args.insert(0, "--content".into());
+        args.insert(2, "--rg".into());
     }
+}
+
+fn run(args: &[OsString]) -> Result<i32> {
     let cmd = args.first().and_then(|a| a.to_str()).unwrap_or("");
     if !matches!(
         cmd,
@@ -171,6 +171,8 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             | "--help"
             | "-h"
             | "--licenses"
+            | "--content"
+            | "--search"
     ) {
         index::temp_dir()?;
     }
@@ -188,7 +190,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
         "--indexer" => {
             if tray::signal("fast")? {
                 println!("NTFS indexing requested from the running tray host.");
-                return Ok(());
+                return Ok(0);
             }
             let _broker = if ntfs::service::elevated()? {
                 ntfs::restricted_helper()?;
@@ -219,12 +221,12 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 "Start the search UI as a standard user."
             );
             if cmd == "--search-folder" {
-                let [_, folder] = args.as_slice() else {
+                let [_, folder] = args else {
                     bail!("--search-folder requires one directory");
                 };
                 let folder = std::path::absolute(folder)?;
                 tray::queue_folder(&index::scratch()?, &folder)?;
-                return tray::run(true);
+                return tray::run(true).map(|()| 0);
             }
             let c = config::Config::load()?;
             tray::run(cmd == "--ui" || (cmd.is_empty() && !c.start_hidden))?
@@ -304,7 +306,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             }
             if args.len() == 1 && tray::signal("rebuild")? {
                 println!("{}", serde_json::json!({"queued":true}));
-                return Ok(());
+                return Ok(0);
             }
             let n = index::rebuild(&c, method, |_| {})?;
             watcher::status("Ready");
@@ -350,7 +352,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 ..Default::default()
             };
             let mut has_content = cmd == "--content";
-            let mut rg = shorthand;
+            let mut rg = false;
             let mut flags = rg_cli::Flags::default();
             let mut inputs = Vec::new();
             let mut fixed = false;
@@ -359,7 +361,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 body.text = first_arg.to_string();
             }
             let mut opt = search::Options::default();
-            let mut limit = None;
+            let mut limit: Option<u64> = None;
             let mut json = false;
             let mut diagnostics = false;
             let mut global = false;
@@ -414,6 +416,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     }
                     "-l" | "--files-with-matches" => flags.output = rg_cli::Output::Paths,
                     "-c" | "--count" => flags.output = rg_cli::Output::Count,
+                    "-q" | "--quiet" => flags.quiet = true,
                     "-v" | "--invert-match" => flags.invert = true,
                     "-o" | "--only-matching" => flags.only_matching = true,
                     "--no-ignore" => flags.no_ignore = true,
@@ -448,6 +451,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                         inputs.extend(rest.map(PathBuf::from));
                         break;
                     }
+                    "-" => inputs.push(PathBuf::from(k)),
                     _ if !k.as_encoded_bytes().starts_with(b"-") => inputs.push(PathBuf::from(k)),
                     _ => bail!("Unknown search option: {k:?}"),
                 }
@@ -461,6 +465,33 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 !global || (opt.folder.is_none() && inputs.is_empty()),
                 "--global cannot be combined with --folder or positional paths"
             );
+            if smart_case {
+                opt.case = rg_cli::smart_case(&body.text, fixed)?;
+            }
+            body.rg_case = (rg && !fixed).then_some(opt.case);
+            if flags.quiet {
+                limit = Some(limit.unwrap_or(1).min(1));
+            }
+            let stdin = inputs.iter().any(|p| p == Path::new("-"));
+            if stdin
+                || (rg
+                    && cmd == "--content"
+                    && !global
+                    && opt.folder.is_none()
+                    && inputs.is_empty()
+                    && redirected_stdin())
+            {
+                ensure!(
+                    cmd == "--content" && opt.folder.is_none() && inputs.len() <= 1,
+                    "Standard input requires a standalone pattern without file paths or --search"
+                );
+                body.scope()?;
+                flags.validate_stdin(&opt.sort)?;
+                let filter = body.filter(opt.case, opt.word, 0)?;
+                return rg_cli::search_stdin(&filter, &flags, limit, json, diagnostics);
+            }
+            index::temp_dir()?;
+            let mut input_error = false;
             if rg && let Some(folder) = &opt.folder {
                 ensure!(folder.is_dir(), "{} is not a directory", folder.display());
             }
@@ -468,7 +499,10 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 if let Some(folder) = &opt.folder {
                     inputs.insert(0, folder.clone());
                 }
-                inputs = rg_cli::resolve_inputs(inputs)?;
+                (inputs, input_error) = rg_cli::resolve_inputs(inputs)?;
+                if inputs.is_empty() {
+                    return Ok(2);
+                }
                 opt.folder = inputs.first().cloned();
             }
             if has_content && !global && opt.folder.is_none() {
@@ -482,23 +516,11 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             {
                 inputs.push(folder.clone());
             }
-            // Rg mode shares --content's case default so both modes return the same files.
-            if smart_case {
-                opt.case = rg_cli::smart_case(&body.text, fixed)?;
-            }
-            let rg_case = opt.case;
-            let matcher = (rg && !json)
-                .then(|| {
-                    if fixed {
-                        content::Filter::new(&body.text, rg_case, opt.word, 0)
-                    } else {
-                        content::Filter::rg(&body.text, rg_case, opt.word, 0)
-                    }
-                })
+            let matcher = (rg && !json && !flags.quiet)
+                .then(|| body.filter(opt.case, opt.word, 0))
                 .transpose()?;
             let color = matcher.is_some() && color_stdout();
             if has_content {
-                body.rg_case = (rg && !fixed).then_some(rg_case);
                 opt.content = Some(search::ContentSearch::Preset(body));
             }
             let c = config::Config::load()?;
@@ -529,7 +551,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
             };
             let limits = flags.limits();
             let mut w = io::BufWriter::new(io::stdout().lock());
-            let mut first = true;
+            let mut matched = false;
             let mut first_match = None;
             let mut emit = |path: &Path,
                             hit: Option<&search::Hit>,
@@ -538,9 +560,13 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 if diagnostics && first_match.is_none() {
                     first_match = Some(started.elapsed().as_secs_f64() * 1000.0);
                 }
+                if flags.quiet {
+                    matched = true;
+                    return Ok(());
+                }
                 if json {
                     let h = hit.context("Missing file metadata")?;
-                    w.write_all(if first { b"[" } else { b"," })?;
+                    w.write_all(if matched { b"," } else { b"[" })?;
                     let value = match flags.output {
                         rg_cli::Output::Paths => h.json(),
                         rg_cli::Output::Count => {
@@ -557,7 +583,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                             writeln!(w, "{}:{}", path.display(), lines.count)?
                         }
                         (Some(lines), rg_cli::Output::Lines) => {
-                            if !first {
+                            if matched {
                                 w.write_all(b"\n")?;
                             }
                             write_matches(&mut w, path, lines, matcher.as_ref(), color, limits)?;
@@ -568,7 +594,7 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                 if direct {
                     w.flush()?;
                 }
-                first = false;
+                matched = true;
                 Ok(())
             };
             let (stats, skipped_dirs) =
@@ -612,6 +638,9 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     let cancel = Arc::default();
                     let mut parents = HashMap::new();
                     let mut indexed_hit = |id, lines| {
+                        if flags.quiet {
+                            return emit(Path::new(""), None, lines);
+                        }
                         if parents.len() >= 1024 {
                             parents.clear();
                         }
@@ -642,6 +671,11 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                                 &plan,
                                 cancel,
                                 limits,
+                                if flags.quiet {
+                                    search::BodyOrder::Completion
+                                } else {
+                                    search::BodyOrder::Sorted
+                                },
                                 &mut |path, attr| {
                                     paths.as_mut().is_none_or(|paths| paths.accepts(path, attr))
                                 },
@@ -653,22 +687,13 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     };
                     (stats, skipped_dirs)
                 };
-            if json {
-                w.write_all(if first { b"[]\n" } else { b"]\n" })?
+            if json && !flags.quiet {
+                w.write_all(if matched { b"]\n" } else { b"[]\n" })?
             }
             w.flush()?;
             if diagnostics {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({
-                        "search_engine": if direct { "filesystem" } else { stats.engine() },
-                        "first_match_ms": first_match,
-                        "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
-                        "skipped_files": stats.skipped,
-                        "timed_out_files": stats.timed_out,
-                        "skipped_directories": skipped_dirs,
-                    })
-                );
+                let engine = if direct { "filesystem" } else { stats.engine() };
+                report_diagnostics(engine, first_match, started, stats, skipped_dirs);
             } else {
                 let other = stats.skipped - stats.timed_out;
                 if other > 0 {
@@ -681,10 +706,46 @@ fn run(mut args: Vec<OsString>) -> Result<()> {
                     eprintln!("Skipped {skipped_dirs} unreadable directories");
                 }
             }
+            if rg {
+                let failed =
+                    input_error || stats.read_error || stats.timed_out > 0 || skipped_dirs > 0;
+                if failed && !(flags.quiet && matched) {
+                    return Ok(2);
+                }
+                return Ok(i32::from(!matched));
+            }
         }
         _ => bail!("Unknown option. {HELP}"),
     }
-    Ok(())
+    Ok(0)
+}
+
+fn report_diagnostics(
+    engine: &str,
+    first_match: Option<f64>,
+    started: std::time::Instant,
+    stats: search::SearchStats,
+    skipped_dirs: u64,
+) {
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "search_engine": engine,
+            "first_match_ms": first_match,
+            "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+            "skipped_files": stats.skipped,
+            "timed_out_files": stats.timed_out,
+            "skipped_directories": skipped_dirs,
+        })
+    );
+}
+
+fn redirected_stdin() -> bool {
+    // NUL is a character device. Many launchers inherit it without piping any input.
+    matches!(
+        unsafe { GetFileType(GetStdHandle(STD_INPUT_HANDLE)) },
+        FILE_TYPE_PIPE | FILE_TYPE_DISK
+    )
 }
 
 const MATCH_CONTEXT: usize = 100;
@@ -836,11 +897,14 @@ fn attach_cli_console() {
 }
 
 pub fn launch() {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [command, ext] = args.as_slice()
         && command == "--document-worker"
     {
-        if ext.to_str().is_none_or(|ext| content::run_worker(ext).is_err()) {
+        if ext
+            .to_str()
+            .is_none_or(|ext| content::run_worker(ext).is_err())
+        {
             std::process::exit(1);
         }
         return;
@@ -858,22 +922,50 @@ pub fn launch() {
     if !gui {
         attach_cli_console();
     }
-    if let Err(e) = run(args) {
-        let msg = format!("{e:#}");
-        if gui {
-            unsafe {
-                MessageBoxW(
-                    std::ptr::null_mut(),
-                    tray::wide(&msg).as_ptr(),
-                    tray::wide("RSeekLite").as_ptr(),
-                    MB_ICONERROR,
-                );
-            }
-        } else {
-            eprintln!("{msg}");
+    let profile = args.iter().position(|v| v == "--data-dir").map(|i| {
+        args.drain(i..(i + 2).min(args.len()))
+            .nth(1)
+            .context("Expected a data directory")
+    });
+    normalize_search_args(&mut args);
+    let execute = || -> Result<i32> {
+        // Set the portable data root before starting any threads.
+        if let Some(dir) = profile.transpose()? {
+            let path = std::path::absolute(dir)?;
+            unsafe { std::env::set_var("RSEEKLITE_HOME", path) };
         }
-        std::process::exit(1);
+        run(&args)
+    };
+    let e = match execute() {
+        Ok(0) => return,
+        Ok(code) => std::process::exit(code),
+        Err(error) => error,
+    };
+    let msg = format!("{e:#}");
+    if gui {
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                tray::wide(&msg).as_ptr(),
+                tray::wide("RSeekLite").as_ptr(),
+                MB_ICONERROR,
+            );
+        }
+    } else {
+        eprintln!("{msg}");
     }
+    // The pattern itself can be the literal "--rg".
+    let rg = match args.first().and_then(|arg| arg.to_str()) {
+        Some("--content" | "--search") => args
+            .iter()
+            .skip(2)
+            .take_while(|k| *k != "--")
+            .any(|k| k == "--rg"),
+        _ => args
+            .iter()
+            .any(|k| k == "--rg" || k == "-q" || k == "--quiet"),
+    };
+    std::process::exit(if rg { 2 } else { 1 });
 }
 
 #[cfg(test)]

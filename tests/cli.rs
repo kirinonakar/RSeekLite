@@ -906,6 +906,170 @@ fn mcp_rg_defaults_to_case_insensitive_and_supports_fixed_strings() {
 }
 
 #[test]
+fn rg_exit_codes_and_quiet_apply_to_files_and_indexed_searches() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let home = temp.path().join("data");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file.txt"), "hello\n").unwrap();
+    for indexed in [false, true] {
+        if indexed {
+            ok(&home, &["--reindex", "--root", "."]);
+        }
+        for (args, code) in [
+            (&["-q", "hello"][..], 0),
+            (
+                &["--quiet", "--content", "HELLO", "--rg", "-c", "--json"],
+                0,
+            ),
+            (&["hello", "--quiet", "--sort", "name", "-l"], 0),
+            (&["-q", "hello", "-v"], 1),
+            (&["hello", "-q", "--limit", "0"], 1),
+            (&["missing", "--quiet", "--json"], 1),
+            (&["missing"], 1),
+            (&["--content", "missing", "--rg"], 1),
+            (&["[", "-q"], 2),
+            (&["--content", "[", "--rg", "--json"], 2),
+            (&["hello", "--limit", "invalid"], 2),
+            (&["hello", "missing.txt"], 2),
+            (&["-q", "hello", "missing.txt", "file.txt"], 0),
+            (&["-q", "missing", "missing.txt", "file.txt"], 2),
+        ] {
+            let result = cli(&home, args);
+            assert_eq!(result.status.code(), Some(code), "{args:?} {result:?}");
+            assert!(result.stdout.is_empty(), "{args:?} {result:?}");
+            if code == 2 {
+                assert!(!result.stderr.is_empty(), "{args:?}");
+            }
+        }
+        let partial = cli(&home, &["hello", "missing.txt", "file.txt"]);
+        assert_eq!(partial.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&partial.stdout).contains("1:hello"));
+        let miss = cli(&home, &["missing", "--json"]);
+        assert_eq!(miss.status.code(), Some(1));
+        assert_eq!(miss.stdout, b"[]\n");
+        let _locked = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(root.join("file.txt"))
+            .unwrap();
+        let unreadable = cli(&home, &["hello", "-q"]);
+        assert_eq!(unreadable.status.code(), Some(2), "{unreadable:?}");
+        assert!(unreadable.stdout.is_empty());
+        assert!(!unreadable.stderr.is_empty());
+    }
+    for command in ["--content", "--search"] {
+        assert_eq!(
+            ok(&home, &[command, "missing", "--json"]),
+            serde_json::json!([])
+        );
+    }
+    assert_eq!(
+        cli(&home, &["--content", "hello", "-q"]).status.code(),
+        Some(1)
+    );
+}
+
+#[test]
+fn rg_searches_stdin_without_an_index_and_respects_explicit_paths() {
+    use std::{io::Write, process::Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("data");
+    fs::write(temp.path().join("file.txt"), "only on disk").unwrap();
+    let pipe = |args: &[&str], input: &[u8]| {
+        let mut child = Command::new(CLI_EXE)
+            .current_dir(temp.path())
+            .env("RSEEKLITE_HOME", &home)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let input = "before\r\n한글 foo Foo\rafter\nskip\nFOO".as_bytes();
+    let matched = pipe(&["-w", "foo"], input);
+    assert_eq!(matched.status.code(), Some(0), "{matched:?}");
+    assert_eq!(matched.stdout, "한글 foo Foo\nFOO\n".as_bytes());
+    assert_eq!(
+        pipe(&["--content", "foo", "--rg", "-", "-o", "-c"], input).stdout,
+        b"3\n"
+    );
+    assert_eq!(pipe(&["foo", "-l"], input).stdout, b"<stdin>\n");
+    let json = pipe(&["-S", "Foo", "-C1", "--json", "--diagnostics"], input);
+    let hits: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(hits[0]["path"], "<stdin>");
+    assert_eq!(
+        hits[0]["matches"],
+        serde_json::json!([
+            {"line_number":1,"text":"before","context":true},
+            {"line_number":2,"text":"한글 foo Foo"},
+            {"line_number":3,"text":"after","context":true}
+        ])
+    );
+    let diagnostics: serde_json::Value = serde_json::from_slice(&json.stderr).unwrap();
+    assert_eq!(diagnostics["search_engine"], "stdin");
+    let mut utf16 = vec![0xff, 0xfe];
+    utf16.extend("한글\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+    assert_eq!(pipe(&["^한글$"], &utf16).stdout, "한글\n".as_bytes());
+    for bytes in [input, b""] {
+        let absent = pipe(&["disk", "--json"], bytes);
+        assert_eq!(absent.status.code(), Some(1));
+        assert_eq!(absent.stdout, b"[]\n");
+    }
+    let quiet = pipe(&["foo", "--quiet", "--json", "-v"], input);
+    assert_eq!(quiet.status.code(), Some(0));
+    assert!(quiet.stdout.is_empty());
+    assert_eq!(pipe(&["-q", "missing"], input).status.code(), Some(1));
+    assert_eq!(pipe(&["-q", "["], input).status.code(), Some(2));
+    assert_eq!(pipe(&["foo", "-g", "["], input).status.code(), Some(2));
+    assert_eq!(
+        pipe(&["foo", "--sort", "bad"], input).status.code(),
+        Some(2)
+    );
+    let count = pipe(&["foo", "--count", "--json"], input);
+    let hits: serde_json::Value = serde_json::from_slice(&count.stdout).unwrap();
+    assert_eq!(hits[0]["match_count"], 2);
+    assert!(!home.exists());
+    for args in [&["disk", "file.txt"][..], &["disk", "--folder", "."]] {
+        assert_eq!(pipe(args, input).status.code(), Some(0));
+    }
+}
+
+#[test]
+fn rg_quiet_exits_before_the_pipe_is_closed() {
+    use std::{io::Write, process::Stdio};
+
+    let mut child = Command::new(CLI_EXE)
+        .args(["-q", "^한글$"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut writer = child.stdin.take().unwrap();
+    writer.write_all("한글\n".as_bytes()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            drop(writer);
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("quiet search waited for EOF");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert!(result.stdout.is_empty());
+}
+
+#[test]
 fn rg_walks_unindexed_folders_and_leaves_the_saved_index_unchanged() {
     let (temp, root, home) = fixture();
     fs::write(root.join("indexed.txt"), "needle").unwrap();
@@ -1206,7 +1370,9 @@ fn rg_word_paths_counts_inversion_only_matching_and_asymmetric_context() {
             ok(&home, &["foo", "-v", "-l", "--json"])[0]["name"],
             "data.txt"
         );
-        assert_eq!(plain(&["foo", "-l", "--limit", "0"]), "");
+        let empty = cli(&home, &["foo", "-l", "--limit", "0"]);
+        assert_eq!(empty.status.code(), Some(1));
+        assert!(empty.stdout.is_empty());
     }
 }
 
@@ -1419,9 +1585,14 @@ fn rg_fixed_strings_searches_literally() {
         long["matches"],
         json!([{"line_number":3,"text":"ERROR 42"}])
     );
-    assert!(hit(&["--content", "error 42", "--rg", "-F", "--case", "--json"]).is_none());
+    let miss = cli(
+        &home,
+        &["--content", "error 42", "--rg", "-F", "--case", "--json"],
+    );
+    assert_eq!(miss.status.code(), Some(1));
+    assert_eq!(miss.stdout, b"[]\n");
     let bracket = cli(&home, &["--content", "[", "--rg", "-F", "--json"]);
-    assert!(bracket.status.success());
+    assert_eq!(bracket.status.code(), Some(1));
     assert_eq!(String::from_utf8(bracket.stdout).unwrap().trim(), "[]");
 }
 #[test]
@@ -1609,10 +1780,16 @@ fn rg_streams_overlong_lines_and_preserves_regex_boundaries() {
     ok(&home, &["--reindex"]);
 
     let search = |pattern| {
-        ok(
+        let output = cli(
             &home,
             &["--content", pattern, "--rg", "--ext", "json", "--json"],
-        )
+        );
+        let hits: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(hits.as_array().unwrap().is_empty()))
+        );
+        hits
     };
     let result = search(r"^BEGIN .*한글 marker.* END$|^last END$");
     let lines = result[0]["matches"].as_array().unwrap();
