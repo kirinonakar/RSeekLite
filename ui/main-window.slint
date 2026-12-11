@@ -4,6 +4,7 @@ import { SettingLabel, SettingsAction, SettingsForm, SettingsTabs } from "settin
 
 export struct FileRow {
     name:string, path:string, size:string, date:string, icon:image, selected:bool,
+    name-bidi:bool, path-bidi:bool,
     file-index:int, expandable:bool, expanded:bool, preview:bool, preview-text:string,
 }
 export struct StickyPreview { row: FileRow, first: int, next: int }
@@ -76,11 +77,12 @@ component HelpRow inherits HorizontalLayout {
 
 component ElidedText inherits Text {
     in property <bool> show-tooltip: true;
+    in property <string> warning;
     in property <length> visible-width: self.width;
     overflow: elide;
-    if root.show-tooltip && root.preferred-width > root.visible-width: Tooltip {
+    if root.show-tooltip && (root.warning != "" || root.preferred-width > root.visible-width): Tooltip {
         Rectangle {
-            width: min(root.preferred-width + 18px, 520px);
+            width: min(max(root.preferred-width + 18px, root.warning != "" ? 360px : 0px), 520px);
             background: Palette.alternate-background;
             border-radius: 4px;
             border-width: 1px;
@@ -88,10 +90,25 @@ component ElidedText inherits Text {
             VerticalLayout {
                 padding-left: 9px; padding-right: 9px;
                 padding-top: 6px; padding-bottom: 6px;
+                if root.warning != "": Text {
+                    text: root.warning; color: SearchPalette.orange; font-weight: 600; wrap: word-wrap;
+                }
                 Text { text: root.text; wrap: char-wrap; color: Palette.foreground; }
             }
         }
     }
+}
+
+component BidiBadge inherits Rectangle {
+    in property <string> warning;
+    width: 16px; height: 16px;
+    border-radius: 8px;
+    background: SearchPalette.orange;
+    Text {
+        text: "!"; color: SearchPalette.surface; font-weight: 700; font-size: 13px;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    Tooltip { text: @markdown("\{root.warning}"); }
 }
 
 component PreviewTooltip inherits Rectangle {
@@ -246,6 +263,18 @@ export component MainWindow inherits Window {
     in property <string> repository-url;
     in property <string> search-folder;
     out property <bool> ko: language==1 || (language==0 && system-ko);
+    pure function bidi-warning(row: FileRow) -> string {
+        if row.name-bidi && row.path-bidi {
+            return root.ko ? "경고: 파일명과 경로에 유니코드 방향 제어 문자가 포함되어 있습니다."
+                : "Warning: The filename and path contain Unicode bidirectional controls.";
+        }
+        if row.name-bidi {
+            return root.ko ? "경고: 파일명에 유니코드 방향 제어 문자가 포함되어 있습니다."
+                : "Warning: The filename contains Unicode bidirectional controls.";
+        }
+        return row.path-bidi ? (root.ko ? "경고: 경로에 유니코드 방향 제어 문자가 포함되어 있습니다."
+            : "Warning: The path contains Unicode bidirectional controls.") : "";
+    }
     out property <color> canvas-color:SearchPalette.canvas;
     out property <length> results-top:results.absolute-position.y;
     private property <bool> compact: root.width < 850px;
@@ -726,6 +755,7 @@ export component MainWindow inherits Window {
                                 private property <bool> selected: !row.preview && (root.plain-selection ? root.current == row.file-index : row.selected);
                                 accessible-role: list-item;
                                 accessible-label: row.preview ? row.preview-text : row.name;
+                                accessible-description: root.bidi-warning(row);
                                 Rectangle {
                                     x: 3px; y: 1px;
                                     width: max(0px, parent.width - 6px);
@@ -787,11 +817,17 @@ export component MainWindow inherits Window {
                                         visible: col.shown;
                                         width: col.shown ? col.width : 0px;
                                         clip: true;
-                                        if j == 0: Image {
+                                        private property <string> warning: j == 0 || (j == 1 && row.path-bidi)
+                                            ? root.bidi-warning(row) : "";
+                                        if self.warning != "": BidiBadge {
+                                            x: j == 0 && row.expandable ? 31px : 12px;
+                                            warning: parent.warning;
+                                        }
+                                        if j == 0 && self.warning == "": Image {
                                             x: row.expandable ? 31px : 12px; width: 16px; height: 16px;
                                             source: row.icon; image-fit: contain;
                                         }
-                                        if j == 1: Glyph {
+                                        if j == 1 && self.warning == "": Glyph {
                                             x: 12px; y: (parent.height - self.height) / 2; width: 15px; height: 15px;
                                             glyph: SearchGlyph.folder; ink: SearchPalette.muted;
                                         }
@@ -804,7 +840,8 @@ export component MainWindow inherits Window {
                                             visible-width: max(0px, min(self.absolute-position.x + self.width, view.absolute-position.x + view.visible-width)
                                                 - max(self.absolute-position.x, view.absolute-position.x));
                                             show-tooltip: j <= 1 && col.shown;
-                                            color: j == 0 ? SearchPalette.ink : SearchPalette.muted;
+                                            warning: parent.warning;
+                                            color: self.warning != "" ? SearchPalette.orange : j == 0 ? SearchPalette.ink : SearchPalette.muted;
                                             text: j == 0 ? row.name : j == 1 ? row.path : j == 2 ? row.size : row.date;
                                         }
                                     }
@@ -858,11 +895,14 @@ export component MainWindow inherits Window {
                             visible: view.content-y + root.sticky-preview.first * root.row-height < 0px;
                             background: SearchPalette.surface;
                             Rectangle { y: parent.height - 1px; height: 1px; background: SearchPalette.line; }
-                            Image { x: 31px; width: 16px; height: 16px; source: root.sticky-preview.row.icon; image-fit: contain; }
+                            private property <string> warning: root.bidi-warning(root.sticky-preview.row);
+                            if self.warning != "": BidiBadge { x: 31px; warning: parent.warning; }
+                            if self.warning == "": Image { x: 31px; width: 16px; height: 16px; source: root.sticky-preview.row.icon; image-fit: contain; }
                             ElidedText {
                                 x: 55px; width: max(0px, parent.width - self.x - 12px); height: parent.height;
                                 text: root.sticky-preview.row.name;
-                                color: SearchPalette.ink;
+                                warning: parent.warning;
+                                color: self.warning != "" ? SearchPalette.orange : SearchPalette.ink;
                                 font-weight: 600;
                                 vertical-alignment: center;
                             }

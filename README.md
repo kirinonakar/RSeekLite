@@ -23,6 +23,8 @@ RSeekLite is a lightweight Windows app for finding files by name, path, or conte
 
 To search inside files, turn on **File contents**, enter a word or phrase, and expand a result to see matching lines. The **Match case**, **Whole word**, and **Regex** options apply to the content query as well. Scanned PDFs need a text layer added by OCR.
 
+Search results, tooltips, and matching lines show Unicode direction controls as labels such as `[RLO]` (right-to-left override). An orange **!** marks a filename or path that contains a control. Hover over it for details. Opening, copying, and exporting results still use the original names and paths.
+
 To search within a folder, use **Search in folder…**. To launch a scoped search directly from Explorer, enable **Add File Explorer context menu** under **Tools → Settings → Behavior**, save, and choose **Search with RSeekLite** from a folder’s context menu. On Windows 11, check **Show more options** if needed.
 
 ## Search examples

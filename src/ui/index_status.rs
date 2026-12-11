@@ -1,5 +1,6 @@
 use super::{
     State,
+    bidi::visible_bidi,
     search_session::{has_file_search, schedule_refresh},
     state,
 };
@@ -125,7 +126,7 @@ fn engine_text(w: &MainWindow, v: &str) {
     } else {
         v.into()
     };
-    w.set_engine_status(msg.into());
+    w.set_engine_status(visible_bidi(&msg).as_ref().into());
 }
 
 pub(super) fn load_engine_status(w: &MainWindow) -> Result<()> {

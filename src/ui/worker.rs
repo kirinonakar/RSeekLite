@@ -567,7 +567,9 @@ pub(super) fn worker(
             _ => match task(&db, &spool.file, n, req, &mut icons, generation, &cancel) {
                 Ok(true) => {}
                 Ok(false) => break,
-                Err(e) => post(generation, move |_, w| w.set_status(e.to_string().into())),
+                Err(e) => post(generation, move |_, w| {
+                    w.set_status(localized_error(w, &e).into())
+                }),
             },
         }
     }

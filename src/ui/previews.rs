@@ -1,4 +1,4 @@
-use super::{State, state};
+use super::{State, bidi::visible_bidi, state};
 use crate::{
     MainWindow, StickyPreview,
     content::{LineLimits, LineMatches},
@@ -27,7 +27,8 @@ fn preview_text(result: Result<LineMatches>, ko: bool) -> Vec<SharedString> {
                         Some(page) => format!("page {page}"),
                         None => line.line_number.to_string(),
                     };
-                    format!("{at}: {}{suffix}", line.text.replace('\t', "    ")).into()
+                    let text = visible_bidi(&line.text);
+                    format!("{at}: {}{suffix}", text.replace('\t', "    ")).into()
                 })
                 .collect::<Vec<_>>();
             if result.truncated {
@@ -205,5 +206,29 @@ fn spawn_preview(s: &State, w: &MainWindow, hit: Hit, cancel: Arc<AtomicBool>) {
         s.preview_workers.set(s.preview_workers.get() - 1);
         s.rows
             .finish_preview(hit.id, &cancel, preview_text(Err(error.into()), w.get_ko()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::MatchLine;
+
+    #[test]
+    fn matching_lines_reveal_controls_and_keep_location_and_truncation() {
+        let matches = LineMatches {
+            lines: vec![MatchLine {
+                line_number: 7,
+                page: None,
+                text: "문서\tphoto\u{202E}gnp.exe\u{202C}".into(),
+                is_context: false,
+                truncated: true,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            preview_text(Ok(matches), true)[0],
+            "7: 문서    photo[RLO]gnp.exe[PDF]…"
+        );
     }
 }

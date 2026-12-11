@@ -1,5 +1,7 @@
 use super::{
-    State, error,
+    State,
+    bidi::visible_bidi,
+    error,
     search_session::{SearchMode, start_search},
     state, strings,
 };
@@ -91,7 +93,7 @@ pub(super) fn set_search_folder(s: &State, w: &MainWindow, folder: Option<PathBu
     let label = folder
         .as_deref()
         .map_or_else(SharedString::default, |path| {
-            path.to_string_lossy().as_ref().into()
+            visible_bidi(&path.to_string_lossy()).as_ref().into()
         });
     w.set_search_folder(label);
     s.search_folder.replace(folder);
@@ -167,7 +169,7 @@ pub(super) fn set_saved_filters(w: &MainWindow, filters: &[SavedFilter], choice:
     let ko = w.get_ko();
     let labels: Vec<_> = filters
         .iter()
-        .map(|filter| saved_filter_label(filter, ko))
+        .map(|filter| visible_bidi(&saved_filter_label(filter, ko)).into_owned())
         .collect();
     w.set_saved(strings(
         if ko {

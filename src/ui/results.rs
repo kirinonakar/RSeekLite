@@ -1,10 +1,11 @@
 mod preview_rows;
 
 use self::preview_rows::{PreviewRow, Previews};
-use super::worker::ResultRequest;
+use super::{bidi::visible_bidi, worker::ResultRequest};
 use crate::{FileRow, search::Hit};
 use slint::{Image, Model, ModelNotify, ModelTracker, Rgba8Pixel, SharedPixelBuffer};
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
@@ -195,15 +196,14 @@ impl Rows {
             .into_iter()
             .map(|d| {
                 let h = d.hit;
+                let name = visible_bidi(&h.name);
+                let parent = h.path.parent().unwrap_or(&h.path).to_string_lossy();
+                let path = visible_bidi(&parent);
                 let row = FileRow {
-                    name: h.name.clone().into(),
-                    path: h
-                        .path
-                        .parent()
-                        .unwrap_or(&h.path)
-                        .to_string_lossy()
-                        .as_ref()
-                        .into(),
+                    name: name.as_ref().into(),
+                    path: path.as_ref().into(),
+                    name_bidi: matches!(name, Cow::Owned(_)),
+                    path_bidi: matches!(path, Cow::Owned(_)),
                     size: h
                         .size
                         .map(|n| {
@@ -349,6 +349,49 @@ impl Model for Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bidi_warnings_follow_displayed_fields_and_preserve_native_hits() {
+        let cases = [
+            ("photo\u{202E}gnp.exe", "photo[RLO]gnp.exe"),
+            ("photo[RLO]gnp.exe", "photo[RLO]gnp.exe"),
+        ];
+        for (name, shown_name) in cases {
+            for (folder, shown_folder) in [
+                ("C:\\문서\u{2067}abc\u{2069}", "C:\\문서[RLI]abc[PDI]"),
+                ("C:\\문서", "C:\\문서"),
+            ] {
+                let path = std::path::Path::new(folder).join(name);
+                let hit = Hit {
+                    id: 1,
+                    name: name.into(),
+                    native: path.as_os_str().to_owned(),
+                    path,
+                    directory: false,
+                    size: None,
+                    modified: None,
+                };
+                let rows = Rows::new();
+                rows.set_preview_enabled(true);
+                rows.size(1);
+                rows.page(
+                    0,
+                    vec![PageData {
+                        hit: hit.clone(),
+                        pixels: None,
+                    }],
+                );
+                rows.open_preview(0, hit.id, "Loading".into());
+                for row in [rows.row_data(0).unwrap(), rows.sticky_preview(1).row] {
+                    assert_eq!(row.name, shown_name);
+                    assert_eq!(row.path, shown_folder);
+                    assert_eq!(row.name_bidi, name != shown_name);
+                    assert_eq!(row.path_bidi, folder != shown_folder);
+                }
+                assert!(rows.selected(0).unwrap() == hit);
+            }
+        }
+    }
 
     #[test]
     fn filtering_replaces_the_result_count_and_first_page() {

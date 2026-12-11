@@ -1,4 +1,5 @@
 mod actions;
+mod bidi;
 mod index_status;
 mod previews;
 mod results;
@@ -74,8 +75,9 @@ fn post(generation: u64, cb: impl FnOnce(&State, &MainWindow) + Send + 'static) 
 }
 fn localized_error(w: &MainWindow, e: &anyhow::Error) -> String {
     let msg = format!("{e:#}");
+    let msg = bidi::visible_bidi(&msg);
     if !w.get_ko() {
-        return msg;
+        return msg.into_owned();
     }
     for (en, ko) in [
         ("Select a loaded result", "검색 결과를 선택하세요"),
