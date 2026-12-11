@@ -121,15 +121,25 @@ Add `--rg` to a `--content` search to match a regular expression against each li
 
 Use `rsl PATTERN [PATH ...]` or `rsl --content PATTERN --rg [PATH ...]` to search one or more files or directories. For example, `rsl foo src/` searches the same directory as `rsl foo --folder src`. Quote paths containing spaces and put paths starting with a dash after `--`. The file limit and sort order apply across all inputs. Choose either explicit paths or `--global`.
 
-For `--rg` and bare patterns, check `$LASTEXITCODE` in PowerShell or `%ERRORLEVEL%` in CMD.
+For all searches (`--search`, `--content`, `--rg` and bare patterns), check `$LASTEXITCODE` in PowerShell or `%ERRORLEVEL%` in CMD.
 
 | Code | Meaning |
 | --- | --- |
 | `0` | At least one match |
-| `1` | No matches, including an empty input or `--limit 0` |
+| `1` | No matches, including empty stdin or `--limit 0` |
 | `2` | Invalid arguments or pattern, missing path, read error, or parser timeout |
 
-A read error takes precedence over a match. With `-q` or `--quiet`, the first match ends the search with code `0` even if another input failed. Quiet mode suppresses all stdout, including `--json`, `-c` and `-l`. Errors and requested diagnostics still go to stderr. Without quiet mode, `--json` prints `[]` on a clean miss. Skipping unsupported formats does not by itself count as a read error. Searches without `--rg` retain the previous behavior of returning `0` for a successful empty result.
+When launching a separate `powershell.exe -Command` or `pwsh -Command` process, end the command with `exit $LASTEXITCODE` to pass the exact status to the caller. Otherwise the shell can return `1` for both a miss and an error.
+
+```powershell
+pwsh -NoProfile -Command 'rsl.exe --search "[" --regex; exit $LASTEXITCODE'
+```
+
+A read error takes precedence over a match. With `-q` or `--quiet`, the first match ends the search with code `0` even if another input failed. Quiet mode suppresses all stdout, including `--json`, `-c` and `-l`. Errors and requested diagnostics still go to stderr. Without quiet mode, `--json` prints `[]` on a clean miss. Skipping unsupported formats does not by itself count as a read error. Scripts that previously expected `0` for empty `--search` or `--content` results should now handle `1` as a normal miss.
+
+In `--rg` mode, an implicit current-directory search exits with `2` when no files qualify for scanning. For example, if no Markdown files exist, `rsl foo -g '*.md'` exits with `2`. Passing an explicit path such as `rsl foo . -g '*.md'` gives `1` for the same empty selection.
+
+Use `--search QUERY --regex` for a filename regex or `--content PATTERN --regex` for a line regex with file-level output. When combining `--search` and `--content`, `--regex` applies to the filename query. Add `--rg` to interpret the content pattern as a regex and return matching lines.
 
 The default is case-insensitive. Use `-s` (`--case-sensitive` or `--case`) to match case, `-i` (`--ignore-case`) to ignore case, or `-S` (`--smart-case`) to ignore case only when the pattern contains at least one literal and none of its literals are uppercase. For example, `foo\D` ignores case with `-S`, while `Foo` matches case. The last case flag wins.
 

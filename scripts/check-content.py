@@ -11,7 +11,12 @@ exe = Path(sys.argv[1] if len(sys.argv)>1 else "target/x86_64-pc-windows-msvc/re
 with tempfile.TemporaryDirectory() as t:
     base=Path(t); root=base/"files"; root.mkdir()
     def run(*args):
-        return subprocess.run([exe,*args,"--data-dir",base/"state"],capture_output=True,check=True).stdout
+        result = subprocess.run([exe, *args, "--data-dir", base/"state"], cwd=root, capture_output=True)
+        if args[0] == "--content" and result.returncode == 1:
+            assert json.loads(result.stdout) == []
+        else:
+            result.check_returncode()
+        return result.stdout
     examples=[
         ("utf-8","한글 검색 본문","txt"),("utf-8-sig","한글 검색 본문","txt"),
         ("utf-16","한글 검색 본문","md"),("utf-32","한글 검색 본문","log"),

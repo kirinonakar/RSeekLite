@@ -68,7 +68,10 @@ def compare(base, directories, files_per_directory, everything, es, rseek):
                 order = commands if run % 2 else reversed(commands)
                 for tool, command in order:
                     start = time.perf_counter()
-                    output = subprocess.check_output(command, timeout=60)
+                    result = subprocess.run(command, timeout=60, stdout=subprocess.PIPE)
+                    if tool != "RSeekLite" or expected or result.returncode != 1:
+                        result.check_returncode()
+                    output = result.stdout
                     elapsed = (time.perf_counter() - start) * 1000
                     if sorted(output.splitlines()) != expected:
                         raise RuntimeError(f"{tool} returned unexpected paths for {query!r}")

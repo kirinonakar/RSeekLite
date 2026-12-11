@@ -128,6 +128,7 @@ pub struct Options {
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SearchStats {
+    pub searched: bool,
     pub skipped: u64,
     pub timed_out: u64,
     pub read_error: bool,
@@ -1234,6 +1235,7 @@ fn stream_results_filtered(
         let Some((id, matched)) = event else {
             return Ok(true);
         };
+        stats.searched = true;
         let lines = match matched {
             Ok(Some(lines)) => lines,
             Ok(None) => return Ok(true),

@@ -54,7 +54,10 @@ with tempfile.TemporaryDirectory(prefix="rseek-measure-") as temp, args.out.open
             (folder / f"보고서-report-{n}.txt").touch()
     env = dict(os.environ, RSEEKLITE_HOME=str(base / "data"))
     def cli(*cmd, timeout=30):
-        return subprocess.check_output([exe, *map(str, cmd)], env=env, timeout=timeout)
+        result = subprocess.run([exe, *map(str, cmd)], env=env, timeout=timeout, stdout=subprocess.PIPE)
+        if cmd[0] != "--search" or result.returncode != 1:
+            result.check_returncode()
+        return result.stdout
     before = time.perf_counter()
     result = json.loads(cli("--reindex", "--root", root))
     record(stage="real_index", files=result["indexed"], ms=(time.perf_counter()-before)*1000)

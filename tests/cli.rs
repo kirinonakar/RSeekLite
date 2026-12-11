@@ -36,8 +36,16 @@ fn cli(home: &Path, args: &[&str]) -> Output {
 }
 fn ok(home: &Path, args: &[&str]) -> serde_json::Value {
     let o = cli(home, args);
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    serde_json::from_slice(&o.stdout).unwrap()
+    let result: serde_json::Value = serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|error| panic!("{args:?}: {error}, {o:?}"));
+    let empty_search = result.as_array().is_some_and(Vec::is_empty);
+    assert_eq!(
+        o.status.code(),
+        Some(i32::from(empty_search)),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    result
 }
 fn payload(response: &serde_json::Value) -> serde_json::Value {
     serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap()
@@ -143,7 +151,7 @@ fn cmd_redirects_all_standard_streams() {
     let output = cmd(
         r#".\rsl.exe --search ext:pdf --tray > "%RSEEKLITE_PIPE_DIR%\empty.txt" 2> "%RSEEKLITE_PIPE_DIR%\stderr.txt""#,
     );
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     assert_eq!(fs::metadata(dir.join("empty.txt")).unwrap().len(), 0);
     assert!(
         fs::read_to_string(dir.join("stderr.txt"))
@@ -151,7 +159,7 @@ fn cmd_redirects_all_standard_streams() {
             .contains("Unknown search option")
     );
     let output = cmd(r#".\rsl.exe --search > "%RSEEKLITE_PIPE_DIR%\merged.txt" 2>&1"#);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     assert!(output.stderr.is_empty());
     assert!(
         fs::read_to_string(dir.join("merged.txt"))
@@ -187,13 +195,19 @@ fn powershell_redirects_standard_output_and_errors() {
         if ($LASTEXITCODE -ne 0) { throw 'Appending results failed' }
         $ErrorActionPreference = 'Continue'
         $stdout = .\rsl.exe --search ext:pdf --tray 2> $stderr
-        if ($LASTEXITCODE -ne 1 -or $stdout -or !(Select-String -Quiet -LiteralPath $stderr -Pattern 'Unknown search option')) {
+        if ($LASTEXITCODE -ne 2 -or $stdout -or !(Select-String -Quiet -LiteralPath $stderr -Pattern 'Unknown search option')) {
             throw 'Redirecting stderr failed'
         }
         .\rsl.exe --search 2>&1 > $merged
-        if ($LASTEXITCODE -ne 1 -or !(Select-String -Quiet -LiteralPath $merged -Pattern 'Expected a search expression')) {
+        if ($LASTEXITCODE -ne 2 -or !(Select-String -Quiet -LiteralPath $merged -Pattern 'Expected a search expression')) {
             throw 'Merging stderr failed'
         }
+        .\rsl.exe --search '[' --regex 2> $stderr
+        if ($LASTEXITCODE -ne 2 -or !(Select-String -Quiet -LiteralPath $stderr -Pattern 'regex parse error')) {
+            throw 'Invalid regex must report an error'
+        }
+        .\rsl.exe --search '^no-such-file$' --regex
+        if ($LASTEXITCODE -ne 1) { throw 'Expected a clean miss' }
         $reply = Get-Content -LiteralPath (Join-Path $env:RSEEKLITE_PIPE_DIR 'request.jsonl') | .\rsl.exe --mcp | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or $reply.id -ne 1 -or $reply.result.protocolVersion -ne '2025-11-25') {
             throw 'Piping stdin failed'
@@ -906,6 +920,50 @@ fn mcp_rg_defaults_to_case_insensitive_and_supports_fixed_strings() {
 }
 
 #[test]
+fn cli_distinguishes_invalid_regex_and_usage_errors_from_clean_misses() {
+    let (_temp, _root, home) = fixture();
+    for args in [
+        &["["][..],
+        &["--search", "[", "--regex"],
+        &["--search", "regex:("],
+        &["--regex", "--search", "[", "--json"],
+        &["--content", "[", "--regex"],
+        &["--content", "[", "--rg", "-q"],
+        &["--search", "file:", "--content", "[", "--rg", "--json"],
+    ] {
+        let result = cli(&home, args);
+        assert_eq!(result.status.code(), Some(2), "{args:?} {result:?}");
+        assert!(result.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("regex parse error"),
+            "{args:?} {result:?}"
+        );
+    }
+    for args in [
+        &["--unknown", "abc"][..],
+        &["abc", "--unknown"],
+        &["-i"],
+        &["--content"],
+        &["--content", "abc", "--folder", "does-not-exist"],
+        &["--search", "notes", "--limit", "invalid"],
+    ] {
+        let result = cli(&home, args);
+        assert_eq!(result.status.code(), Some(2), "{args:?} {result:?}");
+        assert!(!result.stderr.is_empty());
+    }
+    for (command, hit) in [("--search", "^notes"), ("--content", "^a.c$")] {
+        assert_eq!(
+            cli(&home, &[command, hit, "--regex"]).status.code(),
+            Some(0)
+        );
+        let miss = cli(&home, &[command, "^unmatched$", "--regex"]);
+        assert_eq!(miss.status.code(), Some(1), "{miss:?}");
+        assert!(miss.stdout.is_empty());
+    }
+    assert_eq!(cli(&home, &["--content", "["]).status.code(), Some(1));
+}
+
+#[test]
 fn rg_exit_codes_and_quiet_apply_to_files_and_indexed_searches() {
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -929,6 +987,10 @@ fn rg_exit_codes_and_quiet_apply_to_files_and_indexed_searches() {
             (&["hello", "-q", "--limit", "0"], 1),
             (&["missing", "--quiet", "--json"], 1),
             (&["missing"], 1),
+            (&["missing", "-g", "*.md", "."], 1),
+            (&["missing", "-g", "*.md"], 2),
+            (&["missing", "-g", "*.md", "-q"], 2),
+            (&["missing", "-g", "*.md", "--sort", "name"], 2),
             (&["--content", "missing", "--rg"], 1),
             (&["[", "-q"], 2),
             (&["--content", "[", "--rg", "--json"], 2),
@@ -968,7 +1030,7 @@ fn rg_exit_codes_and_quiet_apply_to_files_and_indexed_searches() {
     }
     assert_eq!(
         cli(&home, &["--content", "hello", "-q"]).status.code(),
-        Some(1)
+        Some(2)
     );
 }
 
@@ -2121,6 +2183,14 @@ fn searches_legacy_hwp_paragraphs_tables_and_captions() {
 
     ok(&home, &["--reindex"]);
     let legacy = ["v2.00.HWP", "v2.10.HWP", "v3.00.HWP"];
+    // The isolated parser rejects the protected and truncated fixtures.
+    // Neither rejection should turn a successful search into an I/O error.
+    for (term, code) in [("Table caption", 0), ("absent", 1)] {
+        let result = cli(&home, &[term, "--ext", "hwp", "--diagnostics"]);
+        assert_eq!(result.status.code(), Some(code), "{result:?}");
+        let stats: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(stats["skipped_files"], 2);
+    }
     for (term, filter, value, expected) in [
         (
             "한글 검색",
@@ -2191,7 +2261,10 @@ fn query_language_and_unicode() {
             .collect::<Vec<_>>(),
         expected
     );
-    assert!(!cli(&home, &["--search", "[", "--regex"]).status.success());
+    assert_eq!(
+        cli(&home, &["--search", "[", "--regex"]).status.code(),
+        Some(2)
+    );
 }
 
 #[test]

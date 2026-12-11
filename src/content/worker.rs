@@ -31,6 +31,8 @@ pub(super) const ISOLATION_THRESHOLD: u64 = 32 << 20;
 const FRAME_LIMIT: usize = 128 << 20;
 const OUTPUT_LIMIT: usize = 256 << 20;
 const DONE: u32 = u32::MAX;
+// A format rejection is a skipped document, not a broken worker pipe.
+const UNSUPPORTED: u32 = u32::MAX - 1;
 const POLL: Duration = Duration::from_millis(20);
 
 pub(super) fn isolates(ext: &str, size: u64) -> bool {
@@ -226,6 +228,7 @@ fn read_frame(mut input: impl Read) -> Result<Option<String>> {
     if length == DONE {
         return Ok(None);
     }
+    ensure!(length != UNSUPPORTED, "Unsupported or malformed document");
     ensure!(
         length as usize <= FRAME_LIMIT,
         "Document text segment exceeds limit"
@@ -271,15 +274,28 @@ pub(super) fn run(ext: &str) -> Result<()> {
         failure = write.err();
         failure.is_some()
     };
-    if ext == "pdf" || pdf_lines {
-        pdf::matches_mapped(&file, pdf_lines, &cancel, visit)?;
+    let parsed = if ext == "pdf" || pdf_lines {
+        pdf::matches_mapped(&file, pdf_lines, &cancel, visit)
     } else {
-        office::matches(&file, ext, &cancel, visit)?;
-    }
+        office::matches(&file, ext, &cancel, visit)
+    };
     if let Some(error) = failure {
         return Err(error);
     }
-    output.write_all(&DONE.to_le_bytes())?;
+    let status = match parsed {
+        Ok(_) => DONE,
+        // Preserve OS read failures. Parsers also use io::Error for invalid
+        // container data and truncated records with no underlying OS error.
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.raw_os_error().is_some()) =>
+        {
+            return Err(error);
+        }
+        Err(_) => UNSUPPORTED,
+    };
+    output.write_all(&status.to_le_bytes())?;
     Ok(output.flush()?)
 }
 

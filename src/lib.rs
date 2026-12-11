@@ -30,7 +30,7 @@ rsl [--tray | --ui] [--data-dir DIRECTORY]
 rsl --search-folder DIRECTORY  Open the search window scoped to a folder
 rsl --search QUERY [--folder DIRECTORY] [--limit N] [--json] [--diagnostics] [--case] [--word] [--regex] [--path] [--sort name|path|size|date|relevance] [--desc]
 rsl --reindex [--root PATH ...] [--scan mft|directory] | --compact-index | --indexer | --status | --quit
-rsl --content TEXT [--rg [-q] [-F] [-w] [-l|-c] [-v] [-o] [-C NUM] [-A NUM] [-B NUM] [-g GLOB ...] [--hidden] [--no-ignore]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json] [--diagnostics]
+rsl --content TEXT [--regex] [--rg [-q] [-F] [-w] [-l|-c] [-v] [-o] [-C NUM] [-A NUM] [-B NUM] [-g GLOB ...] [--hidden] [--no-ignore]] [--ignore-case] [--word] [--global] [--folder DIRECTORY] [--types text|office|pdf|all] [--ext txt;md] [--limit N] [--json] [--diagnostics]
 rsl TEXT [PATH ...] [-i|-s|-S] [-q]  Same as --content TEXT --rg [PATH ...]
 rsl --install-service | --uninstall-service
 rsl --indexer                  One-shot elevated NTFS indexing
@@ -64,7 +64,7 @@ Search syntax (--search and the GUI search field)
   report <draft|final>       Group terms with < >. | is evaluated before spaces
   !draft  NOT draft          Excludes the term
   \"exact phrase\"             Double quotes keep words with spaces together
-Regex mode (--regex) treats the whole query as one regular expression.
+Regex mode (--regex) treats the search expression as a regular expression.
 Use --content TEXT for a literal search inside files.
 Content searches use --types all by default and stay inside the current directory.
 Add --global to search the whole index, or pass --folder DIRECTORY to search another directory.
@@ -72,7 +72,8 @@ Add --rg to search each line with a regular expression and print each path above
 Pass files or directories after the pattern, or - to search standard input.
 Without a path, rg mode searches piped or redirected input, otherwise the current folder.
 Use -q or --quiet to stop at the first match without writing to stdout.
-rg exit codes are 0 for a match, 1 for no match, and 2 for an error.
+Search exit codes are 0 for a match, 1 for no match, and 2 for an error.
+In rg mode, an implicit current-folder search with no files to scan exits with 2.
 Scoped --rg searches walk folders outside the index in parallel.
 Pass --hidden to include hidden entries and --no-ignore to disable ignore files.
 Pass -w for whole words, -v for nonmatching lines, or -o for individual matches.
@@ -98,6 +99,7 @@ fn normalize_search_args(args: &mut Vec<OsString>) {
                 "-F"
                 | "--fixed-strings"
                 | "--rg"
+                | "--regex"
                 | "-q"
                 | "--quiet"
                 | "-i"
@@ -158,7 +160,15 @@ fn normalize_search_args(args: &mut Vec<OsString>) {
     }
 }
 
-fn run(args: &[OsString]) -> Result<i32> {
+fn run(mut args: Vec<OsString>) -> Result<i32> {
+    // Set the portable data root before starting any threads.
+    if let Some(i) = args.iter().position(|v| v == "--data-dir") {
+        let dir = args.get(i + 1).context("Expected a data directory")?;
+        let path = std::path::absolute(dir)?;
+        unsafe { std::env::set_var("RSEEKLITE_HOME", path) };
+        args.drain(i..i + 2);
+    }
+    normalize_search_args(&mut args);
     let cmd = args.first().and_then(|a| a.to_str()).unwrap_or("");
     if !matches!(
         cmd,
@@ -221,7 +231,7 @@ fn run(args: &[OsString]) -> Result<i32> {
                 "Start the search UI as a standard user."
             );
             if cmd == "--search-folder" {
-                let [_, folder] = args else {
+                let [_, folder] = args.as_slice() else {
                     bail!("--search-folder requires one directory");
                 };
                 let folder = std::path::absolute(folder)?;
@@ -468,7 +478,9 @@ fn run(args: &[OsString]) -> Result<i32> {
             if smart_case {
                 opt.case = rg_cli::smart_case(&body.text, fixed)?;
             }
-            body.rg_case = (rg && !fixed).then_some(opt.case);
+            // With --search, --regex applies to the filename query only.
+            let content_regex = rg || (cmd == "--content" && opt.regex);
+            body.rg_case = (content_regex && !fixed).then_some(opt.case);
             if flags.quiet {
                 limit = Some(limit.unwrap_or(1).min(1));
             }
@@ -492,7 +504,7 @@ fn run(args: &[OsString]) -> Result<i32> {
             }
             index::temp_dir()?;
             let mut input_error = false;
-            if rg && let Some(folder) = &opt.folder {
+            if let Some(folder) = &opt.folder {
                 ensure!(folder.is_dir(), "{} is not a directory", folder.display());
             }
             if !inputs.is_empty() {
@@ -691,6 +703,13 @@ fn run(args: &[OsString]) -> Result<i32> {
                 w.write_all(if matched { b"]\n" } else { b"[]\n" })?
             }
             w.flush()?;
+            // rg distinguishes an implicit walk that found no searchable files
+            // from an explicit path (including ".") that yielded no matches.
+            let no_files = rg
+                && cmd == "--content"
+                && opt.folder_implicit
+                && limit != Some(0)
+                && !stats.searched;
             if diagnostics {
                 let engine = if direct { "filesystem" } else { stats.engine() };
                 report_diagnostics(engine, first_match, started, stats, skipped_dirs);
@@ -705,15 +724,15 @@ fn run(args: &[OsString]) -> Result<i32> {
                 if skipped_dirs > 0 {
                     eprintln!("Skipped {skipped_dirs} unreadable directories");
                 }
-            }
-            if rg {
-                let failed =
-                    input_error || stats.read_error || stats.timed_out > 0 || skipped_dirs > 0;
-                if failed && !(flags.quiet && matched) {
-                    return Ok(2);
+                if no_files && skipped_dirs == 0 {
+                    eprintln!("No files were searched. Check the current folder and file filters.");
                 }
-                return Ok(i32::from(!matched));
             }
+            let failed = input_error || stats.read_error || stats.timed_out > 0 || skipped_dirs > 0;
+            if no_files || (failed && !(flags.quiet && matched)) {
+                return Ok(2);
+            }
+            return Ok(i32::from(!matched));
         }
         _ => bail!("Unknown option. {HELP}"),
     }
@@ -897,7 +916,7 @@ fn attach_cli_console() {
 }
 
 pub fn launch() {
-    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [command, ext] = args.as_slice()
         && command == "--document-worker"
     {
@@ -922,21 +941,7 @@ pub fn launch() {
     if !gui {
         attach_cli_console();
     }
-    let profile = args.iter().position(|v| v == "--data-dir").map(|i| {
-        args.drain(i..(i + 2).min(args.len()))
-            .nth(1)
-            .context("Expected a data directory")
-    });
-    normalize_search_args(&mut args);
-    let execute = || -> Result<i32> {
-        // Set the portable data root before starting any threads.
-        if let Some(dir) = profile.transpose()? {
-            let path = std::path::absolute(dir)?;
-            unsafe { std::env::set_var("RSEEKLITE_HOME", path) };
-        }
-        run(&args)
-    };
-    let e = match execute() {
+    let e = match run(args) {
         Ok(0) => return,
         Ok(code) => std::process::exit(code),
         Err(error) => error,
@@ -954,18 +959,7 @@ pub fn launch() {
     } else {
         eprintln!("{msg}");
     }
-    // The pattern itself can be the literal "--rg".
-    let rg = match args.first().and_then(|arg| arg.to_str()) {
-        Some("--content" | "--search") => args
-            .iter()
-            .skip(2)
-            .take_while(|k| *k != "--")
-            .any(|k| k == "--rg"),
-        _ => args
-            .iter()
-            .any(|k| k == "--rg" || k == "-q" || k == "--quiet"),
-    };
-    std::process::exit(if rg { 2 } else { 1 });
+    std::process::exit(if gui { 1 } else { 2 });
 }
 
 #[cfg(test)]

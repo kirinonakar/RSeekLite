@@ -77,7 +77,7 @@ Add `--rg` to a `--content` search for ripgrep-style line output. The pattern is
 
 Line searches such as `rsl keyword` read piped or redirected text when available and otherwise search the current folder. Pass `.` to force a current-folder search or supply one or more files or folders after the pattern. Matching ignores case by default. Use `-s` for case-sensitive matching or `-S` for smart case.
 
-In `--rg` mode, including bare patterns, exit code `0` means a match, `1` means no match, and `2` means an error. Use `-q` or `--quiet` to stop at the first match and suppress standard output. Check `$LASTEXITCODE` in PowerShell.
+All CLI searches use exit code `0` for a match, `1` for no match, and `2` for an error, including an invalid regular expression. In `--rg` mode, an implicit current-folder search with no files to scan also exits with `2`. Use `-q` or `--quiet` to stop at the first match and suppress standard output. Check `$LASTEXITCODE` in PowerShell.
 
 Outside the index, workers walk the folder in parallel and print each file's results as they finish. Use `-w` for whole words, `-l` for file paths, `-c` for counts, `-v` for nonmatching lines, and `-o` for individual matches. Choose surrounding lines with `-A`, `-B`, or `-C` and filter paths with `-g`. Use `--hidden` to include hidden entries and `--no-ignore` to disable ignore files.
 

@@ -464,6 +464,7 @@ pub(crate) fn stream(
     let (send, receive) = crossbeam_channel::bounded(threads);
     let stopped = AtomicBool::new(false);
     let cancel = content::Cancellation::new(&stopped, &stopped);
+    let searched = AtomicBool::new(false);
     let skipped = AtomicU64::new(0);
     let timed_out = AtomicU64::new(0);
     let read_error = AtomicBool::new(false);
@@ -472,6 +473,7 @@ pub(crate) fn stream(
         let (stopped, filter, skipped, timed_out, walk_errors) =
             (&stopped, &filter, &skipped, &timed_out, &walk_errors);
         let types = &types;
+        let searched = &searched;
         let read_error = &read_error;
         let walk = scope.spawn(move || {
             for mut walker in walkers {
@@ -496,6 +498,9 @@ pub(crate) fn stream(
                             || !types.accepts(entry.path())
                         {
                             return WalkState::Continue;
+                        }
+                        if !searched.load(Relaxed) {
+                            searched.store(true, Relaxed);
                         }
                         let result = catch_unwind(AssertUnwindSafe(|| {
                             scanner.matching_lines(entry.path(), false, &cancel, limits, &[])
@@ -555,6 +560,7 @@ pub(crate) fn stream(
     })?;
     Ok((
         search::SearchStats {
+            searched: searched.load(Relaxed),
             skipped: skipped.load(Relaxed),
             timed_out: timed_out.load(Relaxed),
             read_error: read_error.load(Relaxed),
