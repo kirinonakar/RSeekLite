@@ -56,11 +56,16 @@ pub(crate) fn last_updated(home: &Path, database: &Path) -> Option<chrono::DateT
     Some(fs::metadata(database).ok()?.modified().ok()?.into())
 }
 pub fn refresh(db: &Connection, c: &Config, p: &Path) -> Result<()> {
+    refresh_with_hints(db, c, p, &mut [])
+}
+
+fn refresh_with_hints(db: &Connection, c: &Config, p: &Path, hints: &mut [i64]) -> Result<()> {
     if index::excluded(c, p) || !c.targets.iter().any(|r| index::within(p, r)) {
         return Ok(());
     }
-    let old = index::find(db, c, p)?;
     let is_root = c.targets.iter().any(|r| r == p);
+    let location = index::locate(db, c, p, hints)?;
+    let old = location.and_then(|(_, id)| id);
     let m = match fs::symlink_metadata(p) {
         Ok(m) => m,
         Err(e) if is_root && e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
@@ -81,15 +86,8 @@ pub fn refresh(db: &Connection, c: &Config, p: &Path) -> Result<()> {
         }
         return Ok(());
     }
-    let parent = if is_root {
-        0
-    } else {
-        let Some(dir) = p.parent() else { return Ok(()) };
-        let Some(parent) = index::find(db, c, dir)? else {
-            refresh(db, c, dir)?;
-            return Ok(());
-        };
-        parent
+    let Some((parent, _)) = location else {
+        return refresh_with_hints(db, c, p.parent().context("Missing parent")?, hints);
     };
     if let Some(id) = old {
         let (attr, size, mt, ct) = index::file_metadata(c, &m);
@@ -262,12 +260,17 @@ struct Pending {
 }
 
 const REFRESH_PERIOD: Duration = Duration::from_secs(300);
+const WRITER_IDLE: Duration = Duration::from_secs(2);
 const RETRY_SECONDS: [u64; 3] = [1, 5, 30];
 const MAX_PATHS: usize = 32768;
 
 impl Pending {
+    fn has_events(&self) -> bool {
+        !self.rescan.is_empty() || !self.paths.is_empty() || !self.moves.is_empty()
+    }
+
     fn next_wake(&self, periodic: Option<Instant>) -> Option<Instant> {
-        if !self.rescan.is_empty() || !self.paths.is_empty() || !self.moves.is_empty() {
+        if self.has_events() {
             return Some(Instant::now());
         }
         self.retries
@@ -393,6 +396,7 @@ fn apply_changes(
     paths: HashSet<PathBuf>,
     moves: Vec<(PathBuf, PathBuf)>,
     pending: &Mutex<Pending>,
+    hints: &mut [i64],
 ) -> Result<bool> {
     let before = db.total_changes();
     let mut tx = db.transaction()?;
@@ -404,7 +408,7 @@ fn apply_changes(
     let mut refresh_path = |path: &Path| -> Result<Option<io::Error>> {
         let before = tx.total_changes();
         let mut savepoint = tx.savepoint()?;
-        match refresh(&savepoint, c, path) {
+        match refresh_with_hints(&savepoint, c, path, hints) {
             Ok(()) => {
                 savepoint.commit()?;
                 changed |= tx.total_changes() != before;
@@ -467,7 +471,7 @@ fn flush_changes(db: &mut Connection, c: &Config, pending: &Mutex<Pending>) -> R
         // Finish the live batch we just took. A drive event may interrupt
         // background reconciliation, but must not discard pending file changes.
         let pause = BACKGROUND_PAUSE.take();
-        let changed = apply_changes(db, c, paths, moves, pending);
+        let changed = apply_changes(db, c, paths, moves, pending, &mut []);
         BACKGROUND_PAUSE.set(pause);
         if changed? {
             index_changed();
@@ -935,6 +939,7 @@ fn watch(
     let mut w = RecommendedWatcher::new(
         move |event: notify::Result<Event>| {
             let mut batch = batch.lock().unwrap();
+            let needs_wake = !batch.has_events();
             match event {
                 Ok(e) if !e.need_rescan() => {
                     let ignored = |path: &Path| {
@@ -943,7 +948,7 @@ fn watch(
                             || (matches!(e.kind, EventKind::Modify(kind) if !matches!(kind, ModifyKind::Name(_)))
                                 && index::runtime_directory(&exclusions, path))
                     };
-                    if matches!(e.kind, EventKind::Access(_)) || e.paths.iter().all(|path| ignored(path)) {
+                    if matches!(e.kind, EventKind::Access(_)) {
                         return;
                     }
                     if matches!(
@@ -951,6 +956,7 @@ fn watch(
                         EventKind::Modify(ModifyKind::Name(RenameMode::Both))
                     ) && e.paths.len() == 2
                         && batch.moves.len() < 8192
+                        && !e.paths.iter().all(|path| ignored(path))
                     {
                         batch.moves.push((e.paths[0].clone(), e.paths[1].clone()));
                     }
@@ -978,8 +984,9 @@ fn watch(
                     queue_rescan(&mut batch, &exclusions.targets, watch_id, paths);
                 }
             }
-            drop(batch);
-            let _ = send.try_send(Msg::Wake);
+            if needs_wake && batch.has_events() {
+                let _ = send.try_send(Msg::Wake);
+            }
         },
         notify::Config::default(),
     )?;
@@ -1117,6 +1124,9 @@ fn session(
     drop(_broker);
     let mut _preheat = if drive_pending() { None } else { crate::search_cache::preheat(c.clone()) };
     let mut next = (!periodic.is_empty()).then(|| Instant::now() + REFRESH_PERIOD);
+    let mut writer = index::LiveWriter::default();
+    let mut release_at = None;
+    let mut hints = [0; 1024];
     loop {
         if stopping() {
             return Ok(true);
@@ -1161,11 +1171,16 @@ fn session(
             continue;
         }
         let wake = pending.lock().unwrap().next_wake(next);
-        let first = if let Some(at) = wake {
+        let deadline = wake.into_iter().chain(release_at).min();
+        let first = if let Some(at) = deadline {
             rx.recv_timeout(at.saturating_duration_since(Instant::now()))
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
+        if periodic_due(release_at, Instant::now()) {
+            writer = index::LiveWriter::default();
+            release_at = None;
+        }
         match first {
             Ok(Msg::Rescan) => {
                 if offline(&c, &c.targets, &pending)? {
@@ -1176,6 +1191,8 @@ fn session(
                 }
             }
             Ok(Msg::Wake) if controls.drives.load(Ordering::Acquire) != 0 => continue,
+            // Releasing the idle connection alone needs no change batch.
+            Err(RecvTimeoutError::Timeout) if !periodic_due(wake, Instant::now()) => continue,
             Ok(Msg::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(false),
         }
@@ -1214,10 +1231,10 @@ fn session(
         paths.retain(|p| !rescan.iter().any(|r| index::within(p, r)));
         if !paths.is_empty() {
             let _lock = index::lock(&c)?;
-            let mut db = index::writer(&c)?;
-            if apply_changes(&mut db, &c, paths, moves, &pending)? {
+            if apply_changes(writer.get(&c)?, &c, paths, moves, &pending, &mut hints)? {
                 index_changed();
             }
+            release_at = Some(Instant::now() + WRITER_IDLE);
         }
         if !rescan.is_empty()
             && automatic_offline(&c, &rescan.into_iter().collect::<Vec<_>>(), &pending)?

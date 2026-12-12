@@ -9,7 +9,7 @@ use std::{
         fs::MetadataExt,
     },
     path::{Component, Path, PathBuf, Prefix},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod roots;
@@ -282,7 +282,11 @@ fn startup_rebuilds_only_for_a_usable_missing_usn_checkpoint() {
 }
 
 pub fn writer(c: &Config) -> Result<Connection> {
-    let db = Connection::open_with_flags(active(c)?, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    writer_at(c, &active(c)?)
+}
+
+fn writer_at(c: &Config, path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     tune(&db, c)?;
     if db.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))? == VERSION {
         enable_search_changes(&db)?;
@@ -292,6 +296,62 @@ pub fn writer(c: &Config) -> Result<Connection> {
         )?;
     }
     Ok(db)
+}
+
+// Keep prepared statements and WAL handles across nearby notification batches.
+// The writer lock and transaction still belong to a single batch. A synchronous
+// rebuild or compaction can publish another generation between batches.
+#[derive(Default)]
+pub(crate) struct LiveWriter {
+    cached: Option<(PathBuf, Connection, Instant)>,
+}
+
+impl LiveWriter {
+    pub(crate) fn get(&mut self, c: &Config) -> Result<&mut Connection> {
+        let path = active(c)?;
+        // Bound mapped pages and run search_changes pruning even under steady load.
+        if self.cached.as_ref().is_none_or(|(old, _, opened)| {
+            *old != path || opened.elapsed() >= Duration::from_secs(10)
+        }) {
+            self.cached = None;
+            let db = writer_at(c, &path)?;
+            self.cached = Some((path, db, Instant::now()));
+        }
+        Ok(&mut self.cached.as_mut().unwrap().1)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn live_writer_reuses_connections_only_within_one_generation() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("watched");
+    fs::create_dir(&root)?;
+    let c = Config {
+        targets: vec![root.clone()],
+        index_dir: Some(fixture.path().join("index")),
+        ..Config::default()
+    };
+    rebuild(&c, crate::ntfs::ScanMethod::Directory, |_| {})?;
+    let mut writer = LiveWriter::default();
+    {
+        let _lock = lock(&c)?;
+        writer
+            .get(&c)?
+            .execute_batch("CREATE TEMP TABLE marker(id INTEGER)")?;
+    }
+    {
+        let _lock = lock(&c)?;
+        writer
+            .get(&c)?
+            .execute("INSERT INTO marker VALUES(1)", [])?;
+    }
+    let file = root.join("new.txt");
+    fs::write(&file, "new")?;
+    rebuild(&c, crate::ntfs::ScanMethod::Directory, |_| {})?;
+    let _lock = lock(&c)?;
+    assert!(find(writer.get(&c)?, &c, &file)?.is_some());
+    Ok(())
 }
 
 pub(crate) const SEARCH_CHANGE_WINDOW: i64 = 100_000;
@@ -749,6 +809,17 @@ pub(crate) fn validate_component(name: &OsStr) -> Result<()> {
     Ok(())
 }
 pub fn find(db: &Connection, c: &Config, p: &Path) -> Result<Option<i64>> {
+    Ok(locate(db, c, p, &mut [])?.and_then(|(_, id)| id))
+}
+
+// Return the parent even when the final component is new. The compact index
+// stores only parent IDs in by_parent, so a name lookup can scan many siblings.
+pub(crate) fn locate(
+    db: &Connection,
+    c: &Config,
+    p: &Path,
+    hints: &mut [i64],
+) -> Result<Option<(i64, Option<i64>)>> {
     let Some(root) = c
         .targets
         .iter()
@@ -759,17 +830,66 @@ pub fn find(db: &Connection, c: &Config, p: &Path) -> Result<Option<i64>> {
     };
 
     let mut parent = 0;
-    for name in std::iter::once(root.as_os_str()).chain(
-        p.components()
-            .skip(root.components().count())
-            .map(|v| v.as_os_str()),
-    ) {
-        let Some(id) = child(db, parent, name)? else {
+    let mut name = root.as_os_str();
+    for part in p.components().skip(root.components().count()) {
+        let Some(id) = hinted_child(db, parent, name, hints)? else {
             return Ok(None);
         };
         parent = id;
+        name = part.as_os_str();
     }
-    Ok(Some(parent))
+    Ok(Some((parent, hinted_child(db, parent, name, hints)?)))
+}
+
+fn hinted_child(
+    db: &Connection,
+    parent: i64,
+    name: &OsStr,
+    hints: &mut [i64],
+) -> Result<Option<i64>> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    if hints.is_empty() {
+        return child(db, parent, name);
+    }
+    let mut hash = DefaultHasher::new();
+    (parent, name).hash(&mut hash);
+    let key = hash.finish() as usize % hints.len();
+    let slot = &mut hints[key];
+    // Verify both fields in the current transaction. Collisions, renames and
+    // row ID reuse after a deletion or rebuild must behave like cache misses.
+    if *slot != 0
+        && db
+            .prepare_cached("SELECT 1 FROM files WHERE id=? AND parent=? AND raw=?")?
+            .exists(params![*slot, parent, packed(name).as_ref()])?
+    {
+        return Ok(Some(*slot));
+    }
+    let id = child(db, parent, name)?;
+    *slot = id.unwrap_or(0);
+    Ok(id)
+}
+
+#[cfg(test)]
+#[test]
+fn row_hints_check_both_name_and_parent_after_moves() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    schema(&db)?;
+    let first = put(&db, 0, "a".as_ref(), 16, None, None, None)?;
+    let second = put(&db, 0, "b".as_ref(), 16, None, None, None)?;
+    let name = OsStr::new("log.txt");
+    let id = put(&db, first, name, 0, None, None, None)?;
+    let mut hints = [0; 1];
+    assert_eq!(hinted_child(&db, first, name, &mut hints)?, Some(id));
+    relocate(&db, id, second, name)?;
+    assert_eq!(hinted_child(&db, first, name, &mut hints)?, None);
+    assert_eq!(hinted_child(&db, second, name, &mut hints)?, Some(id));
+    relocate(&db, id, second, "new.log".as_ref())?;
+    let replacement = put(&db, second, name, 0, None, None, None)?;
+    assert_eq!(
+        hinted_child(&db, second, name, &mut hints)?,
+        Some(replacement)
+    );
+    Ok(())
 }
 
 fn windows_name_eq(a: &OsStr, b: &OsStr) -> bool {
