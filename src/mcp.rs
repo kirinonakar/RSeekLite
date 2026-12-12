@@ -159,7 +159,11 @@ fn definitions(structured: bool) -> Value {
                         "directory":{"type":"boolean"},"size":{"type":["integer","null"]},
                         "modified":{"type":["integer","null"]},"path_utf16":{"type":"array","items":{"type":"integer"}},
                         "matches":{"type":"array","items":{"type":"object","required":["line_number","text"],
-                            "properties":{"line_number":{"type":"integer"},"text":{"type":"string"},"page":{"type":"integer"},"truncated":{"type":"boolean"}}}},
+                            "properties":{"line_number":{"type":"integer"},"text":{"type":"string"},"page":{"type":"integer"},"truncated":{"type":"boolean"},
+                                "match_start":{"type":"integer","description":"First matching byte in the decoded UTF-8 line, zero-based."},
+                                "match_end":{"type":"integer","description":"Exclusive end byte in the same line."},
+                                "byte_offset":{"type":"integer","description":"Zero-based match offset in the decoded or extracted UTF-8 text."},
+                                "preview_start":{"type":"integer","description":"Byte offset of text in the line, omitted when zero."}}}},
                         "matches_truncated":{"type":"boolean"}
                     }
                 }},

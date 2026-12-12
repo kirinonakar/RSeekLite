@@ -10,6 +10,7 @@ use std::{mem, ops::Range};
 pub(super) struct Pattern {
     nfa: NFA,
     prefix: Option<Prefilter>,
+    pub max_len: Option<usize>,
 }
 
 impl Pattern {
@@ -34,7 +35,11 @@ impl Pattern {
             Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir)
                 .filter(|prefix| prefix.max_needle_len() < 64 << 10)
         };
-        Ok(Self { nfa, prefix })
+        Ok(Self {
+            nfa,
+            prefix,
+            max_len: hir.properties().maximum_len(),
+        })
     }
 
     pub fn lookahead(&self) -> usize {
@@ -54,8 +59,9 @@ impl Pattern {
 
 pub(super) struct StreamMatch<'a> {
     pub pattern: &'a Pattern,
-    active: Vec<StateID>,
-    next: Vec<StateID>,
+    active: Vec<(StateID, usize)>,
+    next: Vec<(StateID, usize)>,
+    pub found: Option<Range<usize>>,
     seen: Vec<usize>,
     step: usize,
 }
@@ -66,6 +72,7 @@ impl<'a> StreamMatch<'a> {
             pattern,
             active: Vec::new(),
             next: Vec::new(),
+            found: None,
             seen: Vec::new(),
             step: 0,
         }
@@ -74,18 +81,19 @@ impl<'a> StreamMatch<'a> {
     pub fn reset(&mut self) {
         self.active.clear();
         self.next.clear();
+        self.found = None;
         self.seen.resize(self.pattern.nfa.states().len(), 0);
     }
 
-    // Only existence matters, so paths reaching the same state at the same
-    // byte can merge. Keep the active states and real look-around bytes across
-    // buffers so even unbounded repetitions can span the entire line.
-    pub fn matches(
+    // Visit paths in leftmost-first order. A match discards lower-priority
+    // paths, but greedy repetitions already in 'next' may still extend it.
+    pub fn advance(
         &mut self,
         bytes: &[u8],
+        base: usize,
         positions: Range<usize>,
         cancel: &Cancellation<'_>,
-    ) -> bool {
+    ) {
         let nfa = &self.pattern.nfa;
         let anchored = nfa.is_always_start_anchored();
         let start = nfa.start_anchored();
@@ -94,57 +102,69 @@ impl<'a> StreamMatch<'a> {
         while at < positions.end {
             if at >= check_at {
                 if cancel.check().is_err() {
-                    return false;
+                    return;
                 }
                 check_at = at + 4096;
             }
             if self.active.is_empty() {
-                if anchored && at != 0 {
-                    return false;
+                if self.found.is_some() || (anchored && base + at != 0) {
+                    return;
                 }
                 if let Some(prefix) = &self.pattern.prefix {
                     let Some(hit) = prefix.find(bytes, (at..bytes.len()).into()) else {
-                        return false;
+                        return;
                     };
                     at = hit.start;
                     if at >= positions.end {
-                        return false;
+                        return;
                     }
                 }
             }
-            if !anchored || at == 0 {
-                self.active.push(start);
+            if self.found.is_none() && (!anchored || base + at == 0) {
+                self.active.push((start, base + at));
             }
+            self.active.reverse();
             self.step += 1;
-            while let Some(id) = self.active.pop() {
+            while let Some((id, from)) = self.active.pop() {
                 let seen = &mut self.seen[id.as_usize()];
                 if *seen == self.step {
                     continue;
                 }
                 *seen = self.step;
                 match nfa.state(id) {
-                    State::Match { .. } => return true,
+                    State::Match { .. } => {
+                        self.found = Some(from..base + at);
+                        self.active.clear();
+                        break;
+                    }
                     State::Fail => {}
                     State::Look { look, next } => {
                         if nfa.look_matcher().matches(*look, bytes, at) {
-                            self.active.push(*next);
+                            self.active.push((*next, from));
                         }
                     }
-                    State::Capture { next, .. } => self.active.push(*next),
-                    State::Union { alternates } => self.active.extend_from_slice(alternates),
-                    State::BinaryUnion { alt1, alt2 } => self.active.extend([*alt1, *alt2]),
+                    State::Capture { next, .. } => self.active.push((*next, from)),
+                    State::Union { alternates } => self
+                        .active
+                        .extend(alternates.iter().rev().map(|&id| (id, from))),
+                    State::BinaryUnion { alt1, alt2 } => {
+                        self.active.extend([(*alt2, from), (*alt1, from)])
+                    }
                     State::ByteRange { trans } => {
                         if trans.matches(bytes, at) {
-                            self.next.push(trans.next);
+                            self.next.push((trans.next, from));
                         }
                     }
-                    State::Sparse(trans) => self.next.extend(trans.matches(bytes, at)),
-                    State::Dense(trans) => self.next.extend(trans.matches(bytes, at)),
+                    State::Sparse(trans) => self
+                        .next
+                        .extend(trans.matches(bytes, at).map(|id| (id, from))),
+                    State::Dense(trans) => self
+                        .next
+                        .extend(trans.matches(bytes, at).map(|id| (id, from))),
                 }
             }
             mem::swap(&mut self.active, &mut self.next);
             at += 1;
         }
-        false
     }
 }

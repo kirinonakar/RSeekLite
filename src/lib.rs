@@ -616,13 +616,13 @@ fn run(mut args: Vec<OsString>) -> Result<i32> {
                         emit(&hit.path, Some(&hit), Some(lines))
                     })?
                 } else {
-                    let (path, db, skipped_dirs) = if direct {
+                    let (path, db, skipped_dirs, skipped_files) = if direct {
                         drop(indexed);
-                        let (db, skipped) = rg_cli::snapshot(&inputs, &flags, &c)?;
-                        (None, db, skipped)
+                        let (db, dirs, files) = rg_cli::snapshot(&inputs, &flags, &c)?;
+                        (None, db, dirs, files)
                     } else {
                         let (path, db) = indexed?;
-                        (Some(path), db, 0)
+                        (Some(path), db, 0, 0)
                     };
                     if db.is_autocommit() {
                         db.execute_batch("BEGIN")?;
@@ -670,7 +670,7 @@ fn run(mut args: Vec<OsString>) -> Result<i32> {
                     } else {
                         false
                     };
-                    let stats = if cached {
+                    let mut stats = if cached {
                         search::SearchStats {
                             mapped: true,
                             ..Default::default()
@@ -697,6 +697,8 @@ fn run(mut args: Vec<OsString>) -> Result<i32> {
                             search::stream(&db, &plan, cancel, |id| indexed_hit(id, None))?.3
                         }
                     };
+                    stats.skipped += skipped_files;
+                    stats.read_error |= skipped_files > 0;
                     (stats, skipped_dirs)
                 };
             if json && !flags.quiet {
@@ -714,7 +716,10 @@ fn run(mut args: Vec<OsString>) -> Result<i32> {
                 let engine = if direct { "filesystem" } else { stats.engine() };
                 report_diagnostics(engine, first_match, started, stats, skipped_dirs);
             } else {
-                let other = stats.skipped - stats.timed_out;
+                let other = stats.skipped - stats.timed_out - stats.overlong;
+                if stats.overlong > 0 {
+                    eprintln!("Skipped {} files. {}", stats.overlong, content::LineTooLong);
+                }
                 if other > 0 {
                     eprintln!("Skipped {other} unreadable or unsupported files");
                 }
@@ -728,7 +733,11 @@ fn run(mut args: Vec<OsString>) -> Result<i32> {
                     eprintln!("No files were searched. Check the current folder and file filters.");
                 }
             }
-            let failed = input_error || stats.read_error || stats.timed_out > 0 || skipped_dirs > 0;
+            let failed = input_error
+                || stats.read_error
+                || stats.timed_out > 0
+                || stats.overlong > 0
+                || skipped_dirs > 0;
             if no_files || (failed && !(flags.quiet && matched)) {
                 return Ok(2);
             }
@@ -754,6 +763,7 @@ fn report_diagnostics(
             "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
             "skipped_files": stats.skipped,
             "timed_out_files": stats.timed_out,
+            "overlong_files": stats.overlong,
             "skipped_directories": skipped_dirs,
         })
     );
@@ -824,7 +834,22 @@ fn write_matches(
             writeln!(out, "{}:{}{suffix}", match_location(line), line.text)?;
             continue;
         };
-        let mut ranges = matcher.match_ranges(&line.text);
+        // Re-running anchors or word assertions on a clipped preview would
+        // treat the artificial edges as real line boundaries.
+        let mut ranges = if line.truncated {
+            line.location
+                .as_ref()
+                .map(|m| {
+                    m.match_start.saturating_sub(m.preview_start)
+                        ..m.match_end
+                            .saturating_sub(m.preview_start)
+                            .min(line.text.len())
+                })
+                .into_iter()
+                .collect()
+        } else {
+            matcher.match_ranges(&line.text)
+        };
         ranges.retain(|range| {
             line.text.is_char_boundary(range.start) && line.text.is_char_boundary(range.end)
         });
@@ -835,7 +860,7 @@ fn write_matches(
         } else {
             write!(out, "{label}:")?;
         }
-        if start > 0 {
+        if start > 0 || line.omitted_start() {
             write!(out, "...")?;
         }
         let mut at = start;
@@ -854,7 +879,7 @@ fn write_matches(
         write!(out, "{}", &line.text[at..end])?;
         if end < line.text.len() {
             writeln!(out, "...")?;
-        } else if line.truncated {
+        } else if line.omitted_end {
             writeln!(out, "…")?;
         } else {
             writeln!(out)?;

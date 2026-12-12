@@ -21,14 +21,15 @@ fn preview_text(result: Result<LineMatches>, ko: bool) -> Vec<SharedString> {
                 .lines
                 .into_iter()
                 .map(|line| {
-                    let suffix = if line.truncated { "…" } else { "" };
+                    let prefix = if line.omitted_start() { "…" } else { "" };
+                    let suffix = if line.omitted_end { "…" } else { "" };
                     let at = match line.page {
                         Some(page) if ko => format!("페이지 {page}"),
                         Some(page) => format!("page {page}"),
                         None => line.line_number.to_string(),
                     };
                     let text = visible_bidi(&line.text);
-                    format!("{at}: {}{suffix}", text.replace('\t', "    ")).into()
+                    format!("{at}: {prefix}{}{suffix}", text.replace('\t', "    ")).into()
                 })
                 .collect::<Vec<_>>();
             if result.truncated {
@@ -219,6 +220,8 @@ mod tests {
         let matches = LineMatches {
             lines: vec![MatchLine {
                 line_number: 7,
+                location: None,
+                omitted_end: true,
                 page: None,
                 text: "문서\tphoto\u{202E}gnp.exe\u{202C}".into(),
                 is_context: false,

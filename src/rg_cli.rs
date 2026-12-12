@@ -151,8 +151,9 @@ pub(crate) fn search_stdin(
                 {
                     writeln!(out, "--")?;
                 }
-                let suffix = if line.truncated { "…" } else { "" };
-                writeln!(out, "{}{suffix}", line.text)?;
+                let prefix = if line.omitted_start() { "…" } else { "" };
+                let suffix = if line.omitted_end { "…" } else { "" };
+                writeln!(out, "{prefix}{}{suffix}", line.text)?;
             }
             previous = Some(line.line_number);
         }
@@ -164,9 +165,19 @@ pub(crate) fn search_stdin(
     let count = if limit == Some(0) {
         0
     } else {
-        filter
-            .stream_lines(io::stdin().lock(), limits, &mut emit)
-            .context("Search standard input")?
+        match filter.stream_lines(io::stdin().lock(), limits, &mut emit) {
+            Ok(count) => count,
+            Err(error) => {
+                if json && !flags.quiet {
+                    if previous.is_some() {
+                        out.write_all(b"],\"matches_truncated\":true}]\n")?;
+                    } else {
+                        writeln!(out, "[]")?;
+                    }
+                }
+                return Err(error.context("Search standard input"));
+            }
+        }
     };
     if !flags.quiet {
         if count == 0 {
@@ -324,9 +335,11 @@ impl Flags {
                         && !nested
                             .iter()
                             .any(|root| index::same_directory(entry.path(), root))
-                        && entry.metadata().is_ok_and(|m| {
-                            !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                        }))
+                        && (entry.file_type().is_some_and(|ty| ty.is_file())
+                            || entry.metadata().is_ok_and(|m| {
+                                !m.is_dir()
+                                    || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                            })))
             });
         }
         Ok(walkers)
@@ -467,6 +480,7 @@ pub(crate) fn stream(
     let searched = AtomicBool::new(false);
     let skipped = AtomicU64::new(0);
     let timed_out = AtomicU64::new(0);
+    let overlong = AtomicU64::new(0);
     let read_error = AtomicBool::new(false);
     let walk_errors = AtomicU64::new(0);
     thread::scope(|scope| {
@@ -475,6 +489,7 @@ pub(crate) fn stream(
         let types = &types;
         let searched = &searched;
         let read_error = &read_error;
+        let overlong = &overlong;
         let walk = scope.spawn(move || {
             for mut walker in walkers {
                 if stopped.load(Relaxed) {
@@ -511,7 +526,14 @@ pub(crate) fn stream(
                         });
                         match result {
                             Ok(lines) if lines.count > 0 => {
-                                if send.send((entry, lines)).is_err() {
+                                let Ok(metadata) = entry.metadata() else {
+                                    skipped.fetch_add(1, Relaxed);
+                                    read_error.store(true, Relaxed);
+                                    return WalkState::Continue;
+                                };
+                                let (_, size, modified, _) =
+                                    index::file_metadata(config, &metadata);
+                                if send.send((entry, size, modified, lines)).is_err() {
                                     return WalkState::Quit;
                                 }
                             }
@@ -520,6 +542,9 @@ pub(crate) fn stream(
                                 skipped.fetch_add(1, Relaxed);
                                 if error.is::<std::io::Error>() {
                                     read_error.store(true, Relaxed);
+                                }
+                                if error.is::<content::LineTooLong>() {
+                                    overlong.fetch_add(1, Relaxed);
                                 }
                                 timed_out.fetch_add(
                                     u64::from(error.is::<content::DocumentTimeout>()),
@@ -534,8 +559,7 @@ pub(crate) fn stream(
             }
         });
         let result: Result<()> = (|| {
-            for (sequence, (entry, lines)) in receive.iter().enumerate() {
-                let (_, size, modified, _) = index::file_metadata(config, &entry.metadata()?);
+            for (sequence, (entry, size, modified, lines)) in receive.iter().enumerate() {
                 let hit = search::Hit {
                     id: sequence as i64 + 1,
                     name: entry.file_name().to_string_lossy().into_owned(),
@@ -563,6 +587,7 @@ pub(crate) fn stream(
             searched: searched.load(Relaxed),
             skipped: skipped.load(Relaxed),
             timed_out: timed_out.load(Relaxed),
+            overlong: overlong.load(Relaxed),
             read_error: read_error.load(Relaxed),
             ..search::SearchStats::default()
         },
@@ -576,13 +601,14 @@ pub(crate) fn snapshot(
     inputs: &[PathBuf],
     flags: &Flags,
     config: &Config,
-) -> Result<(Connection, u64)> {
+) -> Result<(Connection, u64, u64)> {
     let walkers = flags.traversals(inputs, config)?;
     let mut db = Connection::open("")?;
     index::schema(&db)?;
     let tx = db.transaction()?;
     let mut parents = Vec::new();
     let mut skipped = 0;
+    let mut skipped_files = 0;
     for entry in walkers.into_iter().flat_map(|walker| walker.build()) {
         let entry = match entry {
             Ok(entry) => entry,
@@ -592,7 +618,19 @@ pub(crate) fn snapshot(
             }
         };
         let depth = entry.depth();
-        let metadata = entry.metadata()?;
+        // Discard stale ancestors when a directory disappears during the walk.
+        parents.truncate(depth);
+        if depth > parents.len() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            if entry.file_type().is_some_and(|ty| ty.is_file()) {
+                skipped_files += 1;
+            } else {
+                skipped += 1;
+            }
+            continue;
+        };
         let (parent, name) = if depth > 0 {
             (parents[depth - 1], entry.file_name())
         } else if metadata.is_dir() {
@@ -605,12 +643,11 @@ pub(crate) fn snapshot(
         };
         let id = index::metadata_entry(&tx, config, parent, name, &metadata)?;
         if metadata.is_dir() {
-            parents.truncate(depth);
             parents.push(id);
         }
     }
     index::finish(&tx, false)?;
     tx.commit()?;
     db.execute_batch("CREATE TEMP VIEW rg_dirs AS SELECT id FROM main.files WHERE (attr&16)!=0")?;
-    Ok((db, skipped))
+    Ok((db, skipped, skipped_files))
 }

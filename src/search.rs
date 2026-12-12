@@ -131,6 +131,7 @@ pub(crate) struct SearchStats {
     pub searched: bool,
     pub skipped: u64,
     pub timed_out: u64,
+    pub overlong: u64,
     pub read_error: bool,
     pub mapped: bool,
 }
@@ -1243,6 +1244,7 @@ fn stream_results_filtered(
                 stats.skipped += 1;
                 stats.read_error |= error.is::<std::io::Error>();
                 stats.timed_out += u64::from(error.is::<content::DocumentTimeout>());
+                stats.overlong += u64::from(error.is::<content::LineTooLong>());
                 return Ok(true);
             }
             Err(e) => return Err(e),

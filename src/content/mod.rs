@@ -10,6 +10,7 @@ use anyhow::{Result, ensure};
 use regex::bytes::{Regex, RegexBuilder};
 use std::{
     collections::VecDeque,
+    ops::Range,
     path::Path,
     sync::{
         Arc, OnceLock,
@@ -278,6 +279,7 @@ impl Filter {
             },
         )?;
         output?;
+        lines.check_limit()?;
         Ok(lines.matches.count)
     }
 }
@@ -313,8 +315,25 @@ impl LineLimits {
 }
 
 #[derive(serde::Serialize)]
+pub(crate) struct MatchLocation {
+    pub match_start: usize,
+    pub match_end: usize,
+    pub byte_offset: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub preview_start: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+#[derive(serde::Serialize)]
 pub(crate) struct MatchLine {
     pub line_number: usize,
+    #[serde(flatten)]
+    pub location: Option<MatchLocation>,
+    #[serde(skip)]
+    pub omitted_end: bool,
     /// PDF matches report the page that held the line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<usize>,
@@ -323,6 +342,12 @@ pub(crate) struct MatchLine {
     pub is_context: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+impl MatchLine {
+    pub fn omitted_start(&self) -> bool {
+        self.truncated && self.location.as_ref().is_some_and(|m| m.preview_start != 0)
+    }
 }
 
 #[derive(Default)]
@@ -347,14 +372,21 @@ struct Lines<'a> {
     long_line: Option<LongLine>,
     streams: Vec<stream_regex::StreamMatch<'a>>,
     lookahead: usize,
-    window_start: usize,
+    offset: usize,
+    line_offset: usize,
+    over_limit: bool,
     before: VecDeque<ContextLine>,
     after: usize,
 }
 
+#[derive(Default)]
 struct LongLine {
+    base: usize,
     preview: Vec<u8>,
-    matched: bool,
+    preview_start: usize,
+    found: Option<Range<usize>>,
+    // End of the previous -o match, used for overlap and empty-match rules.
+    last_end: Option<usize>,
 }
 
 #[derive(Default)]
@@ -368,7 +400,55 @@ struct ContextLine {
 const MAX_LINE_TEXT: usize = 256 << 10;
 // One extra byte lets a preview trim an incomplete UTF-8 character.
 const MAX_PENDING_LINE: usize = MAX_LINE_TEXT + 1;
-const LOOKBEHIND: usize = 4;
+const CONTEXT_BYTES: usize = crate::MATCH_CONTEXT * 4;
+const MAX_WINDOW_MATCH: usize = 64 << 10;
+const LOOKBEHIND: usize = MAX_WINDOW_MATCH + CONTEXT_BYTES;
+const MAX_BUFFERED_LINE: usize = 16 << 20;
+
+#[derive(Debug)]
+pub(crate) struct LineTooLong;
+
+impl std::fmt::Display for LineTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Line exceeds 16 MiB for --only-matching with a wide or unbounded regex")
+    }
+}
+impl std::error::Error for LineTooLong {}
+
+// The window may start or end inside a scalar. Count only leading bytes
+// and prefer the match over surrounding context when the byte budget is tight.
+fn excerpt_range(bytes: &[u8], found: Range<usize>, limit: usize) -> Range<usize> {
+    let boundary = |i: usize| bytes.get(i).is_none_or(|b| b & 0xc0 != 0x80);
+    let mut start = found.start;
+    for _ in 0..crate::MATCH_CONTEXT {
+        if start == 0 {
+            break;
+        }
+        let mut prev = start - 1;
+        while prev > 0 && !boundary(prev) {
+            prev -= 1;
+        }
+        if !boundary(prev) || found.end - prev > limit {
+            break;
+        }
+        start = prev;
+    }
+    let mut end = found.end.min(start + limit);
+    for _ in 0..crate::MATCH_CONTEXT {
+        if end == bytes.len() || end == start + limit {
+            break;
+        }
+        end += 1;
+        while end < bytes.len() && !boundary(end) {
+            end += 1;
+        }
+        end = end.min(start + limit);
+    }
+    while end > start && !boundary(end) {
+        end -= 1;
+    }
+    start..end
+}
 
 impl<'a> Lines<'a> {
     fn new(
@@ -402,7 +482,9 @@ impl<'a> Lines<'a> {
             long_line: None,
             streams,
             lookahead,
-            window_start: 0,
+            offset: 0,
+            line_offset: 0,
+            over_limit: false,
             before: VecDeque::new(),
             after: 0,
         })
@@ -416,7 +498,9 @@ impl<'a> Lines<'a> {
         self.pending.clear();
         self.after_cr = false;
         self.long_line = None;
-        self.window_start = 0;
+        self.offset = 0;
+        self.line_offset = 0;
+        self.over_limit = false;
         self.before.clear();
         self.after = 0;
     }
@@ -425,10 +509,14 @@ impl<'a> Lines<'a> {
         // A CR ends its line immediately. Skip the LF if a CRLF pair spans two chunks.
         if eof || !bytes.is_empty() {
             let after_cr = std::mem::replace(&mut self.after_cr, !eof && bytes.ends_with(b"\r"));
-            if after_cr {
-                bytes = bytes.strip_prefix(b"\n").unwrap_or(bytes);
+            if after_cr && let Some(rest) = bytes.strip_prefix(b"\n") {
+                bytes = rest;
+                self.offset += 1;
+                self.line_offset += 1;
             }
         }
+        self.offset += bytes.len();
+        let base = self.offset - bytes.len();
         let mut breaks = memchr::memchr2_iter(b'\r', b'\n', bytes)
             .filter(|&i| i == 0 || bytes[i] != b'\n' || bytes[i - 1] != b'\r');
         let after_break = |i| {
@@ -452,6 +540,7 @@ impl<'a> Lines<'a> {
                     return true;
                 }
                 start = after_break(end);
+                self.line_offset = base + start;
             }
             if let Some(last) = breaks.next_back() {
                 // Keep only the last few complete lines of a match-free chunk.
@@ -485,20 +574,48 @@ impl<'a> Lines<'a> {
                     return true;
                 }
                 start = after_break(end);
+                self.line_offset = base + start;
             }
             start
         };
+        if start != 0 {
+            self.line_offset = base + start;
+        }
         let bytes = &bytes[start..];
         if bytes.is_empty() && self.pending.is_empty() && self.long_line.is_none() {
             return false;
         }
-        self.line_part(bytes, eof)
+        let stop = self.line_part(bytes, eof);
+        if eof {
+            self.line_offset = self.offset;
+        }
+        stop
+    }
+
+    fn check_limit(&self) -> Result<()> {
+        if self.over_limit {
+            return Err(LineTooLong.into());
+        }
+        Ok(())
     }
 
     fn line_part(&mut self, mut bytes: &[u8], end_of_line: bool) -> bool {
-        let full_line = self.limits.only_matching && !self.limits.invert && self.limits.count != 0;
-        if end_of_line && self.pending.is_empty() && (full_line || bytes.len() <= MAX_PENDING_LINE)
-        {
+        if end_of_line && self.pending.is_empty() && bytes.len() <= MAX_PENDING_LINE {
+            return self.visit(bytes);
+        }
+        let only = self.limits.only_matching && !self.limits.invert && self.limits.count != 0;
+        // A bounded match can be decided once its maximum width plus a full
+        // scalar for word/line assertions is available past the search cursor.
+        let width = self.streams[0]
+            .pattern
+            .max_len
+            .filter(|&n| n <= MAX_WINDOW_MATCH);
+        let full_line = only && width.is_none();
+        if full_line && bytes.len() > MAX_BUFFERED_LINE - self.pending.len() {
+            self.over_limit = true;
+            return true;
+        }
+        if full_line && end_of_line && self.pending.is_empty() {
             return self.visit(bytes);
         }
         let mut pending = std::mem::take(&mut self.pending);
@@ -507,33 +624,50 @@ impl<'a> Lines<'a> {
             pending.extend_from_slice(&bytes[..room]);
             bytes = &bytes[room..];
             if self.long_line.is_none() {
-                self.long_line = Some(LongLine {
-                    preview: pending[..MAX_PENDING_LINE].to_vec(),
-                    matched: false,
-                });
-                for stream in &mut self.streams {
-                    stream.reset();
+                self.number += 1;
+                let mut line = LongLine::default();
+                if self.limits.invert || self.limits.before > 0 || self.after > 0 {
+                    line.preview.extend_from_slice(&pending);
+                }
+                self.long_line = Some(line);
+                if !only {
+                    for stream in &mut self.streams {
+                        stream.reset();
+                    }
                 }
             }
-            let end = pending.len() - self.lookahead;
-            self.scan_window(&pending, end);
-            if self.cancel.check().is_err() {
+            let (ahead, behind) = if only {
+                (width.unwrap() + 4, 4)
+            } else {
+                (self.lookahead.max(CONTEXT_BYTES + 4), LOOKBEHIND)
+            };
+            let end = pending.len() - ahead;
+            let mut line = self.long_line.take().unwrap();
+            let start = if line.base == 0 { 0 } else { behind };
+            if self.scan_window(&mut line, &pending, start..end, only)
+                || self.cancel.check().is_err()
+            {
                 return true;
             }
-            pending.copy_within(end - LOOKBEHIND.., 0);
-            pending.truncate(self.lookahead + LOOKBEHIND);
-            self.window_start = LOOKBEHIND;
+            line.base += end - behind;
+            pending.copy_within(end - behind.., 0);
+            pending.truncate(ahead + behind);
+            self.long_line = Some(line);
         }
         pending.extend_from_slice(bytes);
         let stop = if !end_of_line {
             false
-        } else if self.long_line.is_some() {
+        } else if let Some(mut line) = self.long_line.take() {
             // Test the last byte boundary as well so end anchors see the true line ending.
-            self.scan_window(&pending, pending.len() + 1);
-            let line = self.long_line.take().unwrap();
-            self.window_start = 0;
-            self.number += 1;
-            self.collect(line.matched != self.limits.invert, &line.preview, true)
+            let start = if only { 4 } else { LOOKBEHIND };
+            self.scan_window(&mut line, &pending, start..pending.len() + 1, only)
+                || (line.last_end.is_none()
+                    && self.collect(
+                        &line.preview,
+                        line.preview_start,
+                        line.base + pending.len(),
+                        line.found,
+                    ))
         } else {
             self.visit(&pending)
         };
@@ -544,13 +678,72 @@ impl<'a> Lines<'a> {
         stop
     }
 
-    fn scan_window(&mut self, bytes: &[u8], end: usize) {
-        let line = self.long_line.as_mut().unwrap();
-        line.matched = line.matched
-            || self
-                .streams
-                .iter_mut()
-                .any(|stream| stream.matches(bytes, self.window_start..end, self.cancel));
+    fn scan_window(
+        &mut self,
+        line: &mut LongLine,
+        bytes: &[u8],
+        positions: Range<usize>,
+        only: bool,
+    ) -> bool {
+        if only {
+            let mut at = positions
+                .start
+                .max(line.last_end.unwrap_or(0).saturating_sub(line.base));
+            while at < positions.end {
+                let Some(m) = self.matcher.find_at(bytes, at) else {
+                    break;
+                };
+                if m.start() >= positions.end {
+                    break;
+                }
+                let range = line.base + m.start()..line.base + m.end();
+                // find_iter suppresses an empty match immediately after a match.
+                if !m.is_empty() || line.last_end != Some(range.end) {
+                    if line.last_end.is_none() && self.begin_match() {
+                        return true;
+                    }
+                    line.last_end = Some(range.end);
+                    if self.only_match(m.as_bytes(), range) {
+                        return true;
+                    }
+                }
+                at = m.end() + usize::from(m.is_empty());
+            }
+            return false;
+        }
+
+        for stream in &mut self.streams {
+            stream.advance(bytes, line.base, positions.clone(), self.cancel);
+        }
+        let Some(found) = self
+            .streams
+            .iter()
+            .filter_map(|s| s.found.as_ref())
+            .min_by_key(|m| m.start)
+        else {
+            return false;
+        };
+        if line.found.as_ref() == Some(found) {
+            return false;
+        }
+        line.found = Some(found.clone());
+        if self.limits.invert || self.limits.count_only || self.limits.count == 0 {
+            return false;
+        }
+        // A match longer than the retained window can only show an excerpt.
+        // Keep its beginning when available, otherwise show its ending.
+        let end = found.end - line.base;
+        let start = found.start.checked_sub(line.base);
+        let focus = match start {
+            Some(start) if end - start <= MAX_WINDOW_MATCH => start..end,
+            Some(start) => start..start,
+            None => end..end,
+        };
+        let excerpt = excerpt_range(bytes, focus, self.limits.line_bytes.min(MAX_LINE_TEXT));
+        line.preview_start = line.base + excerpt.start;
+        line.preview.clear();
+        line.preview.extend_from_slice(&bytes[excerpt]);
+        false
     }
 
     fn visit(&mut self, line: &[u8]) -> bool {
@@ -563,12 +756,12 @@ impl<'a> Lines<'a> {
             return false;
         }
         self.number += 1;
-        let matched = self.matcher.is_match(line)
-            || self
-                .alternatives
-                .iter()
-                .any(|filter| filter.matcher.is_match(line));
-        self.collect(matched != self.limits.invert, line, false)
+        let found = std::iter::once(self.matcher)
+            .chain(self.alternatives.iter().map(|filter| &filter.matcher))
+            .filter_map(|matcher| matcher.find(line))
+            .min_by_key(|m| m.start())
+            .map(|m| m.range());
+        self.collect(line, 0, line.len(), found)
     }
 
     fn preview<'b>(&self, line: &'b [u8]) -> (&'b [u8], bool) {
@@ -603,53 +796,102 @@ impl<'a> Lines<'a> {
         self.before.push_back(line);
     }
 
-    fn collect(&mut self, matched: bool, text: &[u8], truncated: bool) -> bool {
-        if matched {
-            if self.limits.count == 0 {
-                self.matches.count = 1;
-                self.matches.truncated = true;
+    fn begin_match(&mut self) -> bool {
+        if self.limits.count == 0 {
+            self.matches.count = 1;
+            self.matches.truncated = true;
+            return true;
+        }
+        while let Some(line) = self.before.pop_front() {
+            if self.record(
+                line.number,
+                line.page,
+                &line.text,
+                true,
+                line.truncated,
+                None,
+            ) {
                 return true;
             }
-            let only_matching = self.limits.only_matching && !self.limits.invert;
+        }
+        self.after = self.limits.after;
+        false
+    }
+
+    fn location(&self, found: Range<usize>, preview_start: usize) -> MatchLocation {
+        MatchLocation {
+            match_start: found.start,
+            match_end: found.end,
+            byte_offset: self.line_offset + found.start,
+            preview_start,
+        }
+    }
+
+    fn only_match(&mut self, text: &[u8], found: Range<usize>) -> bool {
+        self.matches.count += 1;
+        if self.limits.count_only {
+            return false;
+        }
+        let location = self.location(found.clone(), found.start);
+        self.record(
+            self.number,
+            self.pages.then_some(self.page),
+            text,
+            false,
+            false,
+            Some(location),
+        )
+    }
+
+    fn collect(
+        &mut self,
+        text: &[u8],
+        mut origin: usize,
+        len: usize,
+        found: Option<Range<usize>>,
+    ) -> bool {
+        let page = self.pages.then_some(self.page);
+        if found.is_some() != self.limits.invert {
+            if self.begin_match() {
+                return true;
+            }
+            if self.limits.only_matching && !self.limits.invert {
+                let matcher = self.matcher;
+                return matcher
+                    .find_iter(text)
+                    .any(|m| self.only_match(m.as_bytes(), m.range()));
+            }
+            self.matches.count += 1;
             if self.limits.count_only {
-                self.matches.count += if only_matching {
-                    self.matcher.find_iter(text).count()
-                } else {
-                    1
-                };
                 return false;
             }
-            while let Some(line) = self.before.pop_front() {
-                if self.record(line.number, line.page, &line.text, true, line.truncated) {
-                    return true;
-                }
+            let limit = MAX_LINE_TEXT
+                .min(self.limits.line_bytes)
+                .min(self.limits.total_bytes - self.bytes);
+            let mut text = text;
+            if text.len() > limit
+                && let Some(range) = &found
+            {
+                let start = range.start.saturating_sub(origin).min(text.len());
+                let end = range.end.saturating_sub(origin).min(text.len());
+                let excerpt = excerpt_range(text, start..end, limit);
+                origin += excerpt.start;
+                text = &text[excerpt];
             }
-            self.after = self.limits.after;
-            let page = self.pages.then_some(self.page);
-            if only_matching {
-                let matcher = self.matcher;
-                for found in matcher.find_iter(text) {
-                    self.matches.count += 1;
-                    if self.record(self.number, page, found.as_bytes(), false, false) {
-                        return true;
-                    }
-                }
-                false
-            } else {
-                self.matches.count += 1;
-                self.record(self.number, page, text, false, truncated)
-            }
-        } else if self.after > 0 {
-            self.after -= 1;
+            let location = found.map(|range| self.location(range, origin));
             self.record(
                 self.number,
-                self.pages.then_some(self.page),
+                page,
                 text,
-                true,
-                truncated,
+                false,
+                origin + text.len() < len,
+                location,
             )
+        } else if self.after > 0 {
+            self.after -= 1;
+            self.record(self.number, page, text, true, text.len() < len, None)
         } else {
-            self.remember(text, truncated);
+            self.remember(text, text.len() < len);
             false
         }
     }
@@ -660,7 +902,8 @@ impl<'a> Lines<'a> {
         page: Option<usize>,
         text: &[u8],
         is_context: bool,
-        truncated: bool,
+        omitted_end: bool,
+        location: Option<MatchLocation>,
     ) -> bool {
         if self.matches.lines.len() == self.limits.count || self.bytes == self.limits.total_bytes {
             self.matches.truncated = true;
@@ -681,7 +924,12 @@ impl<'a> Lines<'a> {
             page,
             text,
             is_context,
-            truncated: truncated || clipped,
+            truncated: omitted_end
+                || clipped
+                || (!self.limits.only_matching
+                    && location.as_ref().is_some_and(|m| m.preview_start != 0)),
+            omitted_end: omitted_end || clipped,
+            location,
         });
         false
     }
@@ -737,6 +985,7 @@ impl Scanner {
         let result = self.scan(p, exclude_hidden, cancel, Some(&mut lines), narrowed);
         cancel.check()?;
         result?;
+        lines.check_limit()?;
         Ok(lines.matches)
     }
 
@@ -945,8 +1194,96 @@ pub fn run_worker(ext: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cancellation, Filter};
+    use super::{Cancellation, Filter, LineLimits, Lines, MAX_PENDING_LINE};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn long_line_ranges_follow_regex_priority_across_windows() {
+        let input = format!(
+            "{}start 123 한글 end {} end!",
+            "가".repeat(87_240),
+            "x".repeat(600_000)
+        );
+        let stop = AtomicBool::new(false);
+        let cancel = Cancellation::new(&stop, &stop);
+        for pattern in [
+            r"start.*end",
+            r"start.*?end",
+            r"start.*missing|한글",
+            r"start.*end|한글",
+            r"start 123|start",
+            r"start|start 123",
+            r"\b한글\b",
+            r"end!$",
+            r"$",
+        ] {
+            let filter = Filter::rg(pattern, true, false, 0).unwrap();
+            let expected = filter.matcher.find(input.as_bytes()).unwrap();
+            let mut scan = Lines::new(&filter, &[], &cancel, LineLimits::UNLIMITED, false).unwrap();
+            for block in input.as_bytes().chunks(32_768) {
+                assert!(!scan.chunk(block, false));
+            }
+            assert!(!scan.chunk(&[], true));
+            let line = &scan.matches.lines[0];
+            let loc = line.location.as_ref().unwrap();
+            assert_eq!(
+                loc.match_start..loc.match_end,
+                expected.range(),
+                "{pattern}"
+            );
+            assert!(input[loc.preview_start..].starts_with(&line.text));
+            if expected.len() < 100 {
+                assert!(loc.preview_start <= expected.start());
+                assert!(loc.preview_start + line.text.len() >= expected.end());
+            }
+        }
+    }
+
+    #[test]
+    fn only_matching_streams_bounded_patterns_without_repeating_overlaps() {
+        let stop = AtomicBool::new(false);
+        let cancel = Cancellation::new(&stop, &stop);
+        let input = format!(
+            "{}ababa 한글 {} aba",
+            "x".repeat(MAX_PENDING_LINE - 9),
+            "x".repeat(600_000)
+        );
+        let limits = LineLimits {
+            only_matching: true,
+            ..LineLimits::UNLIMITED
+        };
+        for pattern in [
+            r"aba|ba",
+            r"^x|aba|한글|a$",
+            r"\b한글\b",
+            r"ab(?:ab)?a",
+            r"^|aba|$",
+        ] {
+            let filter = Filter::rg(pattern, true, false, 0).unwrap();
+            let mut scan = Lines::new(&filter, &[], &cancel, limits, false).unwrap();
+            for block in input.as_bytes().chunks(8192) {
+                assert!(!scan.chunk(block, false));
+                assert!(scan.pending.len() <= MAX_PENDING_LINE);
+            }
+            scan.chunk(&[], true);
+            let expected = filter
+                .matcher
+                .find_iter(input.as_bytes())
+                .map(|m| m.range())
+                .collect::<Vec<_>>();
+            let actual = scan
+                .matches
+                .lines
+                .iter()
+                .map(|line| {
+                    let loc = line.location.as_ref().unwrap();
+                    assert_eq!(line.text, input[loc.match_start..loc.match_end]);
+                    loc.match_start..loc.match_end
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{pattern}");
+        }
+    }
 
     #[test]
     fn rg_filter_matches_each_line_with_case_and_word_options() {

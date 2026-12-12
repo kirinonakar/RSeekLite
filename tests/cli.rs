@@ -501,8 +501,8 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
     assert_eq!(
         rg["results"][0]["matches"],
         json!([
-            {"line_number":1,"text":"unique body and cursor text"},
-            {"line_number":2,"text":"Second line"}
+            {"line_number":1,"text":"unique body and cursor text","match_start":16,"match_end":27,"byte_offset":16},
+            {"line_number":2,"text":"Second line","match_start":0,"match_end":6,"byte_offset":29}
         ])
     );
     let rg_page = payload(&request(
@@ -579,6 +579,18 @@ fn cli_and_mcp_scope_all_branches_to_the_same_directory() {
     assert_eq!(lines[0]["truncated"], true);
     assert!(long.starts_with(lines[0]["text"].as_str().unwrap()));
     assert_eq!(rg_capped["matches_truncated"], true);
+    let prefix = "가".repeat(2000);
+    fs::write(scope.join("inside.txt"), format!("{prefix}MARK")).unwrap();
+    let tail = payload(&request(
+        "tools/call",
+        json!({"name":"search_content","arguments":{
+            "folder":scope,"text":"MARK$","rg":true
+        }}),
+    ));
+    let line = &tail["results"][0]["matches"][0];
+    assert_eq!(line["text"], format!("{}MARK", "가".repeat(100)));
+    assert_eq!(line["preview_start"], 5700);
+    assert_eq!(line["byte_offset"], 6000);
     drop(input);
     assert!(process.wait().unwrap().success());
 }
@@ -895,18 +907,18 @@ fn mcp_rg_defaults_to_case_insensitive_and_supports_fixed_strings() {
     };
     assert_eq!(
         matches(call(json!({"text":"^error 42$","rg":true}))),
-        json!([{"line_number":3,"text":"ERROR 42"}])
+        json!([{"line_number":3,"text":"ERROR 42","match_start":0,"match_end":8,"byte_offset":8}])
     );
     assert_eq!(
         matches(call(json!({"text":"a.b","rg":true}))),
         json!([
-            {"line_number":1,"text":"a.b"},
-            {"line_number":2,"text":"axb"}
+            {"line_number":1,"text":"a.b","match_start":0,"match_end":3,"byte_offset":0},
+            {"line_number":2,"text":"axb","match_start":0,"match_end":3,"byte_offset":4}
         ])
     );
     assert_eq!(
         matches(call(json!({"text":"a.b","rg":true,"fixed":true}))),
-        json!([{"line_number":1,"text":"a.b"}])
+        json!([{"line_number":1,"text":"a.b","match_start":0,"match_end":3,"byte_offset":0}])
     );
     assert!(
         call(json!({"text":"error 42","rg":true,"fixed":true,"case_sensitive":true}))["results"]
@@ -1070,7 +1082,7 @@ fn rg_searches_stdin_without_an_index_and_respects_explicit_paths() {
         hits[0]["matches"],
         serde_json::json!([
             {"line_number":1,"text":"before","context":true},
-            {"line_number":2,"text":"한글 foo Foo"},
+            {"line_number":2,"text":"한글 foo Foo","match_start":11,"match_end":14,"byte_offset":19},
             {"line_number":3,"text":"after","context":true}
         ])
     );
@@ -1499,12 +1511,12 @@ fn rg_context_merges_overlapping_windows_and_distinguishes_nonmatching_lines() {
             hits[0]["matches"],
             json!([
                 {"line_number":1,"text":"first","context":true},
-                {"line_number":2,"text":"needle A"},
+                {"line_number":2,"text":"needle A","match_start":0,"match_end":6,"byte_offset":7},
                 {"line_number":3,"text":"between","context":true},
-                {"line_number":4,"text":"needle B"},
+                {"line_number":4,"text":"needle B","match_start":0,"match_end":6,"byte_offset":26},
                 {"line_number":5,"text":"after","context":true},
                 {"line_number":8,"text":"before","context":true},
-                {"line_number":9,"text":"needle C"}
+                {"line_number":9,"text":"needle C","match_start":0,"match_end":6,"byte_offset":57}
             ])
         );
         let zero = ok(&home, &["needle", "-C", "0", "--json"]);
@@ -1571,17 +1583,17 @@ fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
     assert_eq!(insensitive[0]["matches"].as_array().unwrap().len(), 3);
     assert_eq!(
         insensitive[0]["matches"][1],
-        json!({"line_number":3,"text":"error 43"})
+        json!({"line_number":3,"text":"error 43","match_start":0,"match_end":8,"byte_offset":16})
     );
     let unicode = ok(&home, &["--content", "^한글.*42$", "--rg", "--json"]);
     assert_eq!(
         unicode[0]["matches"][0],
-        json!({"line_number":2,"text":"한글 42"})
+        json!({"line_number":2,"text":"한글 42","match_start":0,"match_end":9,"byte_offset":6})
     );
     let long = ok(&home, &["--content", "ERROR 19$", "--rg", "--json"]);
     assert_eq!(
         long[0]["matches"][0],
-        json!({"line_number":2,"text":long_line})
+        json!({"line_number":2,"text":long_line,"match_start":90001,"match_end":90009,"byte_offset":90007})
     );
     let trimmed = cli(&home, &["--content", "ERROR 19$", "--rg", "--ext", "txt"]);
     assert!(trimmed.status.success());
@@ -1607,7 +1619,7 @@ fn rg_search_returns_numbered_regex_matches_in_plain_and_json_output() {
         );
         assert_eq!(
             office[0]["matches"][0],
-            json!({"line_number":2,"text":"ERROR 13"})
+            json!({"line_number":2,"text":"ERROR 13","match_start":0,"match_end":8,"byte_offset":5})
         );
     }
     assert!(!cli(&home, &["--content", "[", "--rg"]).status.success());
@@ -1633,19 +1645,19 @@ fn rg_fixed_strings_searches_literally() {
     assert_eq!(
         regex["matches"],
         json!([
-            {"line_number":1,"text":"a.b"},
-            {"line_number":2,"text":"axb"}
+            {"line_number":1,"text":"a.b","match_start":0,"match_end":3,"byte_offset":0},
+            {"line_number":2,"text":"axb","match_start":0,"match_end":3,"byte_offset":4}
         ])
     );
     let fixed = hit(&["--content", "a.b", "--rg", "-F", "--json"]).unwrap();
     assert_eq!(
         fixed["matches"],
-        json!([{"line_number":1,"text":"a.b"}])
+        json!([{"line_number":1,"text":"a.b","match_start":0,"match_end":3,"byte_offset":0}])
     );
     let long = hit(&["--content", "error 42", "--rg", "--fixed-strings", "--json"]).unwrap();
     assert_eq!(
         long["matches"],
-        json!([{"line_number":3,"text":"ERROR 42"}])
+        json!([{"line_number":3,"text":"ERROR 42","match_start":0,"match_end":8,"byte_offset":8}])
     );
     let miss = cli(
         &home,
@@ -1859,14 +1871,95 @@ fn rg_streams_overlong_lines_and_preserves_regex_boundaries() {
     assert_eq!(lines[0]["line_number"], 2);
     assert_eq!(lines[0]["truncated"], true);
     let preview = lines[0]["text"].as_str().unwrap();
-    assert!(preview.len() <= 256 << 10 && long.starts_with(preview));
-    assert_eq!(lines[1], json!({"line_number":3,"text":"last END"}));
-    assert_eq!(search(r"한글 marker\b")[0]["matches"], json!([&lines[0]]));
+    assert!(preview.len() <= 256 << 10 && !preview.is_empty());
+    assert_eq!(lines[0]["match_start"], 0);
+    assert_eq!(lines[0]["match_end"], long.len());
+    assert_eq!(lines[0]["byte_offset"], 7);
+    assert_eq!(lines[1], json!({"line_number":3,"text":"last END","match_start":0,"match_end":8,"byte_offset":long.len() + 9}));
+    let at = long.find("한글").unwrap();
+    let marker = search(r"한글 marker\b");
+    assert_eq!(marker[0]["matches"], json!([{
+        "line_number":2, "text":format!("{}한글 marker {}", "x".repeat(100), "x".repeat(99)),
+        "truncated":true, "match_start":at, "match_end":at + "한글 marker".len(),
+        "byte_offset":at + 7, "preview_start":at - 100
+    }]));
     assert_eq!(search(r"^한글|x$|\b한글"), json!([]));
 
     fs::write(path, format!("{long}\r")).unwrap();
     assert_eq!(search(r" END$")[0]["matches"][0]["line_number"], 1);
     assert_eq!(search(r" END\r$"), json!([]));
+}
+
+#[test]
+fn rg_keeps_other_hits_when_a_file_becomes_unreadable() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let home = temp.path().join("data");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("locked.txt"), "needle").unwrap();
+    fs::write(root.join("readable.txt"), "needle").unwrap();
+    let _locked = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(root.join("locked.txt"))
+        .unwrap();
+    for sort in [false, true] {
+        let mut args = vec!["needle", "--json", "--diagnostics"];
+        if sort {
+            args.extend(["--sort", "name"]);
+        }
+        let out = cli(&home, &args);
+        assert_eq!(out.status.code(), Some(2));
+        let hits: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["name"], "readable.txt");
+        let stats: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(stats["skipped_files"], 1);
+    }
+}
+
+#[test]
+fn rg_streams_large_json_and_reports_only_matching_buffer_limits_per_file() {
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let home = temp.path().join("data");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("large.json");
+    let mut json = fs::File::create(&file).unwrap();
+    json.write_all(b"{\"payload\":\"").unwrap();
+    let block = vec![b'x'; 1 << 20];
+    for _ in 0..17 {
+        json.write_all(&block).unwrap();
+    }
+    let at = (17 << 20) + 12;
+    json.write_all(b"needle123\"}").unwrap();
+    drop(json);
+    let line = &ok(&home, &["needle[0-9]+", "--json"])[0]["matches"][0];
+    assert_eq!(line["text"], format!("{}needle123\"}}", "x".repeat(100)));
+    assert_eq!(line["match_start"], at);
+    assert_eq!(line["match_end"], at + 9);
+    assert_eq!(line["byte_offset"], at);
+    let hit = ok(&home, &["-o", "needle[0-9]{3}", "--json"]);
+    let line = &hit[0]["matches"][0];
+    assert_eq!(line["text"], "needle123");
+    assert_eq!(line["byte_offset"], at);
+    assert_eq!(ok(&home, &["-o", "-c", "needle", "--json"])[0]["match_count"], 1);
+    fs::write(root.join("small.txt"), "needle7").unwrap();
+    for indexed in [false, true] {
+        if indexed {
+            ok(&home, &["--reindex", "--root", root.to_str().unwrap()]);
+        }
+        let out = cli(&home, &["-o", "needle[0-9]+", "--json", "--diagnostics"]);
+        assert_eq!(out.status.code(), Some(2));
+        let hits: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(hits[0]["matches"][0]["text"], "needle7");
+        let stats: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(stats["overlong_files"], 1);
+        assert_eq!(stats["skipped_files"], 1);
+    }
 }
 
 #[test]
@@ -1883,8 +1976,8 @@ fn rg_counts_skipped_lines_and_checks_matches_split_across_chunks() {
     assert_eq!(
         hits[0]["matches"],
         json!([
-            {"line_number":8192,"text":"Literal-boundary"},
-            {"line_number":16384,"text":"literal-boundary"},
+            {"line_number":8192,"text":"Literal-boundary","match_start":0,"match_end":16,"byte_offset":65528},
+            {"line_number":16384,"text":"literal-boundary","match_start":0,"match_end":16,"byte_offset":131074},
         ])
     );
 }
@@ -2007,17 +2100,17 @@ fn content_previews_split_cr_lf_and_crlf_at_read_boundaries() {
         (
             "cr.txt",
             json!([
-                {"line_number": 1, "text": "搜索第一行"},
-                {"line_number": 3, "text": "搜索第三行"},
-                {"line_number": 4, "text": "搜索第四行"},
+                {"line_number": 1, "text": "搜索第一行","match_start":0,"match_end":15,"byte_offset":0},
+                {"line_number": 3, "text": "搜索第三行","match_start":0,"match_end":15,"byte_offset":29},
+                {"line_number": 4, "text": "搜索第四行","match_start":0,"match_end":15,"byte_offset":45},
             ]),
         ),
         (
             "mixed.txt",
             json!([
-                {"line_number": 2, "text": "搜索第二行"},
-                {"line_number": 4, "text": "搜索第四行"},
-                {"line_number": 5, "text": "搜索第五行"},
+                {"line_number": 2, "text": "搜索第二行","match_start":0,"match_end":15,"byte_offset":65537},
+                {"line_number": 4, "text": "搜索第四行","match_start":0,"match_end":15,"byte_offset":65555},
+                {"line_number": 5, "text": "搜索第五行","match_start":0,"match_end":15,"byte_offset":65571},
             ]),
         ),
     ] {
@@ -2562,7 +2655,7 @@ fn searches_pdf_text_by_type_and_custom_extension() {
         let hits = ok(&home, rg);
         assert_eq!(
             hits[0]["matches"][0],
-            serde_json::json!({"line_number":2,"page":1,"text":"한글"})
+            serde_json::json!({"line_number":2,"page":1,"text":"한글","match_start":0,"match_end":6,"byte_offset":18})
         );
     }
     // The large-PDF worker uses the same line boundaries as the in-process parser.
