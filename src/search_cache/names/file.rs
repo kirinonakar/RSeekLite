@@ -28,12 +28,12 @@ struct Header {
 const MAGIC: [u8; 8] = *b"RSLNAME5";
 const SUFFIX: &str = ".search-v5-";
 
-pub(super) struct MappedFile {
+pub(in crate::search_cache) struct MappedFile {
     bytes: Mmap,
     _file: File,
 }
 
-pub(super) enum Data<T: Pod> {
+pub(in crate::search_cache) enum Data<T: Pod> {
     Owned(Vec<T>),
     Mapped(Arc<MappedFile>, Range<usize>, PhantomData<T>),
 }
@@ -56,7 +56,7 @@ impl<T: Pod> Deref for Data<T> {
 }
 
 impl<T: Pod> Data<T> {
-    pub fn vec(&mut self) -> &mut Vec<T> {
+    pub(super) fn vec(&mut self) -> &mut Vec<T> {
         match self {
             Self::Owned(values) => values,
             Self::Mapped(..) => unreachable!("Mapped search data is immutable"),
@@ -89,7 +89,7 @@ fn files(db: &Path, suffix: &str) -> impl Iterator<Item = (i64, PathBuf)> {
         })
 }
 
-pub(super) fn lock(path: &Path) -> Result<File> {
+pub(in crate::search_cache) fn lock(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .write(true)
         .create(true)
@@ -97,11 +97,15 @@ pub(super) fn lock(path: &Path) -> Result<File> {
         .open(path.with_extension("db.search-lock"))?)
 }
 
-pub(super) fn has_recent_file(db: &Path, revision: i64, limit: i64) -> bool {
+pub(in crate::search_cache) fn has_recent_file(db: &Path, revision: i64, limit: i64) -> bool {
     files(db, SUFFIX).any(|(stamp, _)| stamp >= 0 && stamp <= revision && revision - stamp <= limit)
 }
 
-pub(super) fn latest(db: &Path, revision: i64, budget: usize) -> Option<(i64, Names)> {
+pub(in crate::search_cache) fn latest(
+    db: &Path,
+    revision: i64,
+    budget: usize,
+) -> Option<(i64, Names)> {
     let (stamp, path) = files(db, SUFFIX)
         .filter(|(stamp, _)| {
             *stamp >= 0 && *stamp <= revision && revision - stamp <= index::SEARCH_CHANGE_WINDOW
@@ -253,7 +257,12 @@ fn section<T: Pod>(map: &Arc<MappedFile>, offset: &mut usize, count: u64) -> Res
     Ok(Data::Mapped(map.clone(), start..end, PhantomData))
 }
 
-pub(super) fn save(db: &Path, stamp: i64, names: &Names, cancel: &AtomicBool) -> Result<()> {
+pub(in crate::search_cache) fn save(
+    db: &Path,
+    stamp: i64,
+    names: &Names,
+    cancel: &AtomicBool,
+) -> Result<()> {
     let order = names.path_order().context("Search order unavailable")?;
     let path = version_path(db, stamp);
     let mut temp = config::temp_file(db.parent().context("Missing index directory")?)?;

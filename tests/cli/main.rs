@@ -1,0 +1,12 @@
+mod console;
+mod content;
+mod documents;
+mod exit_codes;
+mod index;
+mod mcp;
+mod query;
+mod rg_output;
+mod rg_paths;
+mod rg_pattern;
+mod rg_stdin;
+mod support;
