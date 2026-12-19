@@ -673,12 +673,34 @@ fn drive_arrival_preempts_background_work_and_keeps_unfinished_roots() -> Result
 
 #[cfg(test)]
 #[test]
+fn rescan_survives_a_full_wake_channel_and_coalesces() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let engine = Engine {
+        controls: Arc::default(),
+        tx,
+        join: std::thread::spawn(|| {}),
+    };
+    engine.tx.send(()).unwrap();
+    engine.rescan();
+    engine.rescan();
+    rx.try_recv().unwrap();
+    assert!(engine.controls.rescan_requested.swap(false, Ordering::AcqRel));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(engine.controls.pending.load(Ordering::Acquire), 0);
+    engine.rescan();
+    rx.try_recv().unwrap();
+    assert!(engine.controls.rescan_requested.swap(false, Ordering::AcqRel));
+    engine.join.join().unwrap();
+}
+
+#[cfg(test)]
+#[test]
 fn busy_channel_does_not_postpone_periodic_work_or_path_retries() {
     let now = Instant::now();
     let next = Some(now + REFRESH_PERIOD);
     let (send, recv) = mpsc::sync_channel(1);
-    send.send(Msg::Wake).unwrap();
-    assert!(matches!(recv.recv_timeout(Duration::ZERO), Ok(Msg::Wake)));
+    send.send(()).unwrap();
+    assert!(matches!(recv.recv_timeout(Duration::ZERO), Ok(())));
     assert!(periodic_due(next, now + REFRESH_PERIOD));
     assert!(!periodic_due(next, now));
     let mut pending = Pending::default();
@@ -799,10 +821,6 @@ fn wide_compact_directory_reconciles_changes_and_keeps_existing_ids() {
     assert!(!crate::search::hit(&db, replaced).unwrap().directory);
 }
 
-pub enum Msg {
-    Rescan,
-    Wake,
-}
 #[derive(Clone, Copy)]
 pub enum Command {
     Reload = 1,
@@ -813,6 +831,8 @@ pub enum Command {
 #[derive(Default)]
 struct Controls {
     pending: AtomicU8,
+    // Unlike pending commands, a rescan must not interrupt the current session.
+    rescan_requested: AtomicBool,
     drives: AtomicU32,
     not_ready: AtomicU32,
     building: AtomicBool,
@@ -862,7 +882,7 @@ pub fn check_stop() -> Result<()> {
 }
 pub struct Engine {
     controls: Arc<Controls>,
-    tx: SyncSender<Msg>,
+    tx: SyncSender<()>,
     pub join: std::thread::JoinHandle<()>,
 }
 impl Engine {
@@ -876,7 +896,7 @@ impl Engine {
         // Re-resolve on later broadcasts too: a drive may acquire a letter
         // before its filesystem becomes available.
         self.controls.drives.fetch_or(mask | (1 << 31), Ordering::AcqRel);
-        let _ = self.tx.try_send(Msg::Wake);
+        let _ = self.tx.try_send(());
     }
 
     pub fn request(&self, cmd: Command) {
@@ -885,10 +905,11 @@ impl Engine {
         }
         self.controls.pending.fetch_or(cmd as u8, Ordering::AcqRel);
         // A full queue already guarantees a wake. The Win32 message thread must never wait for disk I/O.
-        let _ = self.tx.try_send(Msg::Wake);
+        let _ = self.tx.try_send(());
     }
     pub fn rescan(&self) {
-        let _ = self.tx.try_send(Msg::Rescan);
+        self.controls.rescan_requested.store(true, Ordering::Release);
+        let _ = self.tx.try_send(());
     }
 }
 pub fn start() -> Engine {
@@ -930,7 +951,7 @@ pub fn start() -> Engine {
 }
 fn watch(
     c: &Config,
-    tx: &SyncSender<Msg>,
+    tx: &SyncSender<()>,
     pending: &Arc<Mutex<Pending>>,
 ) -> Result<(RecommendedWatcher, Vec<PathBuf>)> {
     let batch = pending.clone();
@@ -985,7 +1006,7 @@ fn watch(
                 }
             }
             if needs_wake && batch.has_events() {
-                let _ = send.try_send(Msg::Wake);
+                let _ = send.try_send(());
             }
         },
         notify::Config::default(),
@@ -1070,8 +1091,8 @@ fn usb_changes_keep_the_existing_live_watches() {
 }
 
 fn session(
-    rx: &Receiver<Msg>,
-    tx: &SyncSender<Msg>,
+    rx: &Receiver<()>,
+    tx: &SyncSender<()>,
     controls: &Controls,
     commands: u8,
 ) -> Result<bool> {
@@ -1170,6 +1191,16 @@ fn session(
             }
             continue;
         }
+        // Check before blocking, even if startup or error backoff consumed the wake.
+        if controls.rescan_requested.swap(false, Ordering::AcqRel) {
+            if offline(&c, &c.targets, &pending)? {
+                index_changed();
+            }
+            if next.is_some() {
+                next = Some(Instant::now() + REFRESH_PERIOD);
+            }
+            continue;
+        }
         let wake = pending.lock().unwrap().next_wake(next);
         let deadline = wake.into_iter().chain(release_at).min();
         let first = if let Some(at) = deadline {
@@ -1182,18 +1213,11 @@ fn session(
             release_at = None;
         }
         match first {
-            Ok(Msg::Rescan) => {
-                if offline(&c, &c.targets, &pending)? {
-                    index_changed();
-                }
-                if next.is_some() {
-                    next = Some(Instant::now() + REFRESH_PERIOD);
-                }
-            }
-            Ok(Msg::Wake) if controls.drives.load(Ordering::Acquire) != 0 => continue,
+            Ok(()) if controls.drives.load(Ordering::Acquire) != 0
+                || controls.rescan_requested.load(Ordering::Acquire) => continue,
             // Releasing the idle connection alone needs no change batch.
             Err(RecvTimeoutError::Timeout) if !periodic_due(wake, Instant::now()) => continue,
-            Ok(Msg::Wake) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(false),
         }
         if stopping() {

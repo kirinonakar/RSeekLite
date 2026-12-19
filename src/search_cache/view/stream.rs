@@ -11,6 +11,7 @@ use crate::{
     },
 };
 use anyhow::{Result, ensure};
+use itertools::Itertools;
 use rusqlite::Connection;
 use std::{
     cmp::Ordering,
@@ -29,6 +30,7 @@ impl View {
         limit: Option<u64>,
         mut emit: impl FnMut(i64) -> Result<()>,
     ) -> Result<bool> {
+        ensure!(!cancel.load(Relaxed), "Cancelled");
         if options.exclude_hidden && !self.base.stored_attributes {
             return Ok(false);
         }
@@ -69,6 +71,7 @@ impl View {
         let mut remaining = limit.unwrap_or(u64::MAX);
         let mut parents = HashMap::new();
         let mut send = |id| {
+            ensure!(!cancel.load(Relaxed), "Cancelled");
             if let Some(root) = &options.allow_root {
                 if let Some(membership) = &mut root_membership
                     && !membership.query_row([id], |row| row.get::<_, bool>(0))?
@@ -155,7 +158,10 @@ impl View {
                 return Ok(false);
             }
             let mut matched = vec![false; self.base.entries.len()];
-            for index in base {
+            for (n, index) in base.into_iter().enumerate() {
+                if n % 4096 == 0 {
+                    ensure!(!cancel.load(Relaxed), "Cancelled");
+                }
                 matched[index as usize] = true;
             }
             self.stream_ordered(order, delta, options, cancel, |i| matched[i], send)?;
@@ -170,23 +176,28 @@ impl View {
             let (i, changed) = position;
             (if changed { overlay } else { self.base.as_ref() }, i)
         };
-        let mut matches: Vec<_> = base
+        let mut matches = Vec::with_capacity(base.len() + delta.len());
+        for (n, (i, changed)) in base
             .into_iter()
             .map(|i| (i, false))
             .chain(delta.into_iter().map(|i| (i, true)))
-            .map(|(i, changed)| {
-                let (names, _) = decode((i, changed));
-                let relevance = query.relevance.as_ref().map_or(0, |ranking| {
-                    let name = if options.case {
-                        names.original_name(i as usize)
-                    } else {
-                        names.name(i as usize)
-                    };
-                    std::str::from_utf8(name).map_or(4, |name| ranking.score(name))
-                });
-                (i, changed, relevance)
-            })
-            .collect();
+            .enumerate()
+        {
+            if n % 4096 == 0 {
+                ensure!(!cancel.load(Relaxed), "Cancelled");
+            }
+            let (names, _) = decode((i, changed));
+            let relevance = query.relevance.as_ref().map_or(0, |ranking| {
+                let name = if options.case {
+                    names.original_name(i as usize)
+                } else {
+                    names.name(i as usize)
+                };
+                std::str::from_utf8(name).map_or(4, |name| ranking.score(name))
+            });
+            matches.push((i, changed, relevance));
+        }
+        ensure!(!cancel.load(Relaxed), "Cancelled");
         if options.sort == "path" && matches.len() > 1 && !self.base.prepare_prefixes() {
             return Ok(false);
         }
@@ -203,24 +214,19 @@ impl View {
                     compare(left, a, right, b, options)
                 })
             };
-        let first_batch = first_batch
-            .min(matches.len())
-            .min(limit.unwrap_or(u64::MAX) as usize);
-        if first_batch < matches.len() {
-            matches.select_nth_unstable_by(first_batch, compare_matches);
-        }
-        let (first, rest) = matches.split_at_mut(first_batch);
-        for batch in [first, rest] {
-            ensure!(!cancel.load(Relaxed), "Cancelled");
-            batch.sort_unstable_by(compare_matches);
-            for &(i, changed, _) in batch.iter() {
-                ensure!(!cancel.load(Relaxed), "Cancelled");
+        // Resolve access checks while emitting. Rejected rows must not consume
+        // the limit, so keep the unsorted tails available for further batches.
+        let batch = limit.map_or(first_batch, |n| (n as usize).min(1024));
+        stream_sorted(
+            &mut matches,
+            batch,
+            cancel,
+            compare_matches,
+            |(i, changed, _)| {
                 let (names, i) = decode((i, changed));
-                if !send(names.entries[i as usize].id)? {
-                    return Ok(true);
-                }
-            }
-        }
+                send(names.entries[i as usize].id)
+            },
+        )?;
         Ok(true)
     }
 
@@ -311,6 +317,61 @@ impl View {
     }
 }
 
+// Bound each non-interruptible selection/sort. Merge the leading candidates
+// from each run, expanding only runs whose sorted prefix has been consumed.
+const RUN_SIZE: usize = 16_384;
+
+fn stream_sorted<T: Copy>(
+    values: &mut [T],
+    batch: usize,
+    cancel: &AtomicBool,
+    compare: impl Fn(&T, &T) -> Ordering,
+    mut send: impl FnMut(T) -> Result<bool>,
+) -> Result<()> {
+    let runs = values.chunks_mut(RUN_SIZE).map(|run| {
+        let mut next = 0;
+        let mut end = 0;
+        let compare = &compare;
+        std::iter::from_fn(move || {
+            if next == run.len() || cancel.load(Relaxed) {
+                return None;
+            }
+            if next == end {
+                let tail = &mut run[next..];
+                // Grow quickly so a full traversal does not repeatedly
+                // partition a large tail for small page sizes.
+                let width = if next == 0 {
+                    batch.max(1)
+                } else {
+                    next.saturating_mul(8).max(1024)
+                };
+                let count = width.min(tail.len());
+                if count < tail.len() {
+                    // The pivot is already in order. It also serves as the
+                    // merge iterator's lookahead at the requested limit.
+                    tail.select_nth_unstable_by(count, compare);
+                    if cancel.load(Relaxed) {
+                        return None;
+                    }
+                    end += 1;
+                }
+                tail[..count].sort_unstable_by(compare);
+                end += count;
+            }
+            next += 1;
+            Some(run[next - 1])
+        })
+    });
+    for value in runs.kmerge_by(|a, b| compare(a, b).is_lt()) {
+        ensure!(!cancel.load(Relaxed), "Cancelled");
+        if !send(value)? {
+            return Ok(());
+        }
+    }
+    ensure!(!cancel.load(Relaxed), "Cancelled");
+    Ok(())
+}
+
 fn compare(left: &Names, a: u32, right: &Names, b: u32, options: &Options) -> Ordering {
     let (a, b) = (a as usize, b as usize);
     let ae = &left.entries[a];
@@ -329,4 +390,96 @@ fn compare(left: &Names, a: u32, right: &Names, b: u32, options: &Options) -> Or
     }
     .then(ae.id.cmp(&be.id));
     if options.desc { order.reverse() } else { order }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn candidates() -> Vec<usize> {
+        (0..RUN_SIZE * 3 + 17)
+            .map(|n| n.wrapping_mul(7919) % 65537)
+            .collect()
+    }
+
+    #[test]
+    fn partial_runs_merge_in_order_across_limits_and_filtered_rows() {
+        let input = candidates();
+        for desc in [false, true] {
+            let compare = |a: &usize, b: &usize| if desc { b.cmp(a) } else { a.cmp(b) };
+            let mut sorted = input.clone();
+            sorted.sort_unstable_by(compare);
+            for limit in [1, 48, 49, 100, 1025, input.len()] {
+                for stride in [1, 13] {
+                    let mut actual = Vec::new();
+                    stream_sorted(
+                        &mut input.clone(),
+                        limit.min(1024),
+                        &AtomicBool::new(false),
+                        compare,
+                        |n| {
+                            if n % stride == 0 {
+                                actual.push(n);
+                            }
+                            Ok(actual.len() < limit)
+                        },
+                    )
+                    .unwrap();
+                    assert!(
+                        actual.into_iter().eq(sorted
+                            .iter()
+                            .copied()
+                            .filter(|n| n % stride == 0)
+                            .take(limit))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_during_selection_skips_later_runs() {
+        let mut input = candidates();
+        let untouched = input[RUN_SIZE..].to_vec();
+        let cancel = AtomicBool::new(false);
+        let error = stream_sorted(
+            &mut input,
+            48,
+            &cancel,
+            |a, b| {
+                cancel.store(true, Relaxed);
+                a.cmp(b)
+            },
+            |_| panic!("cancelled query emitted a result"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Cancelled");
+        assert_eq!(input[RUN_SIZE..], untouched);
+    }
+
+    #[test]
+    fn limit_49_avoids_sorting_the_remaining_candidates() {
+        let mut input = candidates();
+        let comparisons = Cell::new(0);
+        let compare = |a: &usize, b: &usize| {
+            comparisons.set(comparisons.get() + 1);
+            a.cmp(b)
+        };
+        let mut full = input.clone();
+        full.sort_unstable_by(compare);
+        let full_cost = comparisons.replace(0);
+        let mut hits = Vec::new();
+        stream_sorted(&mut input, 49, &AtomicBool::new(false), compare, |n| {
+            hits.push(n);
+            Ok(hits.len() < 49)
+        })
+        .unwrap();
+        assert_eq!(hits, full[..49]);
+        assert!(comparisons.get() < full_cost / 2);
+        eprintln!(
+            "49 hits: {} comparisons, full sort: {full_cost}",
+            comparisons.get()
+        );
+    }
 }
